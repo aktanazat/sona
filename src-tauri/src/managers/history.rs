@@ -380,6 +380,12 @@ pub(crate) static MIGRATIONS: &[M] = &[
     M::up(crate::planning::work::sessions::WATCHED_MIGRATION),
     M::up(crate::planning::work::inbox::DECISION_NOTICES_MIGRATION),
     M::up(crate::planning::work::inbox::NOTE_NOTICES_MIGRATION),
+    // Deleting a dictation checks its delivery attempts, and startup matches
+    // each leftover spool to its run, through these instead of a full read.
+    M::up(
+        "CREATE INDEX delivery_attempts_history_idx ON delivery_attempts(history_id);
+        CREATE INDEX transcription_runs_run_idx ON transcription_runs(run_id, started_at_ms);",
+    ),
 ];
 
 const MAX_HISTORY_PAGE_SIZE: usize = 100;

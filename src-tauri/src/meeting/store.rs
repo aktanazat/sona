@@ -1675,6 +1675,45 @@ static MIGRATIONS: &[M] = &[
             PRIMARY KEY (artifact_id, decision)
         );",
     ),
+    // SQLite enforces a foreign key by searching the child table for each
+    // parent row deleted; without an index on the child column, deleting one
+    // meeting reads every speaker and transcript segment of every meeting.
+    M::up(
+        "CREATE INDEX meeting_speakers_session_idx ON meeting_speakers(session_id);
+        CREATE INDEX meeting_transcript_revisions_session_idx
+            ON meeting_transcript_revisions(session_id);
+        CREATE INDEX meeting_transcript_segments_speaker_idx
+            ON meeting_transcript_segments(speaker_id);
+        CREATE INDEX meeting_transcript_segments_track_idx
+            ON meeting_transcript_segments(track_id);
+        DROP INDEX meeting_segments_revision_idx;
+        CREATE INDEX meeting_source_tracks_plan_idx ON meeting_source_tracks(plan_id);
+        CREATE INDEX meeting_artifacts_session_idx ON meeting_artifacts(session_id);
+        CREATE INDEX meeting_artifact_revisions_transcript_idx
+            ON meeting_artifact_revisions(transcript_revision_id);
+        CREATE INDEX meeting_export_receipts_session_idx ON meeting_export_receipts(session_id);
+        CREATE INDEX meeting_diarization_generations_transcript_idx
+            ON meeting_diarization_generations(transcript_revision_id);
+        CREATE INDEX meeting_diarization_assignments_speaker_idx
+            ON meeting_diarization_assignments(speaker_id);
+        CREATE INDEX meeting_diarization_evidence_spans_track_idx
+            ON meeting_diarization_evidence_spans(track_id);
+        CREATE INDEX meeting_diarization_evidence_spans_speaker_idx
+            ON meeting_diarization_evidence_spans(speaker_id);
+        CREATE INDEX meeting_call_name_runs_plan_idx ON meeting_call_name_runs(plan_id);
+        CREATE INDEX meeting_call_name_suggestions_generation_idx
+            ON meeting_call_name_suggestions(generation_id);
+        CREATE INDEX meeting_call_name_suggestions_speaker_idx
+            ON meeting_call_name_suggestions(speaker_id);
+        CREATE INDEX voice_speaker_matches_session_idx ON voice_speaker_matches(session_id);
+        CREATE INDEX voice_profile_samples_track_idx ON voice_profile_samples(source_track_id);
+        CREATE INDEX meeting_voice_names_session_idx ON meeting_voice_names(session_id);
+        CREATE INDEX meeting_voice_names_person_idx ON meeting_voice_names(person_id);
+        CREATE INDEX transcript_relisten_decisions_edit_idx
+            ON transcript_relisten_decisions(segment_id, edit_sequence);
+        CREATE INDEX workflow_runs_latest_idx
+            ON workflow_runs(workflow_id, started_at_utc_ms DESC, id DESC);",
+    ),
 ];
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum StoreError {
