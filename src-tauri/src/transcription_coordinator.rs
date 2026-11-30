@@ -54,7 +54,15 @@ struct DictationMeetingSuggestion {
 }
 
 const DEBOUNCE: Duration = Duration::from_millis(30);
-const RELEASE_GRACE: Duration = Duration::from_millis(50);
+/// X11 auto-repeat sends a release/press pair while a key is held, so Linux
+/// waits this long before a release counts. The macOS and Windows listeners
+/// report a held key's repeats as presses alone; waiting there only delays
+/// every stop.
+const RELEASE_GRACE: Duration = if cfg!(target_os = "linux") {
+    Duration::from_millis(50)
+} else {
+    Duration::ZERO
+};
 
 /// A physical tap runs 80-150 ms from key-down to key-up, while deliberate
 /// hold-to-talk stays down well past this before releasing. A release this

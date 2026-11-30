@@ -76,6 +76,26 @@ const CLOUD_EVENT_POLL_INTERVAL: Duration = Duration::from_millis(20);
 #[cfg(feature = "cloud-realtime")]
 const CLOUD_FINALIZE_TIMEOUT: Duration = Duration::from_secs(8);
 
+/// parakeet-unified defaults to 1040 ms chunks with 1040 ms lookahead, so a
+/// spoken word reaches the screen about 1.5 s late. 560/560 halves that, and
+/// on real dictations its final text matched a full-context decode as well
+/// or better; the encoder then costs about 12% of real time on an M5 Pro.
+fn live_stream_options(variant: &str) -> StreamOptions {
+    if variant != "unified-en-0.6b" {
+        return StreamOptions::default();
+    }
+    StreamOptions {
+        family: Some(transcribe_cpp::StreamExtension::ParakeetBuffered(
+            transcribe_cpp::ParakeetBufferedStreamOptions {
+                left_ms: None,
+                chunk_ms: Some(560),
+                right_ms: Some(560),
+            },
+        )),
+        ..StreamOptions::default()
+    }
+}
+
 const ENGINE_PANIC_LOG_MESSAGE: &str = "Transcription engine panicked; the model has been unloaded";
 const ENGINE_PANIC_EVENT_MESSAGE: &str = "Transcription engine failed and the model was unloaded";
 const ENGINE_PANIC_ERROR_MESSAGE: &str =
@@ -2191,10 +2211,9 @@ impl TranscriptionManager {
             // `Stream` borrows `session` mutably for its lifetime, so we can't
             // call `session.model()` once it exists.
             let backend = session.model().backend();
+            let stream_options = live_stream_options(&session.model().variant());
 
-            // StreamOptions::default() uses CommitPolicy::Auto and lets the
-            // family pick its own streaming strategy (no family-specific ext).
-            let mut stream = match session.stream(&run_options, &StreamOptions::default()) {
+            let mut stream = match session.stream(&run_options, &stream_options) {
                 Ok(s) => s,
                 Err(e) => {
                     error!("Failed to begin stream: {}", e);
@@ -2487,6 +2506,9 @@ impl TranscriptionManager {
         {
             return Ok(None);
         }
+        // Closing the audio lane wakes a worker waiting on it at once, after it
+        // has drained every frame, instead of at its next control poll.
+        drop(route.audio_tx);
         let finalized = match reply_rx.recv_timeout(STREAM_FINALIZE_REPLY_TIMEOUT) {
             Ok(Some(finalized)) => finalized,
             Ok(None) => return Ok(None),
