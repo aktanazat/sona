@@ -25,6 +25,11 @@
       "file": "0005_idempotency_retention.sql",
       "version": "0005_idempotency_retention",
       "checksum": "sha256:8889299028bc834667f68fd3cee7cec68c170a8324a7b6ad13739c2485d28f87"
+    },
+    {
+      "file": "0006_maintenance_sweep_indexes.sql",
+      "version": "0006_maintenance_sweep_indexes",
+      "checksum": "sha256:210d0c270067ac27856650a46166e016c6649e3e9e8a9ae6434e28850af211b4"
     }
   ]
 }
