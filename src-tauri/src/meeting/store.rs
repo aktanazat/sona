@@ -200,6 +200,7 @@ macro_rules! rebuilt_workflow_tables {
             "
         DROP INDEX workflow_runs_once_idx;
         DROP INDEX workflow_runs_list_idx;
+        DROP INDEX IF EXISTS workflow_runs_latest_idx;
         ALTER TABLE workflow_runs RENAME TO workflow_runs_rebuilding;
         ALTER TABLE workflow_events RENAME TO workflow_events_rebuilding;
         ALTER TABLE workflow_settings RENAME TO workflow_settings_rebuilding;
@@ -246,6 +247,8 @@ macro_rules! rebuilt_workflow_tables {
             WHERE status = 'ok';
         CREATE INDEX workflow_runs_list_idx
             ON workflow_runs(started_at_utc_ms DESC, id DESC);
+        CREATE INDEX workflow_runs_latest_idx
+            ON workflow_runs(workflow_id, started_at_utc_ms DESC, id DESC);
 
         DROP TABLE workflow_runs_rebuilding;
         DROP TABLE workflow_events_rebuilding;
@@ -1711,7 +1714,7 @@ static MIGRATIONS: &[M] = &[
         CREATE INDEX meeting_voice_names_person_idx ON meeting_voice_names(person_id);
         CREATE INDEX transcript_relisten_decisions_edit_idx
             ON transcript_relisten_decisions(segment_id, edit_sequence);
-        CREATE INDEX workflow_runs_latest_idx
+        CREATE INDEX IF NOT EXISTS workflow_runs_latest_idx
             ON workflow_runs(workflow_id, started_at_utc_ms DESC, id DESC);",
     ),
 ];
