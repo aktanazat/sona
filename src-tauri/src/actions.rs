@@ -30,6 +30,7 @@ use crate::TranscriptionCoordinator;
 use ferrous_opencc::{config::BuiltinConfig, OpenCC};
 use log::{debug, error, warn};
 use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::Manager;
@@ -748,12 +749,23 @@ fn prose_rewrite_prompt(system_message: &str, user_message: &str) -> String {
 /// rewrite then measured 1.4 s. A recording that is cancelled or silent still
 /// loads the model, which the server unloads again on its own idle timer.
 ///
+/// Apple Intelligence is on this Mac and needs no key, so it is prewarmed
+/// over the same instructions; see [`apple_intelligence::prewarm`].
+///
 /// Only a keyless endpoint on this Mac is warmed. Any other would be sent a
 /// request, and possibly a credential, before there is anything to rewrite.
-fn rewrite_warm_up(run: &RunPlan) -> Option<impl Future<Output = ()> + Send + 'static> {
+fn rewrite_warm_up(run: &RunPlan) -> Option<Pin<Box<dyn Future<Output = ()> + Send + 'static>>> {
     let llm = run.prompt().llm.as_ref()?;
     if llm.provider.id == LOCAL_CLEANUP_PROVIDER_ID {
         return None;
+    }
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    if llm.provider.supports_structured_output && llm.provider.id == APPLE_INTELLIGENCE_PROVIDER_ID
+    {
+        let system = crate::prompt_renderer::system_message(run);
+        return Some(Box::pin(
+            async move { apple_intelligence::prewarm(&system) },
+        ));
     }
     if !provider_allows_unauthenticated_request(&llm.provider, &llm.endpoint)
         || llm.model_id.trim().is_empty()
@@ -764,7 +776,7 @@ fn rewrite_warm_up(run: &RunPlan) -> Option<impl Future<Output = ()> + Send + 's
     let endpoint = llm.endpoint.clone();
     let model = llm.model_id.clone();
     let prompt = prose_rewrite_prompt(&crate::prompt_renderer::system_message(run), "");
-    Some(async move {
+    Some(Box::pin(async move {
         let started = Instant::now();
         match crate::llm_client::warm_up_chat_completion(
             &provider,
@@ -778,7 +790,7 @@ fn rewrite_warm_up(run: &RunPlan) -> Option<impl Future<Output = ()> + Send + 's
             Ok(()) => debug!("Rewrite model warmed in {:?}", started.elapsed()),
             Err(failure) => debug!("Rewrite warm-up got no usable reply ({failure})"),
         }
-    })
+    }))
 }
 
 /// Runs the frozen rewrite provider over an already-rendered prompt. Voice
@@ -3941,6 +3953,30 @@ mod tests {
             warm_up, rewrite,
             "the warm-up asks the way the rewrite does"
         );
+    }
+
+    /// Apple Intelligence runs on this Mac and takes no key, so a mode that
+    /// rewrites through it starts loading the model while the user speaks.
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    #[test]
+    fn an_apple_intelligence_rewrite_is_warmed() {
+        use super::rewrite_warm_up;
+
+        let mut settings = crate::settings::get_default_settings();
+        crate::modes::ensure_mode_settings(&mut settings);
+        let run = crate::modes::RunPlan::for_intent(
+            &settings,
+            &crate::modes::TranscriptionIntent::Mode {
+                mode_id: "email".to_string(),
+            },
+        )
+        .expect("the email mode resolves");
+        let llm = run.prompt().llm.as_ref().expect("the email mode rewrites");
+        assert_eq!(
+            llm.provider.id,
+            crate::settings::APPLE_INTELLIGENCE_PROVIDER_ID
+        );
+        assert!(rewrite_warm_up(&run).is_some());
     }
 
     /// Recording start runs before there is anything to rewrite, so a request

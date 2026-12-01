@@ -38,6 +38,8 @@ typedef void (*AppleLLMCompletion)(uint64_t request_id, AppleLLMResponse* respon
 #define APPLE_LLM_RESPONSE_MEETING_PLAIN_NOTES 4
 void start_apple_intelligence_generation(uint64_t request_id, const char* system_prompt, const char* user_content, int max_tokens, int response_shape, const char* json_schema, AppleLLMCompletion completion);
 void cancel_apple_intelligence_generation(uint64_t request_id);
+// Load the model ahead of a request opened with these instructions.
+void prewarm_apple_intelligence(const char* system_prompt);
 void sona_quiet_review_interrupt(void);
 int sona_quiet_review_environment(void);
 

@@ -60,6 +60,32 @@ public func appleIntelligenceStatus() -> Int32 {
     }
 }
 
+/// The session last asked to prewarm. Prewarming loads the model's resources
+/// in the background, and the session has to outlive that work, so it stays
+/// here until the next prewarm replaces it.
+private final class PrewarmedSession: @unchecked Sendable {
+    static let shared = PrewarmedSession()
+    private let lock = NSLock()
+    private var session: AnyObject?
+
+    func replace(with session: AnyObject) {
+        lock.lock()
+        self.session = session
+        lock.unlock()
+    }
+}
+
+@_cdecl("prewarm_apple_intelligence")
+public func prewarmAppleIntelligence(_ systemPrompt: UnsafePointer<CChar>) {
+    guard #available(macOS 26.0, *), appleIntelligenceStatus() == 0 else { return }
+    let session = LanguageModelSession(
+        model: SystemLanguageModel.default,
+        instructions: String(cString: systemPrompt)
+    )
+    session.prewarm()
+    PrewarmedSession.shared.replace(with: session)
+}
+
 private final class GenerationTasks: @unchecked Sendable {
     static let shared = GenerationTasks()
     private let lock = NSLock()

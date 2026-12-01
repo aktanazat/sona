@@ -36,6 +36,9 @@ public func startAppleIntelligenceGeneration(
 @_cdecl("cancel_apple_intelligence_generation")
 public func cancelAppleIntelligenceGeneration(_ requestID: UInt64) {}
 
+@_cdecl("prewarm_apple_intelligence")
+public func prewarmAppleIntelligence(_ systemPrompt: UnsafePointer<CChar>) {}
+
 @_cdecl("free_apple_llm_response")
 public func freeAppleLLMResponse(_ response: UnsafeMutablePointer<AppleLLMResponse>?) {
     guard let response = response else { return }

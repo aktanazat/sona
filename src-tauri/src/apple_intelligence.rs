@@ -161,6 +161,18 @@ extern "C" {
         completion: extern "C" fn(u64, *mut AppleLLMResponse),
     );
     fn cancel_apple_intelligence_generation(request_id: u64);
+    fn prewarm_apple_intelligence(system_prompt: *const c_char);
+}
+
+/// Loads the on-device model ahead of a request opened with these
+/// instructions. The first rewrite a process asks for measured 1.94 s; with
+/// a prewarm while the user was still speaking, 1.79 s.
+pub fn prewarm(system_prompt: &str) {
+    let Ok(system) = CString::new(system_prompt) else {
+        return;
+    };
+    // SAFETY: The bridge copies the prompt before returning.
+    unsafe { prewarm_apple_intelligence(system.as_ptr()) };
 }
 
 fn requests() -> &'static Mutex<HashMap<u64, GenerationSender>> {
