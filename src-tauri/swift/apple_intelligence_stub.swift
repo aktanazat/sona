@@ -22,6 +22,7 @@ public func startAppleIntelligenceGeneration(
     _ maxTokens: Int32,
     _ responseShape: Int32,
     _ jsonSchema: UnsafePointer<CChar>?,
+    _ partial: AppleLLMPartial?,
     _ completion: AppleLLMCompletion
 ) {
     let response = ResponsePointer.allocate(capacity: 1)

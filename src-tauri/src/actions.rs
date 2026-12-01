@@ -902,11 +902,25 @@ async fn post_process_transcription_inner(
                 return Err(RewriteOutcome::Unavailable);
             }
 
+            use tauri_specta::Event as _;
             let token_limit = model.trim().parse::<i32>().unwrap_or(0);
+            // The live card shows the rewrite as it is written. A command's
+            // reply is not dictated text, so it is not shown as one.
+            let on_partial = run.command().is_none().then(|| {
+                let app = app.clone();
+                Box::new(move |written: &str| {
+                    let _ = crate::managers::transcription::StreamTextEvent {
+                        committed: written.to_string(),
+                        tentative: String::new(),
+                    }
+                    .emit(&app);
+                }) as apple_intelligence::PartialSink
+            });
             return match apple_intelligence::process_text_with_system_prompt_async(
                 &rendered.system_message,
                 &rendered.user_message,
                 token_limit,
+                on_partial,
             )
             .await
             {

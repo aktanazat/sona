@@ -36,7 +36,10 @@ typedef void (*AppleLLMCompletion)(uint64_t request_id, AppleLLMResponse* respon
 #define APPLE_LLM_RESPONSE_MEETING_NOTES 2
 #define APPLE_LLM_RESPONSE_MEETING_LEDGER 3
 #define APPLE_LLM_RESPONSE_MEETING_PLAIN_NOTES 4
-void start_apple_intelligence_generation(uint64_t request_id, const char* system_prompt, const char* user_content, int max_tokens, int response_shape, const char* json_schema, AppleLLMCompletion completion);
+// Called with the whole text written so far, each time a text reply grows.
+// Only APPLE_LLM_RESPONSE_TEXT streams; pass NULL to wait for the reply.
+typedef void (*AppleLLMPartial)(uint64_t request_id, const char* text);
+void start_apple_intelligence_generation(uint64_t request_id, const char* system_prompt, const char* user_content, int max_tokens, int response_shape, const char* json_schema, AppleLLMPartial partial, AppleLLMCompletion completion);
 void cancel_apple_intelligence_generation(uint64_t request_id);
 // Load the model ahead of a request opened with these instructions.
 void prewarm_apple_intelligence(const char* system_prompt);

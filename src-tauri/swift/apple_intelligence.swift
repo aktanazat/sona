@@ -382,6 +382,7 @@ public func startAppleIntelligenceGeneration(
     _ maxTokens: Int32,
     _ responseShape: Int32,
     _ jsonSchema: UnsafePointer<CChar>?,
+    _ partial: AppleLLMPartial?,
     _ completion: AppleLLMCompletion
 ) {
     let instructions = String(cString: systemPrompt)
@@ -439,8 +440,20 @@ public func startAppleIntelligenceGeneration(
             case Int32(APPLE_LLM_RESPONSE_TEXT):
                 let session = LanguageModelSession(model: SystemLanguageModel.default, instructions: instructions)
                 do {
-                    let response = try await session.respond(to: content, generating: CleanedTranscript.self, options: options)
-                    output = response.content.cleanedText
+                    if let partial {
+                        var written = ""
+                        for try await snapshot in session.streamResponse(
+                            to: content, generating: CleanedTranscript.self, options: options
+                        ) {
+                            guard let text = snapshot.content.cleanedText, text != written else { continue }
+                            written = text
+                            text.withCString { partial(requestID, $0) }
+                        }
+                        output = written
+                    } else {
+                        let response = try await session.respond(to: content, generating: CleanedTranscript.self, options: options)
+                        output = response.content.cleanedText
+                    }
                 } catch {
                     try Task.checkCancellation()
                     output = try await session.respond(to: content, options: options).content
