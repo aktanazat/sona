@@ -380,6 +380,20 @@ pub(crate) static MIGRATIONS: &[M] = &[
     M::up(crate::planning::work::sessions::WATCHED_MIGRATION),
     M::up(crate::planning::work::inbox::DECISION_NOTICES_MIGRATION),
     M::up(crate::planning::work::inbox::NOTE_NOTICES_MIGRATION),
+    // Deleting a dictation checks its delivery attempts, and startup matches
+    // each leftover spool to its run, through these instead of a full read.
+    M::up(
+        "CREATE INDEX delivery_attempts_history_idx ON delivery_attempts(history_id);
+        CREATE INDEX transcription_runs_run_idx ON transcription_runs(run_id, started_at_ms);",
+    ),
+    // Deleting a milestone checks every task for it, and deleting a task
+    // nulls each of its comments' attachments; both read whole tables
+    // without these.
+    M::up(
+        "CREATE INDEX planning_tasks_milestone_idx ON planning_tasks(milestone_id, project_id);
+        CREATE INDEX planning_task_attachments_comment_idx
+            ON planning_task_attachments(comment_id);",
+    ),
 ];
 
 const MAX_HISTORY_PAGE_SIZE: usize = 100;
@@ -3935,6 +3949,26 @@ mod tests {
             .to_latest(&mut conn)
             .expect("apply history migrations");
         conn
+    }
+
+    /// Deleting a history entry or a run makes SQLite find its children by
+    /// the foreign key, so every child table needs an index leading with it.
+    /// Projects are the one exception: a status name is shared by a handful.
+    #[test]
+    fn every_history_foreign_key_leads_an_index() {
+        let conn = setup_conn();
+        assert_eq!(
+            crate::meeting::store::schema_tests::unindexed_foreign_keys(&conn),
+            vec!["planning_projects(status_name_id) -> planning_project_status_names".to_string()]
+        );
+    }
+
+    #[test]
+    fn no_history_migration_loses_an_index_by_accident() {
+        assert_eq!(
+            crate::meeting::store::schema_tests::indexes_lost_by_migrating(MIGRATIONS),
+            Vec::<String>::new()
+        );
     }
 
     fn insert_entry(

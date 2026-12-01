@@ -8,6 +8,8 @@ Each part has two sections. "After the audit fixes" is the current machine. "As 
 
 Result: 86 candidates. 60 confirmed, 20 rejected, 5 unreachable in the shipped app, 1 still needing evidence. Seven were first marked as needing evidence; runs and probes settled six of them (B7, B12, C14, C16, E6, E15). The reviewers found 8 more (N1-N7, E16a), and those runs 2 more (N8, N9).
 
+Four machines outside these parts are modelled in TLA+ in `tla/`: model downloads, the agent bridge lease, the phone outbox drain and paused phone uploads. Each has a spec of the design before its fix, whose counterexample is the bug, and a `Fixed` spec of the shipped design, whose invariants hold over every reachable state of the model. `scripts/check-tla.sh` checks both and fails when a fixed spec breaks or a bug spec stops showing its bug. A model proves only what it includes: `ModelDownloadFixed` leaves out the moment between a cancelled download unwinding and a start that waited for it asking again, and a cancel landing there let that start begin. The model download registry's own test now walks every order of starts, wakes, unwinds and cancels on the code itself (`managers/model/downloads.rs`).
+
 ## Confirmed
 
 | id | part | bug | verdict | fix |

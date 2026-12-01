@@ -456,3 +456,94 @@ impl SharedMeeting {
         true
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{joined, REPEATED_WORDS};
+    use crate::meeting::analytics::{MeetingProvisionalSegment, MeetingProvisionalSpeaker};
+    use crate::meeting::types::{SourceKind, SourceTrackId};
+
+    /// The shared page showed the tails of cut sentences ("Council by
+    /// Friday.") as lines of their own, and joining them read repeated words
+    /// twice ("to the to the"). Held as a property over seeded cuts: however
+    /// each track's sentence is cut, with up to half a second of words read
+    /// again at each join, a full stop the cut put before a lowercase word,
+    /// and the other track speaking in between, each track reads back as the
+    /// sentence that was said.
+    #[test]
+    fn every_cut_sentence_reads_back_whole() {
+        let pool: Vec<&str> = "send the revised plan to city council by friday about births \
+             fixture budget lobby venue quote with harbour map launch confirmed for march \
+             invitations catering deposit garage schedule review contract signed"
+            .split_whitespace()
+            .collect();
+        let mut seed: u64 = 0x5e47_e4ce;
+        let mut next = move |bound: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % bound as u64) as usize
+        };
+        for round in 0..5_000 {
+            let tracks = [
+                (SourceTrackId::new(), SourceKind::Microphone, "You"),
+                (SourceTrackId::new(), SourceKind::SystemAudio, "Call"),
+            ];
+            let mut said = Vec::new();
+            let mut pieces: Vec<Vec<MeetingProvisionalSegment>> = Vec::new();
+            for &(track_id, source_kind, _) in &tracks {
+                let mut words = pool.clone();
+                for at in (1..words.len()).rev() {
+                    words.swap(at, next(at + 1));
+                }
+                words.truncate(2 + next(14));
+                said.push(format!("{}.", words.join(" ")));
+                let mut track = Vec::new();
+                let mut from = 0;
+                let mut start_ns = 0;
+                while from < words.len() {
+                    let to = (from + 1 + next(4)).min(words.len());
+                    let again = if from == 0 {
+                        0
+                    } else {
+                        next(REPEATED_WORDS.min(from) + 1)
+                    };
+                    let mut text = words[from - again..to].join(" ");
+                    if to == words.len() || next(2) == 0 {
+                        text.push('.');
+                    }
+                    let end_ns = start_ns + 1_000 + next(2_000) as u64;
+                    track.push(MeetingProvisionalSegment {
+                        segment_id: 0,
+                        track_id,
+                        source_kind,
+                        speaker: MeetingProvisionalSpeaker::Unknown,
+                        start_offset_ns: start_ns,
+                        end_offset_ns: end_ns,
+                        text,
+                    });
+                    start_ns = end_ns - next(500) as u64;
+                    from = to;
+                }
+                track.reverse();
+                pieces.push(track);
+            }
+            let mut order = Vec::new();
+            while pieces.iter().any(|track| !track.is_empty()) {
+                let track = next(2);
+                if let Some(piece) = pieces[track].pop() {
+                    order.push(piece);
+                }
+            }
+            let lines = joined(order.into_iter());
+            assert_eq!(lines.len(), 2, "round {round}: a cut became its own line");
+            for (index, &(_, _, who)) in tracks.iter().enumerate() {
+                let line = lines
+                    .iter()
+                    .find(|line| line.who == who)
+                    .expect("a line per track");
+                assert_eq!(line.text, said[index], "round {round}: {who}");
+            }
+        }
+    }
+}

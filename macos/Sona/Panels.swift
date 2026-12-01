@@ -75,10 +75,15 @@ struct HUDPill: View {
         }
     }
 
+    /// The words show while they are spoken, and again while the rewrite
+    /// writes them out, so the finished text is readable before it is pasted.
     private var showsLiveWords: Bool {
         guard model.settings.settings.overlayStyle == .live else { return false }
-        if case .recording = presentation.capture { return true }
-        return false
+        switch presentation.capture {
+        case .recording: return true
+        case .working("polishing"): return !model.liveText.isEmpty
+        default: return false
+        }
     }
 
     private var showsMeetingSuggestion: Bool {

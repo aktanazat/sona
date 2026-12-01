@@ -60,6 +60,32 @@ public func appleIntelligenceStatus() -> Int32 {
     }
 }
 
+/// The session last asked to prewarm. Prewarming loads the model's resources
+/// in the background, and the session has to outlive that work, so it stays
+/// here until the next prewarm replaces it.
+private final class PrewarmedSession: @unchecked Sendable {
+    static let shared = PrewarmedSession()
+    private let lock = NSLock()
+    private var session: AnyObject?
+
+    func replace(with session: AnyObject) {
+        lock.lock()
+        self.session = session
+        lock.unlock()
+    }
+}
+
+@_cdecl("prewarm_apple_intelligence")
+public func prewarmAppleIntelligence(_ systemPrompt: UnsafePointer<CChar>) {
+    guard #available(macOS 26.0, *), appleIntelligenceStatus() == 0 else { return }
+    let session = LanguageModelSession(
+        model: SystemLanguageModel.default,
+        instructions: String(cString: systemPrompt)
+    )
+    session.prewarm()
+    PrewarmedSession.shared.replace(with: session)
+}
+
 private final class GenerationTasks: @unchecked Sendable {
     static let shared = GenerationTasks()
     private let lock = NSLock()
@@ -356,6 +382,7 @@ public func startAppleIntelligenceGeneration(
     _ maxTokens: Int32,
     _ responseShape: Int32,
     _ jsonSchema: UnsafePointer<CChar>?,
+    _ partial: AppleLLMPartial?,
     _ completion: AppleLLMCompletion
 ) {
     let instructions = String(cString: systemPrompt)
@@ -413,8 +440,20 @@ public func startAppleIntelligenceGeneration(
             case Int32(APPLE_LLM_RESPONSE_TEXT):
                 let session = LanguageModelSession(model: SystemLanguageModel.default, instructions: instructions)
                 do {
-                    let response = try await session.respond(to: content, generating: CleanedTranscript.self, options: options)
-                    output = response.content.cleanedText
+                    if let partial {
+                        var written = ""
+                        for try await snapshot in session.streamResponse(
+                            to: content, generating: CleanedTranscript.self, options: options
+                        ) {
+                            guard let text = snapshot.content.cleanedText, text != written else { continue }
+                            written = text
+                            text.withCString { partial(requestID, $0) }
+                        }
+                        output = written
+                    } else {
+                        let response = try await session.respond(to: content, generating: CleanedTranscript.self, options: options)
+                        output = response.content.cleanedText
+                    }
                 } catch {
                     try Task.checkCancellation()
                     output = try await session.respond(to: content, options: options).content

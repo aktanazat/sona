@@ -22,6 +22,7 @@ public func startAppleIntelligenceGeneration(
     _ maxTokens: Int32,
     _ responseShape: Int32,
     _ jsonSchema: UnsafePointer<CChar>?,
+    _ partial: AppleLLMPartial?,
     _ completion: AppleLLMCompletion
 ) {
     let response = ResponsePointer.allocate(capacity: 1)
@@ -35,6 +36,9 @@ public func startAppleIntelligenceGeneration(
 
 @_cdecl("cancel_apple_intelligence_generation")
 public func cancelAppleIntelligenceGeneration(_ requestID: UInt64) {}
+
+@_cdecl("prewarm_apple_intelligence")
+public func prewarmAppleIntelligence(_ systemPrompt: UnsafePointer<CChar>) {}
 
 @_cdecl("free_apple_llm_response")
 public func freeAppleLLMResponse(_ response: UnsafeMutablePointer<AppleLLMResponse>?) {

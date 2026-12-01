@@ -1214,4 +1214,117 @@ mod tests {
         watch(&conn, &other, "Claude Code", &step("moved", bash()), 7).expect("a kept step");
         assert_eq!(state(&first, 8), WorkSessionState::Complete);
     }
+
+    /// The agent-run fix as properties over seeded walks of two agent
+    /// sessions moving between three tasks: a run showed "Working" long after
+    /// its turn ended and never closed when the agent moved on. After every
+    /// step a session has at most one open run, the run a step lands on is
+    /// working after a tool and finished after a turn, the other session's
+    /// runs are untouched, and an archived task takes no step at all.
+    #[test]
+    fn every_order_of_watched_steps_keeps_one_open_run_per_session() {
+        let mut seed: u64 = 0xa9e7_5e55;
+        let mut next = move |bound: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % bound
+        };
+        let open_runs = |conn: &Connection, session: &str| -> i64 {
+            conn.query_row(
+                "SELECT count(*) FROM planning_agent_sessions
+                 WHERE watched_session = ?1 AND ended_at_ms IS NULL",
+                [session],
+                |row| row.get(0),
+            )
+            .expect("count open runs")
+        };
+        let runs_of = |conn: &Connection, session: &str| -> Vec<(String, Option<i64>)> {
+            conn.prepare(
+                "SELECT id, ended_at_ms FROM planning_agent_sessions
+                 WHERE watched_session = ?1 ORDER BY id",
+            )
+            .expect("runs")
+            .query_map([session], |row| Ok((row.get(0)?, row.get(1)?)))
+            .expect("read runs")
+            .map(|run| run.expect("run"))
+            .collect()
+        };
+        // One database for every walk; each walk's sessions and tasks are its
+        // own, so walks cannot see each other.
+        let conn = Connection::open_in_memory().expect("a history database");
+        schema::apply_all(&conn).expect("the planner schema");
+        for walk in 0..200 {
+            let tasks = [
+                filed(&conn, "Book the offsite venue"),
+                filed(&conn, "Send the invitations"),
+                filed(&conn, "Order the catering"),
+            ];
+            let sessions = [format!("claude-{walk}"), format!("codex-{walk}")];
+            let mut archived = [false; 3];
+            for step in 0..30_i64 {
+                let at = 1 + step;
+                let pick = next(2) as usize;
+                let agent = sessions[pick].as_str();
+                let other = sessions[1 - pick].as_str();
+                let task = next(3) as usize;
+                if next(20) == 0 && !archived[task] {
+                    conn.execute(
+                        "UPDATE planning_tasks SET archived_at_ms = ?2 WHERE id = ?1",
+                        params![tasks[task], at],
+                    )
+                    .expect("archive the task");
+                    archived[task] = true;
+                    continue;
+                }
+                let kind = match next(3) {
+                    0 => Watched::Started,
+                    1 => Watched::Tool {
+                        name: "Bash".to_owned(),
+                        input: None,
+                    },
+                    _ => Watched::Turn { message: None },
+                };
+                let turn = matches!(kind, Watched::Turn { .. });
+                let before = (runs_of(&conn, agent), runs_of(&conn, other));
+                let result = watch(
+                    &conn,
+                    &tasks[task],
+                    "Claude Code",
+                    &WatchedStep {
+                        session_id: agent.to_owned(),
+                        task: tasks[task].clone(),
+                        folder: None,
+                        event_id: format!("{walk}-{step}"),
+                        step: kind,
+                    },
+                    at,
+                );
+                let context = format!("walk {walk} step {step}");
+                assert_eq!(
+                    runs_of(&conn, other),
+                    before.1,
+                    "{context}: another session's runs moved"
+                );
+                if archived[task] {
+                    assert!(result.is_err(), "{context}: an archived task took a step");
+                    assert_eq!(
+                        runs_of(&conn, agent),
+                        before.0,
+                        "{context}: a refused step changed runs"
+                    );
+                    continue;
+                }
+                let id = result.expect("a kept step");
+                assert!(open_runs(&conn, agent) <= 1, "{context}: two open runs");
+                let state = session(&conn, &id, at).expect("the run").state;
+                let expected = if turn {
+                    WorkSessionState::Complete
+                } else {
+                    WorkSessionState::Active
+                };
+                assert_eq!(state, expected, "{context}");
+            }
+        }
+    }
 }

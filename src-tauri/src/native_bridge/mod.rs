@@ -24,7 +24,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -464,10 +464,16 @@ fn serve(app: AppHandle, connection: Arc<Connection>, stream: UnixStream, regist
         let app = app.clone();
         let connection = Arc::clone(&connection);
         tauri::async_runtime::spawn(async move {
+            let started = Instant::now();
             let frame = match call(&app, &request.method, request.params.as_deref()).await {
                 Ok(result) => answer(request.id, &result),
                 Err(fault) => failure(request.id, &fault),
             };
+            log::debug!(
+                "Shell request {} answered in {:?}",
+                request.method,
+                started.elapsed()
+            );
             if !connection.send(frame) {
                 log::debug!("Native shell reply was not delivered: the connection is closed");
             }

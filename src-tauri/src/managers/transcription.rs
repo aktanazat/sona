@@ -76,6 +76,26 @@ const CLOUD_EVENT_POLL_INTERVAL: Duration = Duration::from_millis(20);
 #[cfg(feature = "cloud-realtime")]
 const CLOUD_FINALIZE_TIMEOUT: Duration = Duration::from_secs(8);
 
+/// parakeet-unified defaults to 1040 ms chunks with 1040 ms lookahead, so a
+/// spoken word reaches the screen about 1.5 s late. 560/560 halves that, and
+/// on real dictations its final text matched a full-context decode as well
+/// or better; the encoder then costs about 12% of real time on an M5 Pro.
+fn live_stream_options(variant: &str) -> StreamOptions {
+    if variant != "unified-en-0.6b" {
+        return StreamOptions::default();
+    }
+    StreamOptions {
+        family: Some(transcribe_cpp::StreamExtension::ParakeetBuffered(
+            transcribe_cpp::ParakeetBufferedStreamOptions {
+                left_ms: None,
+                chunk_ms: Some(560),
+                right_ms: Some(560),
+            },
+        )),
+        ..StreamOptions::default()
+    }
+}
+
 const ENGINE_PANIC_LOG_MESSAGE: &str = "Transcription engine panicked; the model has been unloaded";
 const ENGINE_PANIC_EVENT_MESSAGE: &str = "Transcription engine failed and the model was unloaded";
 const ENGINE_PANIC_ERROR_MESSAGE: &str =
@@ -1628,7 +1648,11 @@ impl TranscriptionManager {
                     .as_ref()
                     .map(transcribe_device_label)
                     .unwrap_or_else(|| "automatic".to_string());
-                let model_options = ModelOptions { backend, device };
+                let model_options = ModelOptions {
+                    backend,
+                    device,
+                    ..ModelOptions::default()
+                };
                 let model = Model::load_with(&model_path, &model_options).map_err(|e| {
                     let error_msg = format!("Failed to load whisper model {}: {}", model_id, e);
                     emit_loading_failed(&error_msg);
@@ -1649,7 +1673,14 @@ impl TranscriptionManager {
                 // loaded model's real ones (GGUF metadata) so badges/gating
                 // reflect runtime truth, not the pre-download probe. The
                 // load-completed event below triggers the frontend refresh.
-                let caps = session.model().capabilities();
+                let caps = session.model().capabilities().map_err(|e| {
+                    let error_msg = format!(
+                        "Failed to read capabilities of whisper model {}: {}",
+                        model_id, e
+                    );
+                    emit_loading_failed(&error_msg);
+                    anyhow::anyhow!(error_msg)
+                })?;
                 self.model_manager.set_runtime_capabilities(
                     model_id,
                     caps.supports_streaming,
@@ -2081,22 +2112,33 @@ impl TranscriptionManager {
         let (supports_streaming, supports_translate, languages) = match &engine {
             LoadedEngine::TranscribeCpp(session) => {
                 let model = session.model();
-                let caps = model.capabilities();
-                info!(
-                    "Live preview: model '{}' arch='{}' variant='{}' supports_streaming={} \
+                match model.capabilities() {
+                    Ok(caps) => {
+                        info!(
+                            "Live preview: model '{}' arch='{}' variant='{}' supports_streaming={} \
                  supports_translate={} languages={:?}",
-                    model_id,
-                    model.arch(),
-                    model.variant(),
-                    caps.supports_streaming,
-                    caps.supports_translate,
-                    caps.languages,
-                );
-                (
-                    caps.supports_streaming,
-                    caps.supports_translate,
-                    caps.languages,
-                )
+                            model_id,
+                            model.arch(),
+                            model.variant(),
+                            caps.supports_streaming,
+                            caps.supports_translate,
+                            caps.languages,
+                        );
+                        (
+                            caps.supports_streaming,
+                            caps.supports_translate,
+                            caps.languages,
+                        )
+                    }
+                    Err(e) => {
+                        warn!(
+                            "Live preview: model '{}' has no readable capabilities ({}); \
+                 using batch transcription",
+                            model_id, e
+                        );
+                        (false, false, Vec::new())
+                    }
+                }
             }
             _ => {
                 info!(
@@ -2191,10 +2233,9 @@ impl TranscriptionManager {
             // `Stream` borrows `session` mutably for its lifetime, so we can't
             // call `session.model()` once it exists.
             let backend = session.model().backend();
+            let stream_options = live_stream_options(&session.model().variant());
 
-            // StreamOptions::default() uses CommitPolicy::Auto and lets the
-            // family pick its own streaming strategy (no family-specific ext).
-            let mut stream = match session.stream(&run_options, &StreamOptions::default()) {
+            let mut stream = match session.stream(&run_options, &stream_options) {
                 Ok(s) => s,
                 Err(e) => {
                     error!("Failed to begin stream: {}", e);
@@ -2487,6 +2528,9 @@ impl TranscriptionManager {
         {
             return Ok(None);
         }
+        // Closing the audio lane wakes a worker waiting on it at once, after it
+        // has drained every frame, instead of at its next control poll.
+        drop(route.audio_tx);
         let finalized = match reply_rx.recv_timeout(STREAM_FINALIZE_REPLY_TIMEOUT) {
             Ok(Some(finalized)) => finalized,
             Ok(None) => return Ok(None),
@@ -2672,7 +2716,7 @@ impl TranscriptionManager {
             let mut model_detected_language: Option<String> = None;
             if let LoadedEngine::TranscribeCpp(session) = &engine {
                 let model = session.model();
-                let caps = model.capabilities();
+                let caps = model.capabilities()?;
                 let model_takes_initial_prompt = model.supports(Feature::InitialPrompt);
                 model_is_whisper = model.arch() == "whisper";
                 model_supports_translate = caps.supports_translate;
@@ -3895,7 +3939,7 @@ fn restricted_language_for_audio(
                 return Ok(None);
             }
             let options = RunOptions {
-                language: (!model.capabilities().supports_language_detect)
+                language: (!model.capabilities()?.supports_language_detect)
                     .then(|| normalize_cjk_language(primary).to_string()),
                 ..Default::default()
             };

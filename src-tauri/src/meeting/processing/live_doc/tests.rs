@@ -1159,3 +1159,50 @@ fn a_link_stops_showing_the_meeting_once_its_series_is_kept_on_this_mac() {
     assert_eq!(shared.state(SharePhase::Live).unwrap(), REMOVED);
     assert_eq!(live.share_phase(), SharePhase::Withdrawn);
 }
+
+/// Reading "1,000,500" as one long word made it a form of "1,000,000", so
+/// a new point that shared only a price folded into another and was lost.
+/// Held as a property over seeded sentence pairs: adding figures anywhere
+/// in either sentence never changes whether they say the same thing or
+/// stay on one topic.
+#[test]
+fn figures_never_decide_whether_two_points_say_the_same() {
+    let pool: Vec<&str> = "budget lobby garage fixtures quote approved council invoice schedule \
+         harbour timetable contract deposit venue the is at came cheaper launch confirmed \
+         installed payment review"
+        .split_whitespace()
+        .collect();
+    let figures: Vec<&str> = "$1,000,000 $1,000,500 40,000 $40,000 12.5 2026 3:30 100000"
+        .split_whitespace()
+        .collect();
+    let mut seed: u64 = 0xf16_0e55;
+    let mut next = move |bound: usize| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed % bound as u64) as usize
+    };
+    for round in 0..20_000 {
+        let mut sentence = |next: &mut dyn FnMut(usize) -> usize| -> (String, String) {
+            let words: Vec<&str> = (0..3 + next(6)).map(|_| pool[next(pool.len())]).collect();
+            let mut with_figures = words.clone();
+            for _ in 0..next(4) {
+                let at = next(with_figures.len() + 1);
+                with_figures.insert(at, figures[next(figures.len())]);
+            }
+            (words.join(" "), with_figures.join(" "))
+        };
+        let (said, said_with) = sentence(&mut next);
+        let (other, other_with) = sentence(&mut next);
+        assert_eq!(
+            says_the_same(&said_with, &other_with),
+            says_the_same(&said, &other),
+            "round {round}: {said_with:?} / {other_with:?}"
+        );
+        assert_eq!(
+            same_topic(&said_with, &other_with),
+            same_topic(&said, &other),
+            "round {round}: {said_with:?} / {other_with:?}"
+        );
+    }
+}

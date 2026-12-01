@@ -54,7 +54,15 @@ struct DictationMeetingSuggestion {
 }
 
 const DEBOUNCE: Duration = Duration::from_millis(30);
-const RELEASE_GRACE: Duration = Duration::from_millis(50);
+/// X11 auto-repeat sends a release/press pair while a key is held, so Linux
+/// waits this long before a release counts. The macOS and Windows listeners
+/// report a held key's repeats as presses alone; waiting there only delays
+/// every stop.
+const RELEASE_GRACE: Duration = if cfg!(target_os = "linux") {
+    Duration::from_millis(50)
+} else {
+    Duration::ZERO
+};
 
 /// A physical tap runs 80-150 ms from key-down to key-up, while deliberate
 /// hold-to-talk stays down well past this before releasing. A release this
@@ -2120,5 +2128,138 @@ mod tests {
             "a 100 ms tap latches however late it is read"
         );
         assert!(harness.is_recording());
+    }
+
+    /// One input of the cancel-question properties below, checked as it
+    /// lands. `asked` holds every question asked so far, oldest first.
+    ///
+    /// Two fixed bugs are held here: letting go of the key while the cancel
+    /// question is open stopped and pasted the dictation, and an old
+    /// question's answer could cancel a later dictation. Along the way, a run
+    /// is never handed over more often than one started.
+    fn cancel_question_step(harness: &mut Harness, asked: &mut Vec<u64>, action: u64, at: &str) {
+        let asking = matches!(
+            harness.state.stage,
+            Stage::Recording {
+                cancel_prompt: Some(_),
+                ..
+            }
+        );
+        let current = asked.last().copied();
+        let stops = harness.stops;
+        let stage = std::mem::discriminant(&harness.state.stage);
+        match action {
+            0 => harness.input(active_mode(), true, true),
+            1 => harness.input(active_mode(), false, true),
+            2 => {
+                harness.advance(RELEASE_GRACE);
+                harness.grace_expired();
+            }
+            3 => harness.advance(Duration::from_secs(31)),
+            4 => {
+                let effect = harness.cancel(CancelRequest::Ask);
+                if let Some(Effect::CancelWarning(Some(id))) = &effect {
+                    asked.push(*id);
+                }
+                harness.apply(effect);
+            }
+            5 | 6 => {
+                let Some(&prompt_id) = asked.last() else {
+                    return;
+                };
+                let choice = if action == 5 {
+                    DictationCancelChoice::Keep
+                } else {
+                    DictationCancelChoice::Cancel
+                };
+                let effect = harness.cancel(CancelRequest::Answer { prompt_id, choice });
+                harness.apply(effect);
+            }
+            7 => {
+                // An answer to the first question ever asked, which is stale
+                // once a later one was asked.
+                let Some(&stale) = asked.first() else {
+                    return;
+                };
+                if Some(stale) == current {
+                    return;
+                }
+                let effect = harness.cancel(CancelRequest::Answer {
+                    prompt_id: stale,
+                    choice: DictationCancelChoice::Cancel,
+                });
+                assert!(effect.is_none(), "{at}: a stale answer acted");
+                assert_eq!(
+                    std::mem::discriminant(&harness.state.stage),
+                    stage,
+                    "{at}: a stale answer moved the dictation"
+                );
+            }
+            8 => {
+                if harness.is_processing() {
+                    harness.processing_finished();
+                }
+            }
+            _ => harness.input(active_mode(), true, false),
+        }
+        if asking && matches!(action, 1..=3) {
+            assert_eq!(
+                harness.stops, stops,
+                "{at}: input stopped a dictation while the cancel question was open"
+            );
+        }
+        assert!(
+            harness.stops <= harness.starts,
+            "{at}: more runs handed over than started"
+        );
+    }
+
+    /// The cancel-question properties over 1,500 seeded walks of 40 inputs.
+    #[test]
+    fn no_input_order_stops_a_dictation_the_cancel_question_still_holds() {
+        let mut seed: u64 = 0x5eed_c0de;
+        let mut next = move |bound: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % bound
+        };
+        for walk in 0..1_500 {
+            let mut harness = Harness::new();
+            let mut asked = Vec::new();
+            for step in 0..40 {
+                let action = next(10);
+                cancel_question_step(
+                    &mut harness,
+                    &mut asked,
+                    action,
+                    &format!("walk {walk} step {step}"),
+                );
+            }
+        }
+    }
+
+    /// The same properties for every sequence of up to five inputs, all
+    /// 10^5 of them: a proof within that bound rather than a sample. The
+    /// release bug needs exactly five (press, 31 s, ask, release, grace).
+    #[test]
+    fn every_five_input_sequence_keeps_the_cancel_question_holding() {
+        const INPUTS: u64 = 10;
+        const LENGTH: u32 = 5;
+        for sequence in 0..INPUTS.pow(LENGTH) {
+            let mut harness = Harness::new();
+            let mut asked = Vec::new();
+            let mut rest = sequence;
+            for step in 0..LENGTH {
+                let action = rest % INPUTS;
+                rest /= INPUTS;
+                cancel_question_step(
+                    &mut harness,
+                    &mut asked,
+                    action,
+                    &format!("sequence {sequence:05} step {step}"),
+                );
+            }
+        }
     }
 }

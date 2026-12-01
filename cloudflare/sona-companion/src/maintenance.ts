@@ -473,8 +473,10 @@ async function purgeExpiredIdempotencyResults(
 }
 
 async function scheduleChangeCompaction(env: Env, now: number): Promise<void> {
+  /* The unary plus keeps the planner on changes_retention, so the sweep reads
+   * only changes past retention instead of every vault's whole feed. */
   const candidates = await env.DB.prepare(
-    "SELECT changes.vault_id FROM changes WHERE changes.created_at < ? AND NOT EXISTS (SELECT 1 FROM maintenance_jobs WHERE maintenance_jobs.vault_id = changes.vault_id AND maintenance_jobs.job_class = 'compact_changes' AND maintenance_jobs.state IN ('queued', 'running')) GROUP BY changes.vault_id ORDER BY MIN(changes.created_at), changes.vault_id LIMIT ?",
+    "SELECT changes.vault_id FROM changes WHERE changes.created_at < ? AND NOT EXISTS (SELECT 1 FROM maintenance_jobs WHERE maintenance_jobs.vault_id = changes.vault_id AND maintenance_jobs.job_class = 'compact_changes' AND maintenance_jobs.state IN ('queued', 'running')) GROUP BY +changes.vault_id ORDER BY MIN(changes.created_at), changes.vault_id LIMIT ?",
   )
     .bind(now - CHANGE_RETENTION_MS, MAINTENANCE_PAGE_SIZE)
     .all<{ vault_id: string }>();

@@ -3858,6 +3858,112 @@ mod tests {
         Ok(())
     }
 
+    /// Plays `steps` over `ids.len()` cores sharing one runtime folder, then
+    /// stops them all. Each step is a core and what it does: 0 start (only
+    /// from off, as `reconcile` starts it), 1 tick, 2 stop. After every step
+    /// at most one core serves (OneBelievesServing) and the lease names it
+    /// (ServingHoldsLease); at the end, while a core is on and none serves,
+    /// one more tick of each core on makes one serve (SomeoneServes).
+    fn play_lease(
+        paths: &RuntimePaths,
+        settings: &AgentBridgeSettings,
+        ids: &[String],
+        steps: &[(usize, usize)],
+    ) -> Result<(), Box<dyn Error>> {
+        let mut cores = ids
+            .iter()
+            .map(|id| AgentBridgeCore::new(paths.clone(), id.clone()))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut on = vec![false; cores.len()];
+        let mut now = 1_000;
+        let serving = |cores: &[AgentBridgeCore]| -> Vec<usize> {
+            (0..cores.len())
+                .filter(|&at| cores[at].status(settings).running)
+                .collect()
+        };
+        for (step, &(core, action)) in steps.iter().enumerate() {
+            now += 1;
+            match action {
+                0 if !on[core] => {
+                    on[core] = true;
+                    let _ = cores[core].start(settings, now);
+                }
+                0 => {}
+                1 => {
+                    let _ = cores[core].tick(settings, now);
+                }
+                _ => {
+                    on[core] = false;
+                    cores[core].stop();
+                }
+            }
+            let now_serving = serving(&cores);
+            assert!(now_serving.len() <= 1, "{steps:?} step {step}: two serve");
+            for &at in &now_serving {
+                assert_eq!(
+                    paths.read_lease()?.app_instance_id,
+                    ids[at],
+                    "{steps:?} step {step}: the lease names another"
+                );
+            }
+        }
+        if serving(&cores).is_empty() && on.contains(&true) {
+            for at in 0..cores.len() {
+                if on[at] {
+                    now += 1;
+                    let _ = cores[at].tick(settings, now);
+                }
+            }
+            assert_eq!(serving(&cores).len(), 1, "{steps:?}: nobody serves");
+        }
+        for core in &mut cores {
+            core.stop();
+        }
+        assert!(
+            paths.read_lease().is_err(),
+            "{steps:?}: a lease outlived every core"
+        );
+        Ok(())
+    }
+
+    /// The invariants of tla/AgentBridgeLeaseFixed.tla on the cores
+    /// themselves: every sequence of up to five starts, ticks and stops by
+    /// two cores, then 300 seeded walks of 24 by three.
+    #[test]
+    fn bridge_cores_in_every_order_leave_one_serving() -> Result<(), Box<dyn Error>> {
+        let root = test_root("lease-orders")?;
+        let paths = RuntimePaths::from_root(root.clone(), true)?;
+        let settings = enabled_settings(wire::project_hash(&root)?);
+        let ids: Vec<String> = ["a", "b", "c"]
+            .iter()
+            .map(|name| opaque_hash(&[name.as_bytes()]))
+            .collect();
+        for sequence in 0..6_usize.pow(5) {
+            let mut rest = sequence;
+            let steps: Vec<(usize, usize)> = (0..5)
+                .map(|_| {
+                    let step = (rest % 2, rest / 2 % 3);
+                    rest /= 6;
+                    step
+                })
+                .collect();
+            play_lease(&paths, &settings, &ids[..2], &steps)?;
+        }
+        let mut seed: u64 = 0x1ea5_e5ed;
+        let mut next = move |bound: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            (seed % bound) as usize
+        };
+        for _ in 0..300 {
+            let steps: Vec<(usize, usize)> = (0..24).map(|_| (next(3), next(3))).collect();
+            play_lease(&paths, &settings, &ids, &steps)?;
+        }
+        fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
     /// The serving app holds the owner lock, so a lease that disappears
     /// under it is written again instead of leaving hooks without one.
     #[test]
