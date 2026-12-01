@@ -107,7 +107,7 @@ hmac = "0.12"
 # transcribe-rs is now ONNX-only (Parakeet, Moonshine, SenseVoice, GigaAM,
 # Canary, Cohere). Per-platform backend features are added in the target tables.
 transcribe-rs = { version = "0.3.8", features = ["onnx"] }
-transcribe-cpp = { version = "0.2.0", default-features = false }
+transcribe-cpp = { version = "0.5.2", default-features = false }
 handy-keys = "0.3.4"
 ferrous-opencc = "0.2.3"
 clap = { version = "4", features = ["derive"] }
@@ -192,17 +192,17 @@ winreg = "0.55"
 # signtool verify entirely. The build must pin -DGGML_NATIVE=OFF so the
 # static build targets a portable ARM baseline, not the build machine's CPU.
 [target.'cfg(all(windows, target_arch = "x86_64"))'.dependencies]
-transcribe-cpp = { version = "0.2.0", default-features = false, features = [
+transcribe-cpp = { version = "0.5.2", default-features = false, features = [
   "dynamic-backends",
   "vulkan",
 ] }
 
 [target.'cfg(all(windows, target_arch = "aarch64"))'.dependencies]
-transcribe-cpp = { version = "0.2.0", default-features = false }
+transcribe-cpp = { version = "0.5.2", default-features = false }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 tauri-nspanel = { git = "https://github.com/ahkohd/tauri-nspanel", branch = "v2.1" }
-transcribe-cpp = { version = "0.2.0", default-features = false, features = ["metal"] }
+transcribe-cpp = { version = "0.5.2", default-features = false, features = ["metal"] }
 # CoreML stays a per-session experiment. Cargo unifies these target-only
 # features with the CPU baseline above only for macOS builds.
 ort = { version = "=2.0.0-rc.12", default-features = false, features = ["std", "ndarray", "coreml"] }
@@ -298,7 +298,7 @@ gtk = "0.18"
 # typed `atspi` wrapper would add a crate and an async runtime for the same
 # five method calls.
 zbus = "5"
-transcribe-cpp = { version = "0.2.0", default-features = false, features = [
+transcribe-cpp = { version = "0.5.2", default-features = false, features = [
   "dynamic-backends",
   "vulkan",
 ] }

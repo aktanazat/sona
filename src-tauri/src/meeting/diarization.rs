@@ -22,8 +22,8 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::SystemTime;
 use transcribe_cpp::{
-    Diarize, Model as SortformerModel, RunExtension, RunOptions, Session as SortformerRunSession,
-    SortformerPreset, SortformerStreamOptions, SpeakerSegment,
+    DiarizeExtension, DiarizeOptions, DiarizeSession, Model as SortformerModel,
+    SortformerDiarizeOptions, SortformerPreset, SpeakerSegment,
 };
 
 pub(crate) const SAMPLE_RATE_HZ: usize = 16_000;
@@ -828,7 +828,7 @@ pub(crate) struct DiarizationSpeakerSpan {
 /// per window instead would restart the speaker cache each time and renumber
 /// every speaker, which is exactly the cross-window identity the caller needs.
 pub struct SortformerDiarizationSession {
-    session: SortformerRunSession,
+    session: DiarizeSession,
     buffer: PrimingBuffer,
     timeline: Vec<SpeakerTurn>,
     exclusive_spans: Vec<DiarizationSpeakerSpan>,
@@ -889,7 +889,7 @@ impl SortformerDiarizationSession {
         }
         let model = SortformerModel::load(path).map_err(|_| DiarizationError::ModelInvalid)?;
         let session = model
-            .session()
+            .diarize_session()
             .map_err(|_| DiarizationError::InferenceFailed)?;
         Ok(Self {
             session,
@@ -919,21 +919,19 @@ impl SortformerDiarizationSession {
             self.primed = true;
             return Ok(());
         }
-        let options = RunOptions {
-            diarize: Diarize::On,
+        let options = DiarizeOptions {
             // Post-hoc diarization of a finished track: the crate documents
             // very-high-latency as the offline-file operating point, and it is
             // the point the published DER for this checkpoint was measured at.
-            family: Some(RunExtension::Sortformer(SortformerStreamOptions {
+            family: Some(DiarizeExtension::Sortformer(SortformerDiarizeOptions {
                 preset: Some(SortformerPreset::VeryHighLatency),
             })),
-            ..RunOptions::default()
         };
-        let transcript = self
+        let segments = self
             .session
             .run(&pcm, &options)
             .map_err(|_| DiarizationError::InferenceFailed)?;
-        self.timeline = timeline_from_segments(&transcript.speaker_segments, base);
+        self.timeline = timeline_from_segments(&segments, base);
         self.exclusive_spans = exclusive_spans_from_timeline(&self.timeline);
         self.primed = true;
         Ok(())
