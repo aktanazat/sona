@@ -76,6 +76,8 @@ mod reel_tests;
 mod remote_intelligence_tests;
 mod said;
 pub(crate) use said::{SaidWords, Within};
+#[cfg(test)]
+pub(crate) mod schema_tests;
 mod search_projection;
 pub(crate) mod series;
 #[cfg(test)]
@@ -1717,6 +1719,8 @@ static MIGRATIONS: &[M] = &[
         CREATE INDEX IF NOT EXISTS workflow_runs_latest_idx
             ON workflow_runs(workflow_id, started_at_utc_ms DESC, id DESC);",
     ),
+    // Deleting a saved prompt checks its run log, which grows with every run.
+    M::up("CREATE INDEX saved_prompt_runs_prompt_idx ON saved_prompt_runs(prompt_id);"),
 ];
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum StoreError {
