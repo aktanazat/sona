@@ -1099,29 +1099,33 @@ fn duplicate_of(keys: &[&str]) -> Option<i64> {
     digits.parse().ok()
 }
 
-/// "nineteen", "forty two", "one hundred and five": a number said in
-/// words, every word part of it.
+/// "nineteen", "forty two", "one hundred and five", "one thousand and
+/// twenty four": a number said in words, every word part of it.
 fn spoken_number(words: &[&str]) -> Option<i64> {
     const ONES: &str = "zero one two three four five six seven eight nine ten eleven twelve \
                         thirteen fourteen fifteen sixteen seventeen eighteen nineteen";
     const TENS: &str = "twenty thirty forty fifty sixty seventy eighty ninety";
-    let mut number = None;
+    // Thousands already said, and the group of three digits being said.
+    let mut thousands = 0;
+    let mut group: Option<i64> = None;
+    let mut said_any = false;
     for word in words.iter().flat_map(|word| word.split('-')) {
-        let so_far = number.unwrap_or(0);
-        let said = if let Some(one) = ONES.split(' ').position(|said| said == word) {
-            so_far + i64::try_from(one).ok()?
+        let so_far = group.unwrap_or(0);
+        if let Some(one) = ONES.split(' ').position(|said| said == word) {
+            group = Some(so_far + i64::try_from(one).ok()?);
         } else if let Some(ten) = TENS.split(' ').position(|said| said == word) {
-            so_far + 20 + 10 * i64::try_from(ten).ok()?
+            group = Some(so_far + 20 + 10 * i64::try_from(ten).ok()?);
         } else if word == "hundred" {
-            so_far.max(1) * 100
-        } else if word == "and" && number.is_some() {
-            so_far
-        } else {
+            group = Some(so_far.max(1) * 100);
+        } else if word == "thousand" && thousands == 0 {
+            thousands = so_far.max(1) * 1000;
+            group = None;
+        } else if word != "and" || !said_any {
             return None;
-        };
-        number = Some(said);
+        }
+        said_any = true;
     }
-    number
+    said_any.then(|| thousands + group.unwrap_or(0))
 }
 
 /// The fields one clause sets, read as the command it would be with "it"
@@ -1334,6 +1338,74 @@ mod tests {
                 reason: Some("not mine".to_owned())
             })
         );
+    }
+
+    /// Every task number up to 9999 the way speech writes it out
+    /// ("forty-two", "forty two", "one hundred and five", "two thousand and
+    /// twelve") names that task. The speech model wrote "S-19" as "S
+    /// nineteen" and triage read it as a decline with that sentence as its
+    /// reason; numbers from 1000 up were still read that way.
+    #[test]
+    fn every_task_number_said_in_words_names_that_task() {
+        let ones: Vec<&str> = "zero one two three four five six seven eight nine ten eleven \
+                               twelve thirteen fourteen fifteen sixteen seventeen eighteen \
+                               nineteen"
+            .split_whitespace()
+            .collect();
+        let tens: Vec<&str> = "twenty thirty forty fifty sixty seventy eighty ninety"
+            .split_whitespace()
+            .collect();
+        let below_hundred = |n: usize, joiner: &str| -> String {
+            match n {
+                0..=19 => ones[n].to_owned(),
+                _ if n % 10 == 0 => tens[n / 10 - 2].to_owned(),
+                _ => format!("{}{joiner}{}", tens[n / 10 - 2], ones[n % 10]),
+            }
+        };
+        // Each way to say 1..=999, with and without "and".
+        let below_thousand = |n: usize, joiner: &str| -> Vec<String> {
+            if n < 100 {
+                vec![below_hundred(n, joiner)]
+            } else if n % 100 == 0 {
+                vec![format!("{} hundred", ones[n / 100])]
+            } else {
+                let rest = below_hundred(n % 100, joiner);
+                vec![
+                    format!("{} hundred {rest}", ones[n / 100]),
+                    format!("{} hundred and {rest}", ones[n / 100]),
+                ]
+            }
+        };
+        for number in 1..=9999_usize {
+            let mut spellings = Vec::new();
+            for joiner in [" ", "-"] {
+                if number < 1000 {
+                    spellings.extend(below_thousand(number, joiner));
+                } else if number % 1000 == 0 {
+                    spellings.push(format!("{} thousand", ones[number / 1000]));
+                } else {
+                    for rest in below_thousand(number % 1000, joiner) {
+                        let thousands = ones[number / 1000];
+                        spellings.push(format!("{thousands} thousand {rest}"));
+                        spellings.push(format!("{thousands} thousand and {rest}"));
+                    }
+                }
+            }
+            for words in spellings {
+                for said in [
+                    format!("Decline, duplicate of S {words}."),
+                    format!("it's a dupe of number {words}"),
+                ] {
+                    assert_eq!(
+                        decided(&said).0,
+                        Some(TriageVerdict::Duplicate {
+                            number: i64::try_from(number).expect("small")
+                        }),
+                        "{said:?}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
