@@ -1383,3 +1383,141 @@ fn filter_text(view: &ExternalProjectView) -> String {
         format!("{:?}", view.group_by).to_lowercase()
     )
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::planning::ProjectStatus;
+    use crate::query::external::tracker::catalog::ExternalWorkPersonRef;
+
+    fn project(id: usize, pick: &mut impl FnMut(u64) -> u64) -> ExternalWorkProject {
+        let person = |id: &str, name: &str| ExternalWorkPersonRef {
+            id: id.to_owned(),
+            name: name.to_owned(),
+        };
+        let statuses = [
+            ProjectStatus::Backlog,
+            ProjectStatus::Planned,
+            ProjectStatus::Active,
+            ProjectStatus::Paused,
+            ProjectStatus::Completed,
+            ProjectStatus::Canceled,
+        ];
+        let priorities = [
+            Priority::None,
+            Priority::Urgent,
+            Priority::High,
+            Priority::Medium,
+            Priority::Low,
+        ];
+        let healths = [
+            ProjectListHealth::OnTrack,
+            ProjectListHealth::AtRisk,
+            ProjectListHealth::OffTrack,
+            ProjectListHealth::Outdated,
+        ];
+        // Label names are unique ignoring case (`planning_labels_name`), so a
+        // project carries each at most once.
+        let labels = ["Ops", "Launch", "Q4", "Design"]
+            .into_iter()
+            .filter(|_| pick(2) == 0)
+            .map(str::to_owned)
+            .collect();
+        ExternalWorkProject {
+            id: format!("project-{id}"),
+            name: format!("Project {id}"),
+            details: None,
+            summary: None,
+            status: statuses[pick(6) as usize],
+            status_name: None,
+            priority: priorities[pick(5) as usize],
+            icon: None,
+            lead: (pick(2) == 0).then(|| person("p1", "Dana")),
+            lead_is_self: pick(3) == 0,
+            members: Vec::new(),
+            members_include_self: false,
+            start: None,
+            start_at_ms: None,
+            start_resolution: None,
+            target: None,
+            target_at_ms: (pick(2) == 0)
+                .then(|| 1_790_000_000_000 + 1_000_000_000 * pick(9) as i64),
+            target_resolution: None,
+            hue: None,
+            labels,
+            links: Vec::new(),
+            archived: false,
+            trashed_at_ms: None,
+            latest_update_at_ms: None,
+            open_tasks: 0,
+            done_tasks: 0,
+            milestones: 0,
+            initiative: (pick(2) == 0).then(|| person("i1", "Growth")),
+            update_every_weeks: None,
+            update_hour: 9,
+            health: healths[pick(4) as usize],
+            position: 0,
+            created_at_ms: 0,
+            updated_at_ms: 0,
+            label_ids: Vec::new(),
+            initiative_status: None,
+            revision: 1,
+        }
+    }
+
+    /// Grouping by label once left unlabeled projects out of every group.
+    /// Held for every grouping now: each project shows in at least one
+    /// group, never twice in the same group, and no group is empty.
+    #[test]
+    fn every_grouping_shows_every_project_once_per_group() {
+        let mut seed: u64 = 0x9e0_c0de;
+        let mut pick = move |bound: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % bound
+        };
+        let groupings = [
+            ProjectGroupBy::Status,
+            ProjectGroupBy::Lead,
+            ProjectGroupBy::Priority,
+            ProjectGroupBy::Quarter,
+            ProjectGroupBy::Health,
+            ProjectGroupBy::Initiative,
+            ProjectGroupBy::Label,
+        ];
+        for round in 0..500 {
+            let projects: Vec<_> = (0..pick(8) as usize)
+                .map(|id| project(id, &mut pick))
+                .collect();
+            for by in groupings {
+                let groups = project_groups(&projects, by).expect("a grouping");
+                for project in &projects {
+                    assert!(
+                        groups
+                            .iter()
+                            .any(|group| group.projects.contains(&project.id)),
+                        "round {round}: {by:?} left out {:?} (labels {:?})",
+                        project.id,
+                        project.labels
+                    );
+                }
+                for group in &groups {
+                    assert!(
+                        !group.projects.is_empty(),
+                        "round {round}: empty {by:?} group"
+                    );
+                    let mut ids = group.projects.clone();
+                    ids.sort();
+                    ids.dedup();
+                    assert_eq!(
+                        ids.len(),
+                        group.projects.len(),
+                        "round {round}: {by:?} group {:?} lists a project twice",
+                        group.key
+                    );
+                }
+            }
+        }
+    }
+}
