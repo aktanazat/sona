@@ -2129,4 +2129,105 @@ mod tests {
         );
         assert!(harness.is_recording());
     }
+
+    /// Two fixed bugs, held as properties over every input order a seeded
+    /// walk reaches rather than the one order each regression test replays:
+    /// letting go of the key while the cancel question is open stopped and
+    /// pasted the dictation, and an old question's answer could cancel a
+    /// later dictation. Along the way, a run is never handed over more often
+    /// than one started.
+    #[test]
+    fn no_input_order_stops_a_dictation_the_cancel_question_still_holds() {
+        let mut seed: u64 = 0x5eed_c0de;
+        let mut next = move |bound: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % bound
+        };
+        for walk in 0..1_500 {
+            let mut harness = Harness::new();
+            let mut asked: Vec<u64> = Vec::new();
+            for step in 0..40 {
+                let asking = matches!(
+                    harness.state.stage,
+                    Stage::Recording {
+                        cancel_prompt: Some(_),
+                        ..
+                    }
+                );
+                let current = asked.last().copied();
+                let stops = harness.stops;
+                let stage = std::mem::discriminant(&harness.state.stage);
+                let action = next(10);
+                match action {
+                    0 => harness.input(active_mode(), true, true),
+                    1 => harness.input(active_mode(), false, true),
+                    2 => {
+                        harness.advance(RELEASE_GRACE);
+                        harness.grace_expired();
+                    }
+                    3 => harness.advance(Duration::from_secs(31)),
+                    4 => {
+                        let effect = harness.cancel(CancelRequest::Ask);
+                        if let Some(Effect::CancelWarning(Some(id))) = &effect {
+                            asked.push(*id);
+                        }
+                        harness.apply(effect);
+                    }
+                    5 | 6 => {
+                        let Some(&prompt_id) = asked.last() else {
+                            continue;
+                        };
+                        let choice = if action == 5 {
+                            DictationCancelChoice::Keep
+                        } else {
+                            DictationCancelChoice::Cancel
+                        };
+                        let effect = harness.cancel(CancelRequest::Answer { prompt_id, choice });
+                        harness.apply(effect);
+                    }
+                    7 => {
+                        // An answer to the first question ever asked, which is
+                        // stale once a later one was asked.
+                        let Some(&stale) = asked.first() else {
+                            continue;
+                        };
+                        if Some(stale) == current {
+                            continue;
+                        }
+                        let effect = harness.cancel(CancelRequest::Answer {
+                            prompt_id: stale,
+                            choice: DictationCancelChoice::Cancel,
+                        });
+                        assert!(
+                            effect.is_none(),
+                            "walk {walk} step {step}: a stale answer acted"
+                        );
+                        assert_eq!(
+                            std::mem::discriminant(&harness.state.stage),
+                            stage,
+                            "walk {walk} step {step}: a stale answer moved the dictation"
+                        );
+                    }
+                    8 => {
+                        if harness.is_processing() {
+                            harness.processing_finished();
+                        }
+                    }
+                    _ => harness.input(active_mode(), true, false),
+                }
+                if asking && matches!(action, 1 | 2 | 3) {
+                    assert_eq!(
+                        harness.stops, stops,
+                        "walk {walk} step {step}: input stopped a dictation while the cancel question was open"
+                    );
+                }
+                assert!(
+                    harness.stops <= harness.starts,
+                    "walk {walk} step {step}: more runs handed over than started"
+                );
+            }
+        }
+    }
 }
