@@ -1961,6 +1961,10 @@ pub struct AppSettings {
     /// means none.
     #[serde(default)]
     pub work_triage_auto_apply: Vec<crate::planning::work::triage_auto::TriageAutoField>,
+    /// Whether Sona sorts open work by who acts next on its own, judging
+    /// each task through the user's `omp`. Off by default.
+    #[serde(default)]
+    pub work_sort_enabled: bool,
 }
 
 fn default_work_digest_enabled() -> bool {
@@ -2699,6 +2703,7 @@ pub fn get_default_settings() -> AppSettings {
         work_auto_close_stale_days: None,
         work_auto_archive_days: None,
         work_triage_auto_apply: Vec::new(),
+        work_sort_enabled: false,
     };
     settings.modes = default_modes(&settings);
     ensure_mode_settings(&mut settings);

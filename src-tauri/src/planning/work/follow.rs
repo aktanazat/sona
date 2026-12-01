@@ -1164,6 +1164,7 @@ fn tick(app: &AppHandle, prompts: &dyn PromptPresenter, now_ms: i64) -> Result<(
         changed.extend(housekeeping.archived_tasks);
         super::tasks_changed(app, changed);
     }
+    super::sort::tick(app, &history, now_ms)?;
     Ok(())
 }
 

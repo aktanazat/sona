@@ -656,12 +656,13 @@ enum TaskListing {
         }
     }
 
-    /// My work: open tasks one way, by what presses first, under the ones
+    /// My work: the open tasks `belongs` picks, by what presses first, under the ones
     /// today's plan picked, in the order they were picked. Waits whose day
     /// to ask has come lead the rest, the longest waiting first.
-    static func myWork(_ rows: [WorkItemRow], direction: WorkDirection, now: Int64, focus: [String] = []) -> [TaskGroup] {
+    static func myWork(_ rows: [WorkItemRow], now: Int64, focus: [String] = [],
+                       belongs: (WorkItemRow) -> Bool) -> [TaskGroup] {
         let shown = Filter(WorkQuery(), now: now)
-        let open = rows.filter { $0.direction == direction && $0.status.isOpen && shown.matches($0) }
+        let open = rows.filter { belongs($0) && $0.status.isOpen && shown.matches($0) }
         let byId = Dictionary(open.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let focused = focus.compactMap { byId[$0] }
         let picked = Set(focused.map(\.id))

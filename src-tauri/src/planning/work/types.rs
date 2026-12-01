@@ -966,6 +966,8 @@ pub struct WorkCounts {
     pub waiting_on: u32,
     /// Waiting-on work whose follow-up moment has come.
     pub waiting_on_stale: u32,
+    /// Open work an agent holds, whoever owns it.
+    pub agents_open: u32,
 }
 
 /// One local day's plan: the tasks picked to focus on, in the order they
@@ -1136,6 +1138,10 @@ pub struct WorkItemDetail {
     /// Emoji reactions on the task itself.
     #[serde(default)]
     pub reactions: Vec<WorkReaction>,
+    /// Who Sona's sorter last said acts next on it, and why; none until it
+    /// judged the task.
+    #[serde(default)]
+    pub sort: Option<super::sort::SortVerdict>,
 }
 
 /// Sent after every committed change to tracker items, with the items it

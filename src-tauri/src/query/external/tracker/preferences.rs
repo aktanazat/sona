@@ -207,6 +207,9 @@ pub enum SettingKey {
     /// Fields Triage fills by itself when every similar task agrees: a comma
     /// list of project, labels and owner, or off.
     TriageAutoApply,
+    /// Sort open work by who acts next on its own, judging each task
+    /// through `omp`: true or false.
+    SortOpenWork,
     /// Snippet expansion: true or false.
     Snippets,
     /// Text replacements: true or false.
@@ -1070,6 +1073,10 @@ fn setting_change<'a>(args: &'a SettingArgs) -> SettingsChange<'a> {
         SettingKey::TriageAutoApply => (
             show(|s| json!(s.work_triage_auto_apply)),
             apply(move |s| Ok(s.work_triage_auto_apply = auto_fields(value)?)),
+        ),
+        SettingKey::SortOpenWork => (
+            show(|s| json!(s.work_sort_enabled)),
+            apply(move |s| Ok(s.work_sort_enabled = flag(value)?)),
         ),
         SettingKey::Snippets => (
             show(|s| json!(s.snippets_enabled)),

@@ -43,9 +43,11 @@ extension AppModel {
         guard let items = work.items else { return [] }
         switch workFocus.tab {
         case .owe:
-            return TaskListing.myWork(items, direction: .mine, now: now, focus: rituals.focus)
+            return TaskListing.myWork(items, now: now, focus: rituals.focus) { $0.direction == .mine }
         case .waiting:
-            return TaskListing.myWork(items, direction: .waitingOn, now: now)
+            return TaskListing.myWork(items, now: now) { $0.direction == .waitingOn }
+        case .agents:
+            return TaskListing.myWork(items, now: now) { $0.doer != nil }
         case .ready:
             return TaskListing.ready(items, now: now)
         case .cycle:
@@ -204,6 +206,8 @@ private struct TasksList: View {
             TaskEmpty(line: "Nobody owes you anything.")
         case .ready:
             TaskEmpty(line: "Nothing ready. Every Todo task is blocked or snoozed.")
+        case .agents:
+            TaskEmpty(line: "No agent holds any open work.")
         case .cycle:
             TaskEmpty(line: "No cycles yet.")
         case .all, .view:
@@ -326,6 +330,7 @@ private struct TaskTabs: View {
             HStack(spacing: 2) {
                 tab(.owe, title: "I owe", count: counts?.mineOpen)
                 tab(.waiting, title: "Waiting on", count: counts?.waitingOn)
+                tab(.agents, title: "Agents", count: counts?.agentsOpen)
                 tab(.ready, title: "Ready", count: nil)
                 if !model.work.cycles.isEmpty {
                     tab(.cycle, title: model.work.currentCycle.map { "Cycle \($0.number)" } ?? "Cycles", count: nil)

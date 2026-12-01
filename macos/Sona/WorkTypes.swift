@@ -513,6 +513,8 @@ struct WorkCounts: Codable, Equatable {
     var waitingOn: Int
     /// Waiting-on work whose follow-up moment has come.
     var waitingOnStale: Int
+    /// Open work an agent holds, whoever owns it.
+    var agentsOpen: Int
 }
 
 /// One local day's plan: the tasks picked to focus on, in the order they
@@ -695,6 +697,31 @@ struct WorkItemDetail: Decodable, Equatable {
     var comments: [WorkComment]
     var attachments: [WorkAttachment]
     var reactions: [WorkReaction]
+    /// Who Sona's sorter last said acts next on it, and why.
+    var sort: WorkSortVerdict?
+}
+
+/// Who Sona's sorter last said acts next on a task, and why.
+struct WorkSortVerdict: Decodable, Equatable {
+    enum Call: String, Decodable {
+        case needsYou = "needs_you", waiting, agent, done, moot, duplicate
+
+        var title: String {
+            switch self {
+            case .needsYou: "Needs you"
+            case .waiting: "Waiting on someone"
+            case .agent: "An agent can finish it"
+            case .done: "Done"
+            case .moot: "Nothing left to do"
+            case .duplicate: "A duplicate"
+            }
+        }
+    }
+
+    var call: Call
+    /// Something live is held up on it this week.
+    var heldUp: Bool
+    var reason: String
 }
 
 /// The `work-changed` event: the items one committed change touched, or
