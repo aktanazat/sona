@@ -704,9 +704,9 @@ impl Tracker<'_> {
         let target = Self::pick_initiative(&args.initiative, &all)?;
         let projects = self.every_project()?;
         let project = Self::pick_project(&args.project, &projects)?;
-        let operation_id = args
-            .write
-            .operation_id("initiative-add-project", &(&target.id, &project.id))?;
+        // A new operation each time: adding the project again after it was
+        // taken out must add it, not replay the first add.
+        let operation_id = args.write.fresh_operation_id();
         let initiative = if args.dry_run {
             self.rehearse(|conn| {
                 initiatives::add_project(conn, &target.id, &project.id, super::now_ms())
@@ -745,9 +745,7 @@ impl Tracker<'_> {
                 format!("{} is not in {}.", project.title, target.name),
             ));
         }
-        let operation_id = args
-            .write
-            .operation_id("initiative-remove-project", &(&target.id, &project.id))?;
+        let operation_id = args.write.fresh_operation_id();
         let initiative = if args.dry_run {
             self.rehearse(|conn| initiatives::remove_project(conn, &project.id))?
         } else {

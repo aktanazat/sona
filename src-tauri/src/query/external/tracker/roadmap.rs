@@ -848,9 +848,10 @@ impl Tracker<'_> {
             let milestone = super::catalog::pick_milestone(value, &milestones)?;
             order.push(milestone.id.clone());
         }
-        let operation_id = args
-            .write
-            .operation_id("milestone-reorder", &(&project.id, &order))?;
+        // A new operation each time: an id named by the order would replay
+        // the first reorder to an order after the milestones were moved away
+        // from it and back, as `project-move` once did.
+        let operation_id = args.write.fresh_operation_id();
         let placed = if args.dry_run {
             self.rehearse(|conn| catalog::reorder_milestones(conn, &project.id, &order, now_ms()))?
         } else {
