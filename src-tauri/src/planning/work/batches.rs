@@ -313,7 +313,7 @@ fn summary(conn: &Connection, batch_key: &str) -> Result<String> {
         ),
         (
             count_to(MoveKind::SortedPriority, &|to| to == "2"),
-            "raised {} that hold something up this week",
+            "raised {} held up this week",
         ),
         (
             count_to(MoveKind::SortedPriority, &|to| to == "4"),

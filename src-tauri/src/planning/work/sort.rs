@@ -46,13 +46,21 @@ pub(crate) const SORT_MIGRATION: &str = "CREATE TABLE planning_sort_verdicts (
 CREATE TABLE planning_sort_runs (
     started_at_ms INTEGER NOT NULL,
     change_seq INTEGER NOT NULL,
+    expires_at_ms INTEGER NOT NULL,
     finished_at_ms INTEGER,
     judged INTEGER,
     moved INTEGER,
     error TEXT
 );
+CREATE TABLE planning_sort_skips (
+    task_id TEXT PRIMARY KEY NOT NULL,
+    facts_hash TEXT NOT NULL,
+    tried_at_ms INTEGER NOT NULL,
+    why TEXT NOT NULL
+);
 CREATE TRIGGER planning_sort_verdicts_delete AFTER DELETE ON planning_tasks BEGIN
     DELETE FROM planning_sort_verdicts WHERE task_id = old.id;
+    DELETE FROM planning_sort_skips WHERE task_id = old.id;
 END;";
 
 /// The model each task is judged with.
@@ -323,6 +331,16 @@ fn gather(conn: &Connection, people: &HashMap<String, String>) -> Result<Vec<Gat
                 .insert(row.get(1)?);
         }
     }
+    let made_by_you: HashSet<String> = conn
+        .prepare(
+            "SELECT task_id FROM planning_task_activity WHERE actor = 'me' AND kind = 'created'",
+        )?
+        .query_map([], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let handed_before: HashSet<String> = conn
+        .prepare("SELECT DISTINCT target_id FROM planning_sona_moves WHERE kind = 'sorted_handed'")?
+        .query_map([], |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
     let sessions: HashMap<String, i64> = conn
         .prepare(
             "SELECT task_id, MAX(MAX(created_at_ms, COALESCE(heartbeat_at_ms, 0),
@@ -345,7 +363,19 @@ fn gather(conn: &Connection, people: &HashMap<String, String>) -> Result<Vec<Gat
             text.push_str(comment);
         }
         let shown = all_comments[all_comments.len().saturating_sub(COMMENTS_SHOWN)..].to_vec();
-        let set = set_by_you.remove(&item.id).unwrap_or_default();
+        let mut set = set_by_you.remove(&item.id).unwrap_or_default();
+        let doer = doers.get(&item.id).map(|doer| doer.agent.clone());
+        if made_by_you.contains(&item.id) {
+            if matches!(item.owner(), WorkOwner::Person { .. }) {
+                set.insert("owner".to_owned());
+            }
+            if item.priority != 0 {
+                set.insert("priority".to_owned());
+            }
+        }
+        if doer.is_none() && handed_before.contains(&item.id) {
+            set.insert("agent".to_owned());
+        }
         let mut set_list: Vec<String> = set.iter().cloned().collect();
         set_list.sort();
         let project = item
@@ -377,7 +407,7 @@ fn gather(conn: &Connection, people: &HashMap<String, String>) -> Result<Vec<Gat
         };
         gathered.push(Gathered {
             pull_requests: pull_request_links(&text),
-            doer: doers.get(&item.id).map(|doer| doer.agent.clone()),
+            doer,
             project,
             basis,
             hash,
@@ -398,6 +428,20 @@ fn stored(conn: &Connection) -> Result<HashMap<String, (String, SortCall, String
             Ok((
                 row.get::<_, String>(0)?,
                 (row.get(1)?, row.get(2)?, local_day(row.get(3)?)),
+            ))
+        })?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+/// Tasks a run sent but could not judge: each one's facts hash and the day
+/// it was tried. A task stays out of runs until its facts or the day change.
+fn skipped(conn: &Connection) -> Result<HashMap<String, (String, String)>> {
+    Ok(conn
+        .prepare("SELECT task_id, facts_hash, tried_at_ms FROM planning_sort_skips")?
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                (row.get(1)?, local_day(row.get(2)?)),
             ))
         })?
         .collect::<rusqlite::Result<_>>()?)
@@ -700,7 +744,7 @@ fn moves(
                 moves.push(Move::Owner(owner));
             }
             if verdict.call == SortCall::Agent {
-                if doer.is_none() {
+                if doer.is_none() && !set_by_you.contains("agent") {
                     moves.push(Move::Hand);
                 }
             } else if !set_by_you.contains("priority") {
@@ -889,12 +933,13 @@ fn store_verdict(tx: &Connection, verdict: &SortVerdict, hash: &str, at_ms: i64)
     Ok(())
 }
 
-/// The latest verdict on a task, for its detail.
+/// The latest verdict on a task while it is open, for its detail.
 pub(crate) fn verdict_of(conn: &Connection, task_id: &str) -> Result<Option<SortVerdict>> {
     Ok(conn
         .query_row(
-            "SELECT verdict, held_up, person_id, duplicate_of, reason, evidence
-             FROM planning_sort_verdicts WHERE task_id = ?1",
+            "SELECT v.verdict, v.held_up, v.person_id, v.duplicate_of, v.reason, v.evidence
+             FROM planning_sort_verdicts v JOIN planning_tasks t ON t.id = v.task_id
+             WHERE v.task_id = ?1 AND t.status IN ('backlog', 'not_started', 'in_progress')",
             [task_id],
             |row| {
                 Ok(SortVerdict {
@@ -933,18 +978,94 @@ async fn people(app: &AppHandle) -> (HashMap<String, String>, HashMap<String, St
 
 /// Judges every open task whose facts changed or that was not judged
 /// today, then moves what the verdicts call for, or only says what would
-/// move on a dry run.
+/// move on a dry run. One run at a time across the app and the command
+/// line: a run that is already going refuses a second.
 pub(crate) async fn run(app: &AppHandle, dry_run: bool) -> Result<SortReport, String> {
+    if dry_run {
+        return sort_once(app, None).await;
+    }
+    let history = app.state::<Arc<HistoryManager>>();
+    let now_ms = chrono::Utc::now().timestamp_millis();
+    let claimed = crate::planning::history(&history, |conn| claim(conn, now_ms))?;
+    let Some(run_id) = claimed else {
+        return Err("A sort is already running.".to_owned());
+    };
+    let result = sort_once(app, Some(run_id)).await;
+    if let Err(error) = &result {
+        crate::planning::history(&history, |conn| {
+            finish(
+                conn,
+                run_id,
+                chrono::Utc::now().timestamp_millis(),
+                0,
+                0,
+                Some(error),
+            )
+        })?;
+    }
+    result
+}
+
+/// Starts a run's lease, or none while another run holds one. A run that
+/// died keeps its lease until it expires.
+fn claim(conn: &mut Connection, now_ms: i64) -> Result<Option<i64>> {
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let held: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM planning_sort_runs
+             WHERE finished_at_ms IS NULL AND expires_at_ms > ?1)",
+        [now_ms],
+        |row| row.get(0),
+    )?;
+    if held {
+        return Ok(None);
+    }
+    tx.execute(
+        "INSERT INTO planning_sort_runs (started_at_ms, change_seq, expires_at_ms)
+         VALUES (?1, ?2, ?3)",
+        params![now_ms, batches::last_change(&tx)?, now_ms + deadline_ms(1)],
+    )?;
+    let id = tx.last_insert_rowid();
+    tx.commit()?;
+    Ok(Some(id))
+}
+
+/// How long `rounds` of judge calls may take, plus one more for the rest of
+/// the run.
+fn deadline_ms(rounds: usize) -> i64 {
+    let per_round = i64::try_from(JUDGE_DEADLINE.as_millis()).unwrap_or(i64::MAX);
+    per_round.saturating_mul(i64::try_from(rounds + 1).unwrap_or(i64::MAX))
+}
+
+fn finish(
+    conn: &Connection,
+    run_id: i64,
+    at_ms: i64,
+    judged: usize,
+    moved: usize,
+    error: Option<&str>,
+) -> Result<()> {
+    conn.execute(
+        "UPDATE planning_sort_runs SET finished_at_ms = ?2, judged = ?3, moved = ?4, error = ?5
+         WHERE rowid = ?1",
+        params![
+            run_id,
+            at_ms,
+            i64::try_from(judged)?,
+            i64::try_from(moved)?,
+            error
+        ],
+    )?;
+    Ok(())
+}
+
+async fn sort_once(app: &AppHandle, run_id: Option<i64>) -> Result<SortReport, String> {
+    let dry_run = run_id.is_none();
     let history = app.state::<Arc<HistoryManager>>();
     let started_ms = chrono::Utc::now().timestamp_millis();
     let today = local_day(started_ms);
     let (names, lookup) = people(app).await;
-    let (gathered, known, change_seq) = crate::planning::history(&history, |conn| {
-        Ok((
-            gather(conn, &names)?,
-            stored(conn)?,
-            batches::last_change(conn)?,
-        ))
+    let (gathered, known, tried) = crate::planning::history(&history, |conn| {
+        Ok((gather(conn, &names)?, stored(conn)?, skipped(conn)?))
     })?;
     let mut report = SortReport {
         dry_run,
@@ -958,9 +1079,13 @@ pub(crate) async fn run(app: &AppHandle, dry_run: bool) -> Result<SortReport, St
     let due: Vec<&Gathered> = gathered
         .iter()
         .filter(|task| {
-            known
+            let judged = known
                 .get(&task.item.id)
-                .is_none_or(|(hash, _, day)| *hash != task.hash || *day != today)
+                .is_some_and(|(hash, _, day)| *hash == task.hash && *day == today);
+            let skipped = tried
+                .get(&task.item.id)
+                .is_some_and(|(hash, day)| *hash == task.hash && *day == today);
+            !judged && !skipped
         })
         .collect();
     let mut verdicts = HashMap::new();
@@ -1017,6 +1142,19 @@ pub(crate) async fn run(app: &AppHandle, dry_run: bool) -> Result<SortReport, St
             let path = workdir.join(format!("{started_ms}-{index}.md"));
             std::fs::write(&path, text).map_err(|error| error.to_string())?;
             prompts.push(((*project).to_owned(), path));
+        }
+        if let Some(run_id) = run_id {
+            let rounds = prompts.len().div_ceil(JUDGES_AT_ONCE);
+            crate::planning::history(&history, |conn| {
+                conn.execute(
+                    "UPDATE planning_sort_runs SET expires_at_ms = ?2 WHERE rowid = ?1",
+                    params![
+                        run_id,
+                        chrono::Utc::now().timestamp_millis() + deadline_ms(rounds)
+                    ],
+                )?;
+                Ok(())
+            })?;
         }
         let mut answered = Vec::new();
         for chunk in prompts.chunks(JUDGES_AT_ONCE) {
@@ -1099,10 +1237,31 @@ pub(crate) async fn run(app: &AppHandle, dry_run: bool) -> Result<SortReport, St
                 .collect(),
         });
     }
-    if dry_run {
+    let Some(run_id) = run_id else {
         report.moved = planned.iter().map(|(_, steps)| steps.len()).sum();
         return Ok(report);
-    }
+    };
+    let unjudged = due
+        .iter()
+        .filter(|task| {
+            !planned
+                .iter()
+                .any(|(verdict, _)| verdict.task_id == task.item.id)
+        })
+        .map(|task| {
+            let own = format!("{}:", task.basis.handle);
+            let group = format!("project {}:", task.project);
+            let why = report
+                .refused
+                .iter()
+                .find(|line| {
+                    line.starts_with(&own) || line.starts_with(&group) || !line.contains(':')
+                })
+                .cloned()
+                .unwrap_or_else(|| "no verdict".to_owned());
+            (task.item.id.clone(), task.hash.clone(), why)
+        })
+        .collect();
     let ruling = Ruling {
         judged_on: gathered
             .iter()
@@ -1116,9 +1275,9 @@ pub(crate) async fn run(app: &AppHandle, dry_run: bool) -> Result<SortReport, St
         error: (report.judged == 0 && !report.refused.is_empty())
             .then(|| report.refused.join("; ")),
         planned,
+        unjudged,
         handles,
-        started_ms,
-        change_seq,
+        run_id,
     };
     report.moved = run_with_meetings(app, move |history, meetings| {
         write_run(
@@ -1136,18 +1295,20 @@ pub(crate) async fn run(app: &AppHandle, dry_run: bool) -> Result<SortReport, St
 /// from, ready to write.
 struct Ruling {
     planned: Vec<(SortVerdict, Vec<Move>)>,
+    /// Tasks sent but not judged: id, facts hash, and why.
+    unjudged: Vec<(String, String, String)>,
     /// Each task's facts hash and revision when it was judged.
     judged_on: HashMap<String, (String, i64)>,
     handles: HashMap<String, String>,
-    started_ms: i64,
-    change_seq: i64,
+    run_id: i64,
     error: Option<String>,
 }
 
 /// Writes a run in one transaction: each verdict, its moves as Sona's change
-/// in the day's batch, and the run itself. A task changed since it was
-/// judged is left for the next run, and so is a move to a person while the
-/// conversations, which hold the people, are closed.
+/// in the day's batch, the tasks it could not judge, and the run itself. A
+/// task whose facts or fields changed since it was judged is left for the
+/// next run, and so is a move to a person while the conversations, which
+/// hold the people, are closed.
 fn write_run(
     history: &mut Connection,
     meetings: Option<&Connection>,
@@ -1162,12 +1323,19 @@ fn write_run(
     };
     let batch = format!("sort:{}", local_day(at_ms));
     let before = batches::last_change(&tx)?;
+    let facts_now: HashMap<String, String> = gather(&tx, &HashMap::new())?
+        .into_iter()
+        .map(|task| (task.item.id, task.hash))
+        .collect();
     let mut effects = Effects::default();
     let mut moved = 0;
     for (verdict, steps) in &ruling.planned {
         let Some((hash, revision)) = ruling.judged_on.get(&verdict.task_id) else {
             continue;
         };
+        if facts_now.get(&verdict.task_id) != Some(hash) {
+            continue;
+        }
         let Ok(current) = items::item(&tx, &verdict.task_id) else {
             continue;
         };
@@ -1191,23 +1359,31 @@ fn write_run(
             &mut effects,
         )?;
         store_verdict(&tx, verdict, hash, at_ms)?;
+        tx.execute(
+            "DELETE FROM planning_sort_skips WHERE task_id = ?1",
+            [&verdict.task_id],
+        )?;
+    }
+    for (task_id, hash, why) in &ruling.unjudged {
+        tx.execute(
+            "INSERT INTO planning_sort_skips (task_id, facts_hash, tried_at_ms, why)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(task_id) DO UPDATE SET facts_hash = excluded.facts_hash,
+                 tried_at_ms = excluded.tried_at_ms, why = excluded.why",
+            params![task_id, hash, at_ms, why],
+        )?;
     }
     if moved > 0 {
         batches::quiet_since(&tx, before)?;
         batches::post(&tx, None, &batch, at_ms)?;
     }
-    tx.execute(
-        "INSERT INTO planning_sort_runs (started_at_ms, change_seq, finished_at_ms, judged,
-             moved, error)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        params![
-            ruling.started_ms,
-            ruling.change_seq,
-            at_ms,
-            ruling.planned.len(),
-            moved,
-            ruling.error
-        ],
+    finish(
+        &tx,
+        ruling.run_id,
+        at_ms,
+        ruling.planned.len(),
+        moved,
+        ruling.error.as_deref(),
     )?;
     tx.commit()?;
     Ok(Done {
@@ -1216,23 +1392,35 @@ fn write_run(
     })
 }
 
-/// Whether the minute clock should start a run: the sorter is on, and the
-/// tracker changed since the last run began or today's run has not happened.
+/// Whether the minute clock should start a run: no run holds the lease, and
+/// today's run has not happened or someone other than a Sona batch changed
+/// the tracker since the last run began.
 fn due_now(conn: &Connection, now_ms: i64) -> Result<bool> {
-    let last: Option<(i64, i64)> = conn
+    let last: Option<(i64, i64, bool)> = conn
         .query_row(
-            "SELECT started_at_ms, change_seq FROM planning_sort_runs
-             ORDER BY started_at_ms DESC LIMIT 1",
-            [],
-            |row| Ok((row.get(0)?, row.get(1)?)),
+            "SELECT started_at_ms, change_seq,
+                 finished_at_ms IS NULL AND expires_at_ms > ?1
+             FROM planning_sort_runs ORDER BY started_at_ms DESC LIMIT 1",
+            [now_ms],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()?;
-    Ok(match last {
-        None => true,
-        Some((started_ms, seq)) => {
-            local_day(started_ms) != local_day(now_ms) || batches::last_change(conn)? > seq
-        }
-    })
+    let Some((started_ms, seq, running)) = last else {
+        return Ok(true);
+    };
+    if running {
+        return Ok(false);
+    }
+    if local_day(started_ms) != local_day(now_ms) {
+        return Ok(true);
+    }
+    Ok(conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM planning_changes c WHERE c.seq > ?1
+             AND NOT EXISTS (SELECT 1 FROM planning_quiet_changes q
+                 WHERE c.seq BETWEEN q.first_seq AND q.last_seq))",
+        [seq],
+        |row| row.get(0),
+    )?)
 }
 
 /// Starts a run on its own thread when one is due and none is running.

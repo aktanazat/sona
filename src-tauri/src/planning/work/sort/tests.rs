@@ -66,7 +66,11 @@ fn gathered_by_handle(gathered: &[Gathered]) -> HashMap<String, &Gathered> {
         .collect()
 }
 
-fn ruling(gathered: &[Gathered], planned: Vec<(SortVerdict, Vec<Move>)>) -> Ruling {
+fn ruling(
+    conn: &mut Connection,
+    gathered: &[Gathered],
+    planned: Vec<(SortVerdict, Vec<Move>)>,
+) -> Ruling {
     Ruling {
         judged_on: gathered
             .iter()
@@ -82,8 +86,10 @@ fn ruling(gathered: &[Gathered], planned: Vec<(SortVerdict, Vec<Move>)>) -> Ruli
             .map(|task| (task.item.id.clone(), task.basis.handle.clone()))
             .collect(),
         planned,
-        started_ms: NOW,
-        change_seq: 0,
+        unjudged: Vec::new(),
+        run_id: claim(conn, NOW)
+            .expect("claim")
+            .expect("no run holds the lease"),
         error: None,
     }
 }
@@ -268,7 +274,11 @@ fn the_facts_hash_ignores_what_the_sorter_itself_changes() {
     let before = gathered[0].hash.clone();
     let planned = planned_for(&gathered, vec![verdict(&task, SortCall::Agent)]);
 
-    write_run(&mut conn, None, &ruling(&gathered, planned), NOW).expect("run");
+    {
+        let ruled = ruling(&mut conn, &gathered, planned);
+        write_run(&mut conn, None, &ruled, NOW)
+    }
+    .expect("run");
 
     let after = gather(&conn, &HashMap::new()).expect("gather again");
     assert_eq!(after[0].owner, "nobody");
@@ -295,7 +305,11 @@ fn a_task_changed_after_it_was_judged_is_left_for_the_next_run() {
     )
     .expect("the user edits it mid-run");
 
-    let done = write_run(&mut conn, None, &ruling(&gathered, planned), NOW).expect("run");
+    let done = {
+        let ruled = ruling(&mut conn, &gathered, planned);
+        write_run(&mut conn, None, &ruled, NOW)
+    }
+    .expect("run");
 
     assert_eq!(done.value, 0);
     assert_eq!(
@@ -325,7 +339,11 @@ fn one_run_is_one_notice_and_its_undo_puts_back_what_the_user_left_alone() {
         ],
     );
 
-    let done = write_run(&mut conn, None, &ruling(&gathered, planned), NOW).expect("run");
+    let done = {
+        let ruled = ruling(&mut conn, &gathered, planned);
+        write_run(&mut conn, None, &ruled, NOW)
+    }
+    .expect("run");
 
     assert_eq!(done.value, 5);
     let decided = items::item(&conn, &decide.id).expect("decide");
@@ -387,4 +405,143 @@ fn one_run_is_one_notice_and_its_undo_puts_back_what_the_user_left_alone() {
         items::item(&conn, &finished.id).expect("finished").status,
         WorkStatus::NotStarted
     );
+}
+
+#[test]
+fn a_comment_after_judging_leaves_the_task_for_the_next_run() {
+    let mut conn = open_db();
+    let task = make_task(&conn, "Merge PR 9", &WorkOwner::Myself, 0);
+    let gathered = gather(&conn, &HashMap::new()).expect("gather");
+    let planned = planned_for(&gathered, vec![verdict(&task, SortCall::Done)]);
+    comments::add(
+        &conn,
+        WorkCommentSubject::Task,
+        &task.id,
+        None,
+        Author {
+            actor: WorkActor::Agent,
+            agent: Some("OMP"),
+        },
+        "PR 9 was reverted; still open.",
+        NOW - 1,
+    )
+    .expect("a comment lands while the judge thinks");
+
+    let done = {
+        let ruled = ruling(&mut conn, &gathered, planned);
+        write_run(&mut conn, None, &ruled, NOW)
+    }
+    .expect("run");
+
+    assert_eq!(done.value, 0);
+    assert_eq!(
+        items::item(&conn, &task.id).expect("task").status,
+        WorkStatus::NotStarted
+    );
+}
+
+#[test]
+fn an_agent_the_user_took_off_is_not_put_back() {
+    let mut conn = open_db();
+    let task = make_task(&conn, "Fix the export", &WorkOwner::Myself, 0);
+    let gathered = gather(&conn, &HashMap::new()).expect("gather");
+    let planned = planned_for(&gathered, vec![verdict(&task, SortCall::Agent)]);
+    {
+        let ruled = ruling(&mut conn, &gathered, planned);
+        write_run(&mut conn, None, &ruled, NOW)
+    }
+    .expect("run");
+    agents::set_doer(&conn, &task.id, None, NOW + 1).expect("the user takes the agent off");
+
+    let again = gather(&conn, &HashMap::new()).expect("gather again");
+    let planned = planned_for(&again, vec![verdict(&task, SortCall::Agent)]);
+
+    assert!(planned[0].1.iter().all(|step| *step != Move::Hand));
+}
+
+#[test]
+fn an_owner_and_priority_he_picked_when_creating_stay() {
+    let conn = open_db();
+    let fenil = WorkOwner::Person {
+        person_id: "person-1".to_owned(),
+    };
+    let task = make_task(&conn, "Fenil approves the budget", &fenil, 1);
+    let gathered = gather(&conn, &HashMap::new()).expect("gather");
+
+    let planned = planned_for(&gathered, vec![verdict(&task, SortCall::NeedsYou)]);
+
+    assert!(planned[0].1.is_empty(), "{:?}", planned[0].1);
+}
+
+#[test]
+fn a_closed_task_shows_no_verdict() {
+    let mut conn = open_db();
+    let task = make_task(&conn, "Pick the runner", &WorkOwner::Myself, 0);
+    let gathered = gather(&conn, &HashMap::new()).expect("gather");
+    let planned = planned_for(&gathered, vec![verdict(&task, SortCall::NeedsYou)]);
+    {
+        let ruled = ruling(&mut conn, &gathered, planned);
+        write_run(&mut conn, None, &ruled, NOW)
+    }
+    .expect("run");
+    assert!(verdict_of(&conn, &task.id).expect("verdict").is_some());
+
+    items::apply(
+        &conn,
+        &task.id,
+        &WorkPatch {
+            status: Some(WorkStatus::Done),
+            ..WorkPatch::default()
+        },
+        crate::planning::work::types::WorkActivityKind::Status,
+        WorkActor::Me,
+        NOW + 1,
+    )
+    .expect("the user finishes it");
+
+    assert!(verdict_of(&conn, &task.id).expect("verdict").is_none());
+}
+
+#[test]
+fn the_sorter_s_own_moves_do_not_start_another_run_but_his_edits_do() {
+    let mut conn = open_db();
+    let task = make_task(&conn, "Fix the export", &WorkOwner::Myself, 3);
+    let gathered = gather(&conn, &HashMap::new()).expect("gather");
+    let planned = planned_for(&gathered, vec![verdict(&task, SortCall::Agent)]);
+    let done = {
+        let ruled = ruling(&mut conn, &gathered, planned);
+        write_run(&mut conn, None, &ruled, NOW)
+    }
+    .expect("run");
+    assert!(done.value > 0);
+
+    assert!(!due_now(&conn, NOW + 1).expect("due"));
+
+    items::apply(
+        &conn,
+        &task.id,
+        &WorkPatch {
+            title: Some("Fix the CSV export".to_owned()),
+            ..WorkPatch::default()
+        },
+        crate::planning::work::types::WorkActivityKind::Status,
+        WorkActor::Me,
+        NOW + 2,
+    )
+    .expect("the user edits it");
+    assert!(due_now(&conn, NOW + 3).expect("due"));
+}
+
+#[test]
+fn a_running_sort_holds_the_lease_until_it_finishes_or_expires() {
+    let mut conn = open_db();
+    let first = claim(&mut conn, NOW).expect("claim").expect("free");
+
+    assert!(claim(&mut conn, NOW + 1).expect("claim").is_none());
+    assert!(!due_now(&conn, NOW + 1).expect("due"));
+    assert!(claim(&mut conn, NOW + deadline_ms(1) + 1)
+        .expect("claim")
+        .is_some());
+
+    finish(&conn, first, NOW + 2, 0, 0, None).expect("finish");
 }
