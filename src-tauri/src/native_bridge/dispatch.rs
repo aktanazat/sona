@@ -956,13 +956,6 @@ pub(super) async fn call(
             })
             .await?
         }
-        "hud_open_mode_menu" => {
-            let handle = app.clone();
-            on_main_thread(app, move || {
-                reply(crate::commands::hud::hud_open_mode_menu(handle.clone()))
-            })
-            .await?
-        }
         "get_persona_samples" => {
             let handle = app.clone();
             on_main_thread(app, move || {
@@ -1502,18 +1495,6 @@ pub(super) async fn call(
             })
             .await?
         }
-        "change_start_hidden_setting" => {
-            let mut args = Args::parse(params)?;
-            let enabled = args.take("enabled")?;
-            let handle = app.clone();
-            on_main_thread(app, move || {
-                reply(crate::shortcut::change_start_hidden_setting(
-                    handle.clone(),
-                    enabled,
-                ))
-            })
-            .await?
-        }
         "change_autostart_setting" => {
             let mut args = Args::parse(params)?;
             let enabled = args.take("enabled")?;
@@ -1534,18 +1515,6 @@ pub(super) async fn call(
                 reply(crate::shortcut::change_translate_to_english_setting(
                     handle.clone(),
                     enabled,
-                ))
-            })
-            .await?
-        }
-        "change_selected_language_setting" => {
-            let mut args = Args::parse(params)?;
-            let language = args.take("language")?;
-            let handle = app.clone();
-            on_main_thread(app, move || {
-                reply(crate::shortcut::change_selected_language_setting(
-                    handle.clone(),
-                    language,
                 ))
             })
             .await?
@@ -1618,24 +1587,6 @@ pub(super) async fn call(
                 reply(crate::shortcut::change_extra_recording_buffer_setting(
                     handle.clone(),
                     ms,
-                ))
-            })
-            .await?
-        }
-        "get_available_typing_tools" => {
-            on_main_thread(app, move || {
-                encode_plain(crate::shortcut::get_available_typing_tools())
-            })
-            .await?
-        }
-        "change_external_script_path_setting" => {
-            let mut args = Args::parse(params)?;
-            let path = args.take("path")?;
-            let handle = app.clone();
-            on_main_thread(app, move || {
-                reply(crate::shortcut::change_external_script_path_setting(
-                    handle.clone(),
-                    path,
                 ))
             })
             .await?
@@ -1839,48 +1790,12 @@ pub(super) async fn call(
             })
             .await?
         }
-        "change_append_trailing_space_setting" => {
-            let mut args = Args::parse(params)?;
-            let enabled = args.take("enabled")?;
-            let handle = app.clone();
-            on_main_thread(app, move || {
-                reply(crate::shortcut::change_append_trailing_space_setting(
-                    handle.clone(),
-                    enabled,
-                ))
-            })
-            .await?
-        }
         "change_lazy_stream_close_setting" => {
             let mut args = Args::parse(params)?;
             let enabled = args.take("enabled")?;
             let handle = app.clone();
             on_main_thread(app, move || {
                 reply(crate::shortcut::change_lazy_stream_close_setting(
-                    handle.clone(),
-                    enabled,
-                ))
-            })
-            .await?
-        }
-        "change_vad_enabled_setting" => {
-            let mut args = Args::parse(params)?;
-            let enabled = args.take("enabled")?;
-            let handle = app.clone();
-            on_main_thread(app, move || {
-                reply(crate::shortcut::change_vad_enabled_setting(
-                    handle.clone(),
-                    enabled,
-                ))
-            })
-            .await?
-        }
-        "change_filler_word_removal_enabled_setting" => {
-            let mut args = Args::parse(params)?;
-            let enabled = args.take("enabled")?;
-            let handle = app.clone();
-            on_main_thread(app, move || {
-                reply(crate::shortcut::change_filler_word_removal_enabled_setting(
                     handle.clone(),
                     enabled,
                 ))
@@ -1931,25 +1846,6 @@ pub(super) async fn call(
                 reply(crate::shortcut::change_keyboard_implementation_setting(
                     handle.clone(),
                     implementation,
-                ))
-            })
-            .await?
-        }
-        "get_keyboard_implementation" => {
-            let handle = app.clone();
-            on_main_thread(app, move || {
-                encode_plain(crate::shortcut::get_keyboard_implementation(handle.clone()))
-            })
-            .await?
-        }
-        "change_show_tray_icon_setting" => {
-            let mut args = Args::parse(params)?;
-            let enabled = args.take("enabled")?;
-            let handle = app.clone();
-            on_main_thread(app, move || {
-                reply(crate::shortcut::change_show_tray_icon_setting(
-                    handle.clone(),
-                    enabled,
                 ))
             })
             .await?
@@ -2025,13 +1921,6 @@ pub(super) async fn call(
             let mut args = Args::parse(params)?;
             let duration_secs = args.take("durationSecs")?;
             reply(crate::secure_input::run_keyboard_diagnostic(duration_secs).await)
-        }
-        "show_main_window_command" => {
-            let handle = app.clone();
-            on_main_thread(app, move || {
-                reply(crate::show_main_window_command(handle.clone()))
-            })
-            .await?
         }
         "cancel_operation" => {
             let handle = app.clone();
@@ -2174,11 +2063,6 @@ pub(super) async fn call(
         "get_available_models" => {
             reply(crate::commands::models::get_available_models(app.state()).await)
         }
-        "get_model_info" => {
-            let mut args = Args::parse(params)?;
-            let model_id = args.take("modelId")?;
-            reply(crate::commands::models::get_model_info(app.state(), model_id).await)
-        }
         "download_model" => {
             let mut args = Args::parse(params)?;
             let model_id = args.take("modelId")?;
@@ -2216,10 +2100,6 @@ pub(super) async fn call(
             )
         }
         "get_current_model" => reply(crate::commands::models::get_current_model(app.clone()).await),
-        "get_transcription_model_status" => {
-            reply(crate::commands::models::get_transcription_model_status(app.state()).await)
-        }
-        "is_model_loading" => reply(crate::commands::models::is_model_loading(app.state()).await),
         "rescan_local_models" => {
             reply(crate::commands::models::rescan_local_models(app.state()).await)
         }
@@ -2303,70 +2183,13 @@ pub(super) async fn call(
             let always_on = args.take("alwaysOn")?;
             reply(crate::commands::audio::update_microphone_mode(app.clone(), always_on).await)
         }
-        "get_microphone_mode" => {
-            let handle = app.clone();
-            on_main_thread(app, move || {
-                reply(crate::commands::audio::get_microphone_mode(handle.clone()))
-            })
-            .await?
-        }
-        "get_windows_microphone_permission_status" => {
-            on_main_thread(app, move || {
-                encode_plain(crate::commands::audio::get_windows_microphone_permission_status())
-            })
-            .await?
-        }
-        "open_microphone_privacy_settings" => {
-            on_main_thread(app, move || {
-                reply(crate::commands::audio::open_microphone_privacy_settings())
-            })
-            .await?
-        }
         "get_available_microphones" => {
             reply(crate::commands::audio::get_available_microphones().await)
-        }
-        "set_selected_microphone" => {
-            let mut args = Args::parse(params)?;
-            let device_name = args.take("deviceName")?;
-            reply(crate::commands::audio::set_selected_microphone(app.clone(), device_name).await)
         }
         "change_microphone" => {
             let mut args = Args::parse(params)?;
             let change = args.take("change")?;
             reply(crate::commands::audio::change_microphone(app.clone(), change).await)
-        }
-        "get_selected_microphone" => {
-            let handle = app.clone();
-            on_main_thread(app, move || {
-                reply(crate::commands::audio::get_selected_microphone(
-                    handle.clone(),
-                ))
-            })
-            .await?
-        }
-        "get_available_output_devices" => {
-            reply(crate::commands::audio::get_available_output_devices().await)
-        }
-        "set_selected_output_device" => {
-            let mut args = Args::parse(params)?;
-            let device_name = args.take("deviceName")?;
-            let handle = app.clone();
-            on_main_thread(app, move || {
-                reply(crate::commands::audio::set_selected_output_device(
-                    handle.clone(),
-                    device_name,
-                ))
-            })
-            .await?
-        }
-        "get_selected_output_device" => {
-            let handle = app.clone();
-            on_main_thread(app, move || {
-                reply(crate::commands::audio::get_selected_output_device(
-                    handle.clone(),
-                ))
-            })
-            .await?
         }
         "play_test_sound" => {
             let mut args = Args::parse(params)?;
@@ -2388,22 +2211,6 @@ pub(super) async fn call(
             let device_name = args.take("deviceName")?;
             reply(crate::commands::audio::set_clamshell_microphone(app.clone(), device_name).await)
         }
-        "get_clamshell_microphone" => {
-            let handle = app.clone();
-            on_main_thread(app, move || {
-                reply(crate::commands::audio::get_clamshell_microphone(
-                    handle.clone(),
-                ))
-            })
-            .await?
-        }
-        "is_recording" => {
-            let handle = app.clone();
-            on_main_thread(app, move || {
-                encode_plain(crate::commands::audio::is_recording(handle.clone()))
-            })
-            .await?
-        }
         "get_microphone_channels" => {
             let mut args = Args::parse(params)?;
             let device_name = args.take("deviceName")?;
@@ -2422,37 +2229,6 @@ pub(super) async fn call(
                 reply(crate::commands::transcription::set_model_unload_timeout(
                     handle.clone(),
                     timeout,
-                ))
-            })
-            .await?
-        }
-        "get_model_load_status" => {
-            let handle = app.clone();
-            on_main_thread(app, move || {
-                reply(crate::commands::transcription::get_model_load_status(
-                    handle.state(),
-                ))
-            })
-            .await?
-        }
-        "unload_model_manually" => {
-            let handle = app.clone();
-            on_main_thread(app, move || {
-                reply(crate::commands::transcription::unload_model_manually(
-                    handle.state(),
-                ))
-            })
-            .await?
-        }
-        "import_audio_file" => {
-            let mut args = Args::parse(params)?;
-            let path = args.take("path")?;
-            let handle = app.clone();
-            on_main_thread(app, move || {
-                reply(crate::commands::media_import::import_audio_file(
-                    handle.clone(),
-                    handle.state(),
-                    path,
                 ))
             })
             .await?
@@ -2657,21 +2433,6 @@ pub(super) async fn call(
                     app.clone(),
                     app.state(),
                     decision,
-                )
-                .await,
-            )
-        }
-        "person_contributions" => {
-            let mut args = Args::parse(params)?;
-            let person_id = args.take("personId")?;
-            let offset = args.take("offset")?;
-            let limit = args.take("limit")?;
-            reply(
-                crate::commands::person_content::person_contributions(
-                    app.state(),
-                    person_id,
-                    offset,
-                    limit,
                 )
                 .await,
             )
@@ -2959,19 +2720,6 @@ pub(super) async fn call(
                 encode_plain(())
             })
             .await?
-        }
-        "meeting_announce_disclosure" => {
-            let mut args = Args::parse(params)?;
-            let session_id = args.take("sessionId")?;
-            let line = args.take("line")?;
-            reply(
-                crate::commands::meeting::meeting_announce_disclosure(
-                    app.state(),
-                    session_id,
-                    line,
-                )
-                .await,
-            )
         }
         "meeting_trash_list" => {
             reply(crate::commands::meeting::meeting_trash_list(app.state()).await)
@@ -3409,13 +3157,6 @@ pub(super) async fn call(
             let request = args.take("request")?;
             reply(crate::commands::meeting::save_meeting_user_notes(app.state(), request).await)
         }
-        "reenhance_meeting_with_notes" => {
-            let mut args = Args::parse(params)?;
-            let request = args.take("request")?;
-            reply(
-                crate::commands::meeting::reenhance_meeting_with_notes(app.state(), request).await,
-            )
-        }
         "meeting_catch_up" => {
             let mut args = Args::parse(params)?;
             let session_id = args.take("sessionId")?;
@@ -3726,11 +3467,6 @@ pub(super) async fn call(
             let mut args = Args::parse(params)?;
             let person_id = args.take("personId")?;
             reply(crate::commands::people::person_summary_regenerate(app.state(), person_id).await)
-        }
-        "person_context" => {
-            let mut args = Args::parse(params)?;
-            let person_ids = args.take("personIds")?;
-            reply(crate::commands::people::person_context(app.state(), person_ids).await)
         }
         "meeting_people_context" => {
             let mut args = Args::parse(params)?;
@@ -5128,19 +4864,6 @@ pub(super) async fn call(
             })
             .await?
         }
-        "scratchpad_synthesize" => {
-            let mut args = Args::parse(params)?;
-            let sources = args.take("sources")?;
-            reply(
-                crate::scratchpad::synthesis::scratchpad_synthesize(
-                    app.clone(),
-                    app.state(),
-                    app.state(),
-                    sources,
-                )
-                .await,
-            )
-        }
         "scratchpad_source_evidence" => {
             let mut args = Args::parse(params)?;
             let id = args.take("id")?;
@@ -5260,27 +4983,6 @@ pub(super) async fn call(
                 ))
             })
             .await?
-        }
-        "planning_update_task" => {
-            let mut args = Args::parse(params)?;
-            let id = args.take("id")?;
-            let expected_revision = args.take("expectedRevision")?;
-            let status = args.take("status")?;
-            let owner_is_self = args.take("ownerIsSelf")?;
-            let operation_id = args.take("operationId")?;
-            reply(
-                crate::planning::planning_update_task(
-                    app.clone(),
-                    app.state(),
-                    app.state(),
-                    id,
-                    expected_revision,
-                    status,
-                    owner_is_self,
-                    operation_id,
-                )
-                .await,
-            )
         }
         "planning_link_source" => {
             let mut args = Args::parse(params)?;
@@ -5900,18 +5602,6 @@ pub(super) async fn call(
             })
             .await?
         }
-        "work_attachments" => {
-            let mut args = Args::parse(params)?;
-            let item_id = args.take("itemId")?;
-            let handle = app.clone();
-            off_main_thread(move || {
-                reply(crate::planning::work::work_attachments(
-                    handle.clone(),
-                    item_id,
-                ))
-            })
-            .await?
-        }
         "work_attachment_attach_file" => {
             let mut args = Args::parse(params)?;
             let operation_id = args.take("operationId")?;
@@ -6003,11 +5693,6 @@ pub(super) async fn call(
                 ))
             })
             .await?
-        }
-        "work_labels" => {
-            let handle = app.clone();
-            off_main_thread(move || reply(crate::planning::work::work_labels(handle.state())))
-                .await?
         }
         "work_label_save" => {
             let mut args = Args::parse(params)?;

@@ -10,7 +10,7 @@ use crate::overlay;
 use crate::settings::{self, HudPillEdge};
 use serde::Serialize;
 use specta::Type;
-use tauri::{AppHandle, Manager};
+use tauri::AppHandle;
 
 /// How long "Hide for an hour" keeps the idle pill off screen.
 const HUD_PILL_HIDE_MS: i64 = 60 * 60 * 1000;
@@ -113,47 +113,3 @@ pub fn hud_toggle_recording(app: AppHandle) {
         "hud-pill",
     );
 }
-
-/// A right-click on the pill: pick the active mode from a native menu.
-///
-/// Building the menu here rather than in the webview keeps it a real OS menu,
-/// which is what a persistent desktop affordance should have, and avoids giving
-/// the non-activating overlay panel a focusable popup it cannot host.
-#[tauri::command]
-#[specta::specta]
-pub fn hud_open_mode_menu(app: AppHandle) -> Result<(), String> {
-    use tauri::menu::{Menu, MenuItem};
-
-    let settings = settings::get_settings(&app);
-    let active_id = modes::active_mode(&settings).map(|mode| mode.id.clone());
-    let menu = Menu::new(&app).map_err(|error| error.to_string())?;
-    for mode in &settings.modes {
-        let checked = active_id.as_deref() == Some(mode.id.as_str());
-        let label = if checked {
-            format!("✓ {}", mode.name)
-        } else {
-            mode.name.clone()
-        };
-        let item = MenuItem::with_id(
-            &app,
-            format!("{HUD_MODE_MENU_PREFIX}{}", mode.id),
-            label,
-            !checked,
-            None::<&str>,
-        )
-        .map_err(|error| error.to_string())?;
-        menu.append(&item).map_err(|error| error.to_string())?;
-    }
-
-    let window = app
-        .get_webview_window("recording_overlay")
-        .ok_or_else(|| "recording overlay window is not available".to_string())?;
-    window
-        .popup_menu(&menu)
-        .map_err(|error| error.to_string())?;
-    Ok(())
-}
-
-/// Menu-id prefix for the pill's mode entries. Dispatch lives with the other
-/// menu handlers in `lib.rs`.
-pub const HUD_MODE_MENU_PREFIX: &str = "hud_mode:";

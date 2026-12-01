@@ -172,21 +172,6 @@ pub(crate) fn enqueue_chosen_media_file(
 
 #[tauri::command]
 #[specta::specta]
-pub fn import_audio_file(
-    app: AppHandle,
-    media_import_manager: State<'_, Arc<MediaImportManager>>,
-    path: String,
-) -> Result<AudioImportJob, String> {
-    enqueue_scoped_audio_file(
-        &app,
-        media_import_manager.inner().as_ref(),
-        Path::new(&path),
-        ImportOrigin::Picker,
-    )
-}
-
-#[tauri::command]
-#[specta::specta]
 pub fn cancel_audio_import(
     media_import_manager: State<'_, Arc<MediaImportManager>>,
     job_id: u64,

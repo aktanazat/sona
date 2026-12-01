@@ -626,17 +626,6 @@ pub fn change_keyboard_implementation_setting(
     })
 }
 
-/// Get the current keyboard implementation
-#[tauri::command]
-#[specta::specta]
-pub fn get_keyboard_implementation(app: AppHandle) -> String {
-    let settings = settings::get_settings(&app);
-    match settings.keyboard_implementation {
-        KeyboardImplementation::Tauri => "tauri".to_string(),
-        KeyboardImplementation::HandyKeys => "handy_keys".to_string(),
-    }
-}
-
 // ============================================================================
 // Validation Helpers
 // ============================================================================
@@ -1114,16 +1103,6 @@ pub fn change_translate_to_english_setting(app: AppHandle, enabled: bool) -> Res
 
 #[tauri::command]
 #[specta::specta]
-pub fn change_selected_language_setting(app: AppHandle, language: String) -> Result<(), String> {
-    settings::update_settings(&app, |settings| {
-        settings.selected_language = language;
-        settings.dictation_languages.clear();
-    })?;
-    Ok(())
-}
-
-#[tauri::command]
-#[specta::specta]
 pub fn change_english_spelling_setting(
     app: AppHandle,
     spelling: EnglishSpelling,
@@ -1197,15 +1176,6 @@ pub fn change_debug_mode_setting(app: AppHandle, enabled: bool) -> Result<(), St
 
 #[tauri::command]
 #[specta::specta]
-pub fn change_start_hidden_setting(app: AppHandle, enabled: bool) -> Result<(), String> {
-    settings::update_settings(&app, |settings| {
-        settings.start_hidden = enabled;
-    })?;
-    Ok(())
-}
-
-#[tauri::command]
-#[specta::specta]
 pub fn change_autostart_setting(app: AppHandle, enabled: bool) -> Result<(), String> {
     settings::update_settings(&app, |settings| {
         settings.autostart_enabled = enabled;
@@ -1258,31 +1228,6 @@ pub fn change_word_correction_threshold_setting(
 pub fn change_extra_recording_buffer_setting(app: AppHandle, ms: u64) -> Result<(), String> {
     settings::update_settings(&app, |settings| {
         settings.extra_recording_buffer_ms = ms;
-    })?;
-    Ok(())
-}
-
-#[tauri::command]
-#[specta::specta]
-pub fn get_available_typing_tools() -> Vec<String> {
-    #[cfg(target_os = "linux")]
-    {
-        crate::clipboard::get_available_typing_tools()
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        vec!["auto".to_string()]
-    }
-}
-
-#[tauri::command]
-#[specta::specta]
-pub fn change_external_script_path_setting(
-    app: AppHandle,
-    path: Option<String>,
-) -> Result<(), String> {
-    settings::update_settings(&app, |settings| {
-        settings.external_script_path = path;
     })?;
     Ok(())
 }
@@ -1619,39 +1564,9 @@ pub fn change_playback_while_recording_setting(
 
 #[tauri::command]
 #[specta::specta]
-pub fn change_append_trailing_space_setting(app: AppHandle, enabled: bool) -> Result<(), String> {
-    settings::update_settings(&app, |settings| {
-        settings.append_trailing_space = enabled;
-    })?;
-    Ok(())
-}
-
-#[tauri::command]
-#[specta::specta]
 pub fn change_lazy_stream_close_setting(app: AppHandle, enabled: bool) -> Result<(), String> {
     settings::update_settings(&app, |settings| {
         settings.lazy_stream_close = enabled;
-    })?;
-    Ok(())
-}
-
-#[tauri::command]
-#[specta::specta]
-pub fn change_vad_enabled_setting(app: AppHandle, enabled: bool) -> Result<(), String> {
-    settings::update_settings(&app, |settings| {
-        settings.vad_enabled = enabled;
-    })?;
-    Ok(())
-}
-
-#[tauri::command]
-#[specta::specta]
-pub fn change_filler_word_removal_enabled_setting(
-    app: AppHandle,
-    enabled: bool,
-) -> Result<(), String> {
-    settings::update_settings(&app, |settings| {
-        settings.filler_word_removal_enabled = enabled;
     })?;
     Ok(())
 }
@@ -1664,18 +1579,6 @@ pub fn change_app_language_setting(app: AppHandle, language: String) -> Result<(
     })?;
     // Refresh the tray menu with the new language
     tray::update_tray_menu(&app);
-
-    Ok(())
-}
-
-#[tauri::command]
-#[specta::specta]
-pub fn change_show_tray_icon_setting(app: AppHandle, enabled: bool) -> Result<(), String> {
-    settings::update_settings(&app, |settings| {
-        settings.show_tray_icon = enabled;
-    })?;
-    // Apply change immediately
-    tray::set_tray_visibility(&app, enabled);
 
     Ok(())
 }

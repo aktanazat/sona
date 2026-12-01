@@ -1739,19 +1739,6 @@ impl AudioRecordingManager {
         self.change_microphone_configuration(|settings| change.apply(settings))
     }
 
-    pub fn select_microphone(&self, name: Option<String>) -> Result<(), String> {
-        self.change_microphone_configuration(|settings| {
-            settings
-                .microphone_preferences
-                .validate_selected(name.as_deref())?;
-            if name.is_none() {
-                settings.microphone_preferences.use_system_default = true;
-            }
-            settings.selected_microphone = name;
-            Ok(())
-        })
-    }
-
     pub fn select_clamshell_microphone(&self, name: Option<String>) -> Result<(), String> {
         self.change_microphone_configuration(|settings| {
             settings

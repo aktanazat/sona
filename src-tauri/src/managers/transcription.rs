@@ -787,7 +787,6 @@ struct EngineTransition {
     /// boundary opens its own.
     load_depth: Mutex<u32>,
     load_idle: Condvar,
-    unloading: AtomicBool,
 }
 
 impl EngineTransition {
@@ -795,7 +794,6 @@ impl EngineTransition {
         Self {
             load_depth: Mutex::new(0),
             load_idle: Condvar::new(),
-            unloading: AtomicBool::new(false),
         }
     }
 
@@ -822,13 +820,6 @@ impl EngineTransition {
         })
     }
 
-    fn begin_unload(self: &Arc<Self>) -> UnloadingGuard {
-        self.unloading.store(true, Ordering::Release);
-        UnloadingGuard {
-            transition: Arc::clone(self),
-        }
-    }
-
     fn loads_in_flight(&self) -> bool {
         *lock_recover(&self.load_depth) > 0
     }
@@ -843,12 +834,6 @@ impl EngineTransition {
                 .wait(depth)
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
         }
-    }
-
-    /// True while the engine is being loaded or unloaded. An idle engine with
-    /// no model reports false, which is what "is the model loading" means.
-    fn in_progress(&self) -> bool {
-        self.loads_in_flight() || self.unloading.load(Ordering::Acquire)
     }
 }
 
@@ -874,18 +859,6 @@ impl Drop for LoadingGuard {
         if *depth == 0 {
             self.transition.load_idle.notify_all();
         }
-    }
-}
-
-/// RAII guard that clears the unloading flag on drop, so a failed or panicking
-/// unload cannot leave status stuck on "transitioning".
-pub struct UnloadingGuard {
-    transition: Arc<EngineTransition>,
-}
-
-impl Drop for UnloadingGuard {
-    fn drop(&mut self) {
-        self.transition.unloading.store(false, Ordering::Release);
     }
 }
 
@@ -1150,12 +1123,7 @@ fn automatic_unload_blocked(
         || active_batch_uses.load(Ordering::Acquire) > current_batch_allowance
 }
 
-fn unload_engine(
-    app_handle: &AppHandle,
-    engine: &Mutex<EngineSlot>,
-    transition: &Arc<EngineTransition>,
-) -> Result<()> {
-    let _unloading = transition.begin_unload();
+fn unload_engine(app_handle: &AppHandle, engine: &Mutex<EngineSlot>) -> Result<()> {
     let unload_start = std::time::Instant::now();
     debug!("Starting to unload model");
     *lock_recover(engine) = EngineSlot::Empty;
@@ -1235,7 +1203,7 @@ impl IdleWatcherContext {
         ) {
             return Ok(false);
         }
-        unload_engine(&self.app_handle, &self.engine, &self.transition)?;
+        unload_engine(&self.app_handle, &self.engine)?;
         Ok(true)
     }
 
@@ -1415,15 +1383,9 @@ impl TranscriptionManager {
         self.transition.try_begin_load()
     }
 
-    /// True while the engine is loading or unloading a model. An idle engine
-    /// with no model loaded is not "loading".
-    pub fn is_model_loading(&self) -> bool {
-        self.transition.in_progress()
-    }
-
     pub fn unload_model(&self) -> Result<()> {
         let _engine_lease = self.lock_engine_lease_gate();
-        let result = unload_engine(&self.app_handle, &self.engine, &self.transition);
+        let result = unload_engine(&self.app_handle, &self.engine);
         self.signal_idle_watcher();
         result
     }
@@ -5004,37 +4966,25 @@ mod tests {
         let transition = Arc::new(EngineTransition::new());
 
         let first = transition.try_begin_load().expect("first load scope");
-        assert!(transition.in_progress());
+        assert!(transition.loads_in_flight());
         assert!(transition.try_begin_load().is_none());
 
         drop(first);
-        assert!(!transition.in_progress());
+        assert!(!transition.loads_in_flight());
         assert!(transition.try_begin_load().is_some());
     }
 
     #[test]
-    fn engine_transition_stays_in_progress_until_the_outer_load_scope_closes() {
+    fn engine_transition_stays_loading_until_the_outer_load_scope_closes() {
         let transition = Arc::new(EngineTransition::new());
 
         let outer = transition.try_begin_load().expect("outer load scope");
         let inner = transition.begin_load();
         drop(inner);
-        assert!(transition.in_progress());
+        assert!(transition.loads_in_flight());
 
         drop(outer);
-        assert!(!transition.in_progress());
-    }
-
-    #[test]
-    fn engine_transition_reports_unloading_and_clears_it_after_an_idle_unload() {
-        let transition = Arc::new(EngineTransition::new());
-
-        let unloading = transition.begin_unload();
-        assert!(transition.in_progress());
         assert!(!transition.loads_in_flight());
-
-        drop(unloading);
-        assert!(!transition.in_progress());
     }
 
     #[test]
@@ -5049,7 +4999,7 @@ mod tests {
                 started_tx.send(()).expect("signal the waiter");
                 thread::sleep(Duration::from_millis(20));
                 drop(loading);
-                assert!(!transition.in_progress());
+                assert!(!transition.loads_in_flight());
             })
         };
 
