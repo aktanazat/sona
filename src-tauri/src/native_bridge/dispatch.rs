@@ -2211,6 +2211,13 @@ pub(super) async fn call(
             let device_name = args.take("deviceName")?;
             reply(crate::commands::audio::set_clamshell_microphone(app.clone(), device_name).await)
         }
+        "is_recording" => {
+            let handle = app.clone();
+            on_main_thread(app, move || {
+                encode_plain(crate::commands::audio::is_recording(handle.clone()))
+            })
+            .await?
+        }
         "get_microphone_channels" => {
             let mut args = Args::parse(params)?;
             let device_name = args.take("deviceName")?;
