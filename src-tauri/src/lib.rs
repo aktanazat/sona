@@ -2536,6 +2536,13 @@ pub fn run(cli_args: CliArgs) {
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .manage(cli_args.clone())
         .setup(move |app| {
+            // The native app owns the Dock tile and all application windows.
+            // Tauri otherwise switches the core to a regular app, which
+            // overrides LSUIElement and puts a Dock icon up for every CLI
+            // command, so this runs before the headless paths return.
+            #[cfg(target_os = "macos")]
+            app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+
             // A control invocation reaches setup only if the singleton plugin
             // found no running core. Do not start a second, invisible engine.
             if !headless_mode && native_socket.is_none() {
@@ -2644,10 +2651,6 @@ pub fn run(cli_args: CliArgs) {
             planning::quiet::initialize();
 
             let settings = get_settings(app.handle());
-            // The native app owns the Dock tile and all application windows.
-            #[cfg(target_os = "macos")]
-            app.set_activation_policy(tauri::ActivationPolicy::Accessory);
-
             modes::refresh_clipboard_context_watcher(&settings);
 
             // Native chat requests may arrive as soon as the socket is bound.
