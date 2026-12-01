@@ -168,7 +168,7 @@ pub(super) fn doers(conn: &Connection) -> StorageResult<HashMap<String, WorkDoer
     Ok(doers)
 }
 
-fn doer(conn: &Connection, task_id: &str) -> StorageResult<Option<WorkDoer>> {
+pub(super) fn doer(conn: &Connection, task_id: &str) -> StorageResult<Option<WorkDoer>> {
     Ok(conn
         .query_row(
             "SELECT agent, since_ms FROM planning_task_doers WHERE task_id = ?1",
@@ -180,7 +180,7 @@ fn doer(conn: &Connection, task_id: &str) -> StorageResult<Option<WorkDoer>> {
 
 /// Puts `agent` on an item, or takes whoever works it off. An agent already
 /// on it keeps the time it started.
-fn set_doer(
+pub(super) fn set_doer(
     conn: &Connection,
     task_id: &str,
     agent: Option<&str>,

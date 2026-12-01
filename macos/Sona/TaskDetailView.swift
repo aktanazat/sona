@@ -75,7 +75,7 @@ struct TaskDetailView: View {
                     if !model.workFocus.panelHidden {
                         Rectangle().fill(Theme.hairline).frame(width: 1)
                         ScrollView {
-                            TaskPropertyList(row: row, place: place)
+                            TaskPropertyList(row: row, place: place, sort: detail?.sort)
                                 .padding(.horizontal, 14)
                                 .padding(.vertical, 18)
                         }
@@ -1775,6 +1775,7 @@ struct DetailHeading: View {
 struct TaskPropertyList: View {
     let row: WorkItemRow
     var place: Place?
+    var sort: WorkSortVerdict?
     @Environment(AppModel.self) private var model
     @FocusState private var focused: PropertyField?
     @State private var opened: PropertyField?
@@ -1850,6 +1851,16 @@ struct TaskPropertyList: View {
                     }
                     .modifier(focus(.agent))
                 }
+            }
+            if let sort {
+                PropertyLine(title: "Next") {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(sort.heldUp ? "\(sort.call.title), held up this week" : sort.call.title)
+                        Text(sort.reason).metaText().fixedSize(horizontal: false, vertical: true)
+                    }
+                    .accessibilityElement(children: .combine)
+                }
+                .help("Who Sona's sorter says acts next on this task")
             }
             PropertyLine(title: "Due date") {
                 WorkPickerButton(kind: .due, ids: ids, presented: shown(.due)) {

@@ -1,6 +1,7 @@
 use super::{now_ms, refusal, task_ref_of, ExternalWorkRef, Tracker, WorkAnswer, WriteArgs};
 use crate::planning::work::batches::{self, BatchUndo};
 use crate::planning::work::doc_proposals::{self, DocProposal, DocProposalKind};
+use crate::planning::work::sort::{self, SortCall, SortReport};
 use crate::planning::work::triage_auto::{
     self, TriageAutoField, TriageRule, TriageRuleInput, TriageRuleMatch, WorkAutoApplied,
 };
@@ -84,6 +85,20 @@ pub struct HousekeepingUndoArgs {
     pub write: WriteArgs,
 }
 
+#[derive(Args, Clone, Debug, Eq, PartialEq)]
+pub struct SortArgs {
+    /// Judge the tasks and print what would move; change nothing.
+    #[arg(long)]
+    pub dry_run: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ExternalSort {
+    pub schema_version: u32,
+    #[serde(flatten)]
+    pub report: SortReport,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AutomationAction {
@@ -155,6 +170,7 @@ pub enum AutomationsAnswer {
     TriageApplied(ExternalTriageApplied),
     TriageUndo(ExternalTriageUndo),
     HousekeepingUndo(ExternalHousekeepingUndo),
+    Sort(ExternalSort),
 }
 
 fn answered(answer: AutomationsAnswer) -> WorkAnswer {
@@ -337,6 +353,16 @@ impl Tracker<'_> {
         )))
     }
 
+    pub(super) async fn sort(&self, args: &SortArgs) -> Result<WorkAnswer, ExternalError> {
+        let report = sort::run(self.app, args.dry_run)
+            .await
+            .map_err(|message| ExternalError::new(ExternalErrorCode::Failed, message))?;
+        Ok(answered(AutomationsAnswer::Sort(ExternalSort {
+            schema_version: QUERY_SCHEMA_VERSION,
+            report,
+        })))
+    }
+
     pub(super) async fn housekeeping_undo(
         &self,
         args: &HousekeepingUndoArgs,
@@ -496,5 +522,56 @@ pub(super) fn text(answer: &WorkAnswer, text: &mut String) {
                 undo.undone.restored, undo.undone.skipped
             );
         }
+        AutomationsAnswer::Sort(sorted) => sort_text(&sorted.report, text),
+    }
+}
+
+fn sort_text(report: &SortReport, text: &mut String) {
+    if report.dry_run {
+        text.push_str("Dry run. ");
+    }
+    let _ = writeln!(
+        text,
+        "Judged {} of {} open tasks; {} {} {}.",
+        report.judged,
+        report.open,
+        if report.dry_run { "would make" } else { "made" },
+        report.moved,
+        if report.moved == 1 {
+            "change"
+        } else {
+            "changes"
+        }
+    );
+    for row in &report.rows {
+        let call = match row.call {
+            SortCall::NeedsYou => "needs you".to_owned(),
+            SortCall::Waiting => {
+                format!("waiting on {}", row.person.as_deref().unwrap_or("someone"))
+            }
+            SortCall::Agent => "agent".to_owned(),
+            SortCall::Done => "done".to_owned(),
+            SortCall::Moot => "moot".to_owned(),
+            SortCall::Duplicate => format!(
+                "duplicate of {}",
+                row.duplicate_of.as_deref().unwrap_or("?")
+            ),
+        };
+        let now = if row.held_up {
+            ", held up this week"
+        } else {
+            ""
+        };
+        let _ = writeln!(
+            text,
+            "{} {}: {call}{now}. {}",
+            row.handle, row.title, row.reason
+        );
+        if !row.moves.is_empty() {
+            let _ = writeln!(text, "  {}", row.moves.join("; "));
+        }
+    }
+    for line in &report.refused {
+        let _ = writeln!(text, "Not applied: {line}");
     }
 }

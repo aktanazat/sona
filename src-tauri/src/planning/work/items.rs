@@ -1902,16 +1902,17 @@ pub(crate) fn snoozed(item: &WorkItem, now_ms: i64) -> bool {
     item.snoozed_until_ms.is_some_and(|until| until > now_ms)
 }
 
-/// The sidebar's numbers, from each item and its follow-up moment. Archived
-/// and snoozed items count nowhere; work is overdue once its due day has
-/// ended, and a wait is stale once its follow-up moment has come.
+/// The sidebar's numbers, from each item, its follow-up moment and whether
+/// an agent holds it. Archived and snoozed items count nowhere; work is
+/// overdue once its due day has ended, and a wait is stale once its
+/// follow-up moment has come.
 pub(crate) fn counts<'a>(
-    items: impl IntoIterator<Item = (&'a WorkItem, Option<i64>)>,
+    items: impl IntoIterator<Item = (&'a WorkItem, Option<i64>, bool)>,
     now_ms: i64,
 ) -> Result<WorkCounts> {
     let (today_ms, tomorrow_ms) = today_bounds(now_ms)?;
     let mut counts = WorkCounts::default();
-    for (item, follow_up_at_ms) in items {
+    for (item, follow_up_at_ms, held_by_agent) in items {
         if item.archived_at_ms.is_some() || snoozed(item, now_ms) {
             continue;
         }
@@ -1921,6 +1922,9 @@ pub(crate) fn counts<'a>(
         }
         if !item.status.is_open() {
             continue;
+        }
+        if held_by_agent {
+            counts.agents_open += 1;
         }
         match item.owner() {
             WorkOwner::Myself => {

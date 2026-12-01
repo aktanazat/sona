@@ -1226,12 +1226,14 @@ pub(crate) fn digest_since(conn: &Connection, since_ms: i64) -> Result<bool> {
     )?)
 }
 
-/// Takes back the status and comment notices Sona posted on `task_id` at
-/// `at_ms`, for a batch whose one summary notice stands for them.
+/// Takes back the status, comment and assignment notices Sona posted on
+/// `task_id` at `at_ms`, for a batch whose one summary notice stands for
+/// them.
 pub(crate) fn withdraw_sona_notices(conn: &Connection, task_id: &str, at_ms: i64) -> Result<()> {
     conn.execute(
         "DELETE FROM planning_notifications
-         WHERE task_id = ?1 AND actor = 'sona' AND created_at_ms = ?2 AND kind IN ('status', 'comment')",
+         WHERE task_id = ?1 AND actor = 'sona' AND created_at_ms = ?2
+           AND kind IN ('status', 'comment', 'assigned')",
         params![task_id, at_ms],
     )?;
     Ok(())

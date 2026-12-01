@@ -394,6 +394,8 @@ pub(crate) static MIGRATIONS: &[M] = &[
         CREATE INDEX planning_task_attachments_comment_idx
             ON planning_task_attachments(comment_id);",
     ),
+    M::up(crate::planning::work::batches::SORT_MOVES_MIGRATION),
+    M::up(crate::planning::work::sort::SORT_MIGRATION),
 ];
 
 const MAX_HISTORY_PAGE_SIZE: usize = 100;

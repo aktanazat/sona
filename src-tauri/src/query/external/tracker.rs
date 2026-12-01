@@ -276,6 +276,11 @@ pub enum WorkVerb {
     /// housekeeping notice in the inbox. Work you changed since stays as it is.
     #[command(name = "housekeeping-undo")]
     HousekeepingUndo(automations::HousekeepingUndoArgs),
+    /// Sort open work by who acts next: each task whose facts changed, or
+    /// that was not judged today, is judged through omp and moved to you,
+    /// the person you wait on, an agent, done or moot, as one undoable
+    /// batch. --dry-run judges and prints what would move.
+    Sort(automations::SortArgs),
     /// Set when Sona reminds you of a task, project (--project), initiative
     /// (--initiative) or note (--note), or none to clear it.
     Remind(routines::RemindArgs),
@@ -2065,6 +2070,7 @@ impl WorkVerb {
             | Self::TriageApplied
             | Self::TriageUndo(automations::TriageIdArgs { dry_run: true, .. })
             | Self::HousekeepingUndo(automations::HousekeepingUndoArgs { dry_run: true, .. })
+            | Self::Sort(automations::SortArgs { dry_run: true })
             | Self::Reminders(_)
             | Self::LabelGroup(routines::LabelGroupArgs { dry_run: true, .. })
             | Self::LabelMerge(routines::LabelMergeArgs { dry_run: true, .. })
@@ -2303,6 +2309,7 @@ impl WorkVerb {
             | Self::TriageRuleDelete(_)
             | Self::TriageUndo(_)
             | Self::HousekeepingUndo(_)
+            | Self::Sort(_)
             | Self::Remind(_)
             | Self::ProjectSave(_)
             | Self::ProjectArchive(_)
@@ -2894,6 +2901,8 @@ pub struct ExternalWorkCounts {
     pub waiting_on: u32,
     /// Waiting-on work whose follow-up moment has come.
     pub waiting_on_stale: u32,
+    /// Open work an agent holds, whoever owns it.
+    pub agents_open: u32,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -2944,6 +2953,8 @@ pub struct ExternalWorkDetail {
     pub reminder: Option<routines::ExternalWorkReminder>,
     /// Agent sessions working on it, newest first.
     pub sessions: Vec<sessions::ExternalWorkSession>,
+    /// Who Sona's sorter last said acts next on it, and why.
+    pub sort: Option<crate::planning::work::sort::SortVerdict>,
     /// False while the conversations can't be opened: meeting quotes and
     /// suggestions are left out.
     pub conversations_available: bool,
@@ -3461,6 +3472,7 @@ pub(super) async fn answer(
         WorkVerb::TriageApplied => tracker.triage_applied().await,
         WorkVerb::TriageUndo(args) => tracker.triage_undo(args).await,
         WorkVerb::HousekeepingUndo(args) => tracker.housekeeping_undo(args).await,
+        WorkVerb::Sort(args) => tracker.sort(args).await,
         WorkVerb::Remind(args) => tracker.remind(args).await,
         WorkVerb::Reminders(args) => tracker.reminders(args).await,
         WorkVerb::Projects(args) => tracker.projects(args).await,
@@ -6037,7 +6049,10 @@ impl Board {
     }
 
     fn counts(&self, now: i64) -> Result<ExternalWorkCounts, ExternalError> {
-        let rows = self.rows.iter().map(|row| (&row.item, row.follow_up_at_ms));
+        let rows = self
+            .rows
+            .iter()
+            .map(|row| (&row.item, row.follow_up_at_ms, row.doer.is_some()));
         let counts = items::counts(rows, now).map_err(|_| {
             ExternalError::new(ExternalErrorCode::Failed, "The counts could not be read.")
         })?;
@@ -6048,6 +6063,7 @@ impl Board {
             mine_due_today: counts.mine_due_today,
             waiting_on: counts.waiting_on,
             waiting_on_stale: counts.waiting_on_stale,
+            agents_open: counts.agents_open,
         })
     }
 
@@ -6479,6 +6495,7 @@ impl Board {
                 .map(attachments::project_attachment)
                 .collect(),
             reactions: detail.reactions,
+            sort: detail.sort,
             reminder: None,
             sessions: Vec::new(),
             schema_version: QUERY_SCHEMA_VERSION,

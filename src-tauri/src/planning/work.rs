@@ -40,6 +40,7 @@ pub(crate) mod reactions;
 pub(crate) mod recur;
 pub(crate) mod routines;
 pub(crate) mod sessions;
+pub(crate) mod sort;
 pub(crate) mod sync;
 #[cfg(test)]
 mod tests;
@@ -1072,6 +1073,7 @@ fn detail(
         suggestions,
         conversations_available: meetings.is_some(),
         proposals: agents::item_proposals(history, &id)?,
+        sort: sort::verdict_of(history, &id)?,
     })
 }
 
@@ -3157,11 +3159,18 @@ pub fn work_counts(history_state: State<'_, Arc<HistoryManager>>) -> Result<Work
     super::history(&history_state, |history| {
         let items = items::items(history, false)?;
         let follow_ups = FollowUps::read(history)?;
+        let doers = agents::doers(history)?;
         let moments = items
             .iter()
             .map(|item| follow_ups.at(item))
             .collect::<StorageResult<Vec<_>>>()?;
-        items::counts(items.iter().zip(moments), now_ms())
+        items::counts(
+            items
+                .iter()
+                .zip(moments)
+                .map(|(item, at)| (item, at, doers.contains_key(&item.id))),
+            now_ms(),
+        )
     })
 }
 
