@@ -123,6 +123,16 @@ pub async fn set_clamshell_microphone(app: AppHandle, device_name: String) -> Re
         .map_err(|error| format!("audio task join failed: {error}"))?
 }
 
+/// Whether a dictation is recording. The install script (`install.py` in
+/// the owner's build folder) asks before it replaces the app, and refuses
+/// while one is.
+#[tauri::command]
+#[specta::specta]
+pub fn is_recording(app: AppHandle) -> bool {
+    let audio_manager = app.state::<Arc<AudioRecordingManager>>();
+    audio_manager.is_recording()
+}
+
 #[tauri::command]
 #[specta::specta]
 pub async fn get_microphone_channels(app: AppHandle, device_name: String) -> Result<u16, String> {
