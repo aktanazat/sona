@@ -433,17 +433,3 @@ pub async fn scratchpad_accept_synthesis(
     emit_changed(&app, &note.id, false);
     Ok(note)
 }
-
-#[tauri::command]
-#[specta::specta]
-pub async fn scratchpad_synthesize(
-    app: AppHandle,
-    history: State<'_, Arc<HistoryManager>>,
-    meetings: State<'_, Arc<MeetingSessionManager>>,
-    sources: Vec<ScratchSourceRef>,
-) -> Result<ScratchNote, String> {
-    let draft =
-        scratchpad_prepare_synthesis(app.clone(), history.clone(), meetings.clone(), sources)
-            .await?;
-    scratchpad_accept_synthesis(app, history, meetings, draft).await
-}

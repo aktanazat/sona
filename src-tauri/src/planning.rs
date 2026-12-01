@@ -396,38 +396,6 @@ pub fn planning_update_milestone(
 
 #[tauri::command]
 #[specta::specta]
-pub async fn planning_update_task(
-    app: AppHandle,
-    history_state: State<'_, Arc<HistoryManager>>,
-    meetings: State<'_, Arc<MeetingSessionManager>>,
-    id: String,
-    expected_revision: i64,
-    status: TaskStatus,
-    owner_is_self: Option<bool>,
-    operation_id: String,
-) -> Result<PlanningTask, String> {
-    let update = work::TaskUpdate {
-        id: &id,
-        expected_revision,
-        status,
-        owner_is_self,
-    };
-    let done = work::with_meetings(&history_state, &meetings, |history_conn, meeting_conn| {
-        work::update_task(
-            history_conn,
-            meeting_conn,
-            &update,
-            &operation_id,
-            chrono::Utc::now().timestamp_millis(),
-        )
-    })
-    .await?;
-    work::announce(&app, &meetings, &done.effects).await;
-    Ok(done.value)
-}
-
-#[tauri::command]
-#[specta::specta]
 pub async fn planning_link_source(
     app: AppHandle,
     history_state: State<'_, Arc<HistoryManager>>,

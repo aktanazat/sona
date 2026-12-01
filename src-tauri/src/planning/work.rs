@@ -65,7 +65,7 @@ use self::types::{
 use super::catalog;
 use super::sources;
 use super::store::{self, Refusal};
-use super::types::{Milestone, PlanningTask, Project, TaskStatus};
+use super::types::{Milestone, Project};
 use crate::managers::history::HistoryManager;
 use crate::meeting::loop_types::MeetingLoopId;
 use crate::meeting::session::MeetingSessionManager;
@@ -1935,12 +1935,6 @@ pub(crate) fn attachments_of(
     })
 }
 
-#[tauri::command(async)]
-#[specta::specta]
-pub fn work_attachments(app: AppHandle, item_id: String) -> Result<Vec<WorkAttachment>, String> {
-    attachments_of(&app, &item_id)
-}
-
 /// Attaches the file at `file.path`, or pasted `file.data` (base64) named
 /// `file.file_name`; with `comment_id`, to that comment on the task.
 #[tauri::command(async)]
@@ -3244,76 +3238,4 @@ pub fn work_day_plan(
             |tx| items::plan_day(tx, &day, &focus_ids, now),
         )
     })
-}
-
-/// The project screen's change to one task: its status, and whether it is
-/// the person's own.
-pub(super) struct TaskUpdate<'a> {
-    pub(super) id: &'a str,
-    pub(super) expected_revision: i64,
-    pub(super) status: TaskStatus,
-    pub(super) owner_is_self: Option<bool>,
-}
-
-/// The project screen's status menu and "mine" toggle, written through the
-/// tracker so the item's history and its commitment follow.
-pub(super) fn update_task(
-    history: &mut Connection,
-    meetings: Option<&Connection>,
-    update: &TaskUpdate<'_>,
-    operation_id: &str,
-    now_ms: i64,
-) -> StorageResult<Done<PlanningTask>> {
-    store::mutate(
-        history,
-        operation_id,
-        "update_task",
-        &(
-            update.id,
-            update.expected_revision,
-            update.status,
-            update.owner_is_self,
-        ),
-        now_ms,
-        |tx| {
-            let id = store::uuid(update.id)?;
-            if update.expected_revision < 1 {
-                return Err(Refusal::Invalid.into());
-            }
-            let current = store::task(tx, &id)?;
-            store::project(tx, &current.project_id)?;
-            if let Some(milestone_id) = &current.milestone_id {
-                if store::milestone(tx, milestone_id)?.project_id != current.project_id {
-                    return Err(Refusal::InvalidMembership.into());
-                }
-            }
-            if current.revision != update.expected_revision {
-                return Err(Refusal::StaleRevision.into());
-            }
-            let owner = match update.owner_is_self {
-                Some(true) if current.owner_person_id.is_some() => {
-                    return Err(Refusal::Invalid.into());
-                }
-                Some(true) => Some(WorkOwner::Myself),
-                Some(false) if current.owner_is_self => Some(WorkOwner::Nobody),
-                Some(false) | None => None,
-            };
-            let patch = WorkPatch {
-                status: (current.status != update.status).then(|| WorkStatus::from(update.status)),
-                owner,
-                ..WorkPatch::default()
-            };
-            let mut effects = Effects::default();
-            let change = Change {
-                operation_id,
-                actor: WorkActor::Me,
-                at_ms: now_ms,
-            };
-            edit(tx, meetings, change, &id, &patch, &mut effects)?;
-            Ok(Done {
-                value: store::task(tx, &id)?,
-                effects,
-            })
-        },
-    )
 }

@@ -1,8 +1,8 @@
 use crate::meeting::people_types::{
     CompaniesListResult, MeetingPeopleContextResult, OpenLoopsInboxResult,
-    OrganizationDetailResult, PeopleListResult, PeopleMutationResult, PersonContextResult,
-    PersonDeleteRequest, PersonDetailResult, PersonFirstMet, PersonId, PersonLinkRequest,
-    PersonMergeRequest, PersonRenameRequest, PersonSplitRequest, PersonSummaryRegenerateResult,
+    OrganizationDetailResult, PeopleListResult, PeopleMutationResult, PersonDeleteRequest,
+    PersonDetailResult, PersonFirstMet, PersonId, PersonLinkRequest, PersonMergeRequest,
+    PersonRenameRequest, PersonSplitRequest, PersonSummaryRegenerateResult,
     VocabularyCandidatesResult,
 };
 use crate::meeting::session::MeetingSessionManager;
@@ -100,15 +100,6 @@ pub async fn person_summary_regenerate(
     person_id: PersonId,
 ) -> Result<PersonSummaryRegenerateResult, MeetingCommandError> {
     manager.person_summary_regenerate(person_id).await
-}
-
-#[tauri::command]
-#[specta::specta]
-pub async fn person_context(
-    manager: State<'_, Arc<MeetingSessionManager>>,
-    person_ids: Vec<PersonId>,
-) -> Result<PersonContextResult, MeetingCommandError> {
-    manager.person_context(person_ids).await
 }
 
 #[tauri::command]

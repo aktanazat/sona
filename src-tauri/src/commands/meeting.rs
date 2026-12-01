@@ -21,10 +21,10 @@ use crate::meeting::session::{
     MeetingConsentPanelSessionState, MeetingConsentPanelStartRequest, MeetingMutationRequest,
     MeetingMutationResult, MeetingNoteCreateRequest, MeetingNoteDeleteRequest,
     MeetingNoteUpdateRequest, MeetingPreflightCreateRequest, MeetingPreflightRefreshRequest,
-    MeetingReenhanceRequest, MeetingRemovalResult, MeetingSegmentEditRequest,
-    MeetingSegmentsRemovedRequest, MeetingSessionManager, MeetingSpeakerMergeRequest,
-    MeetingSpeakerRenameRequest, MeetingStartRequest, MeetingStopCause, MeetingStopSurface,
-    MeetingTitleSetRequest, MeetingUserNotesSaveRequest,
+    MeetingRemovalResult, MeetingSegmentEditRequest, MeetingSegmentsRemovedRequest,
+    MeetingSessionManager, MeetingSpeakerMergeRequest, MeetingSpeakerRenameRequest,
+    MeetingStartRequest, MeetingStopCause, MeetingStopSurface, MeetingTitleSetRequest,
+    MeetingUserNotesSaveRequest,
 };
 use crate::meeting::store::today::{
     HomeToday, TodayCount, TodayMeetings, TodayPerson, TodayStoreCounts,
@@ -277,18 +277,6 @@ pub fn meeting_consent_panel_fit_disclosure(app: tauri::AppHandle, note: bool) {
             disclosure_note: note,
         },
     );
-}
-
-/// Attempt only the notice frozen at recording start. Repeated requests read
-/// its durable outcome without sending again.
-#[tauri::command]
-#[specta::specta]
-pub async fn meeting_announce_disclosure(
-    manager: State<'_, Arc<MeetingSessionManager>>,
-    session_id: MeetingSessionId,
-    line: String,
-) -> Result<MeetingSessionDisclosure, MeetingCommandError> {
-    manager.announce_disclosure(session_id, line).await
 }
 
 /// The meetings a person deleted and can still get back, newest first.
@@ -901,16 +889,6 @@ pub async fn save_meeting_user_notes(
     request: MeetingUserNotesSaveRequest,
 ) -> Result<MeetingUserNotes, MeetingCommandError> {
     manager.user_notes_save(request).await
-}
-
-/// Save the notes layer and rebuild the generated notes from it.
-#[tauri::command]
-#[specta::specta]
-pub async fn reenhance_meeting_with_notes(
-    manager: State<'_, Arc<MeetingSessionManager>>,
-    request: MeetingReenhanceRequest,
-) -> Result<MeetingMutationResult, MeetingCommandError> {
-    manager.artifacts_reenhance(request).await
 }
 
 /// Recap the transcript captured so far in at most six bullets.
