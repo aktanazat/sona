@@ -234,12 +234,29 @@ final class ChatStore {
         }
     }
 
+    private struct TranscriptCursor: Encodable {
+        let generation: String?
+        let retained: Int
+    }
+
     private func read() async {
         reads += 1
         let read = reads
         do {
-            let next: AgentPanelStatus = try await core.request("agent_panel_status")
+            let cursor = TranscriptCursor(generation: status?.transcriptGeneration, retained: status?.stableTurns ?? 0)
+            var next: AgentPanelStatus = try await core.request("agent_panel_status", cursor)
             guard read == reads else { return }
+            if let retained = next.retainedTurns, retained > 0 {
+                guard let held = status, held.transcriptGeneration == next.transcriptGeneration,
+                      retained == cursor.retained, retained <= held.conversation.count else {
+                    throw CocoaError(.coderReadCorrupt)
+                }
+                if retained == held.conversation.count && next.conversation.isEmpty {
+                    next.conversation = held.conversation
+                } else {
+                    next.conversation = held.conversation.prefix(retained) + next.conversation
+                }
+            }
             hold(next)
             error = nil
         } catch {
@@ -766,8 +783,24 @@ final class ChatStore {
         }
     }
 
-    func open(_ conversationId: String) {
-        guard !busy, !running, conversationId != self.conversationId else { return }
+    var searchJump: String?
+
+    func searchableHistory() async throws -> [AgentChatConversationSummary] {
+        try await core.request("agent_chat_history_list", ["withTurns": true])
+    }
+
+    func open(_ conversationId: String, at index: Int? = nil, matching text: String? = nil) {
+        guard !busy, !running else { return }
+        func reveal() {
+            guard let index, let text else { return }
+            guard self.conversationId == conversationId, conversation.indices.contains(index),
+                  conversation[index].message == text else {
+                error = "That message changed. Search again."
+                return
+            }
+            searchJump = rows[index].id
+        }
+        if conversationId == self.conversationId { reveal(); return }
         stopVoice()
         draft = ""
         screenshot = nil
@@ -780,6 +813,7 @@ final class ChatStore {
                 // to whatever this conversation last did.
                 searchedCorpus = false
                 folderScope = nil
+                reveal()
             }
         }
     }
@@ -837,6 +871,7 @@ final class ChatStore {
     }
 
     private func hold(_ next: AgentPanelStatus) {
+        reads += 1
         let switched = next.conversationId != status?.conversationId
         if switched, voiceActive {
             if voice?.conversationId == nil, voice?.turnId == next.turn?.turnId {

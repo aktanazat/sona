@@ -421,6 +421,7 @@ impl StoredProposal {
 /// answers.
 struct PanelState {
     invalidation_id: u64,
+    transcript_generation: String,
     relay_status: AgentPanelRelayStatusV1,
     conversation_id: Option<String>,
     conversation: Vec<SonaAgentChatTurnV1>,
@@ -436,6 +437,7 @@ impl Default for PanelState {
     fn default() -> Self {
         Self {
             invalidation_id: 0,
+            transcript_generation: uuid::Uuid::new_v4().to_string(),
             relay_status: AgentPanelRelayStatusV1::Disabled,
             conversation_id: None,
             conversation: Vec::new(),
@@ -453,11 +455,31 @@ impl PanelState {
     }
 
     fn status(&self) -> AgentPanelStatusV1 {
+        self.status_since(None, 0)
+    }
+
+    fn status_since(&self, generation: Option<&str>, retained: usize) -> AgentPanelStatusV1 {
+        // Only the latest user turn can still acquire an outcome. Earlier rows
+        // are immutable until the conversation is replaced (a new generation).
+        let stable = self
+            .conversation
+            .iter()
+            .rposition(|turn| turn.role == SonaAgentChatRoleV1::User)
+            .filter(|&index| self.conversation[index].outcome.is_none())
+            .unwrap_or(self.conversation.len());
+        let retained = if generation == Some(&self.transcript_generation) && retained <= stable {
+            retained
+        } else {
+            0
+        };
         AgentPanelStatusV1 {
             invalidation_id: self.invalidation_id,
+            transcript_generation: self.transcript_generation.clone(),
+            retained_turns: retained,
+            stable_turns: stable,
             relay_status: self.relay_status,
             conversation_id: self.conversation_id.clone(),
-            conversation: self.conversation.clone(),
+            conversation: self.conversation[retained..].to_vec(),
             unsaved: self.unsaved,
             turn: self.turn.as_ref().map(ActiveTurn::status),
             proposal: self.proposal.as_ref().map(StoredProposal::preview),
@@ -543,6 +565,7 @@ pub(crate) struct AgentPanelManager<R: tauri::Runtime = tauri::Wry> {
     app: AppHandle<R>,
     state: Mutex<PanelState>,
     history_write: Mutex<()>,
+    history_menu: Mutex<history::MenuCache>,
     nonce_cache: Arc<ResponseNonceCache>,
     model_catalog: tokio::sync::Mutex<Option<ModelCatalogCache>>,
     action_operation: tokio::sync::Mutex<()>,
@@ -555,6 +578,7 @@ impl<R: tauri::Runtime> AgentPanelManager<R> {
             app: app.clone(),
             state: Mutex::new(PanelState::default()),
             history_write: Mutex::new(()),
+            history_menu: Mutex::default(),
             nonce_cache: Arc::new(ResponseNonceCache::default()),
             model_catalog: tokio::sync::Mutex::new(None),
             action_operation: tokio::sync::Mutex::new(()),
@@ -648,7 +672,7 @@ impl<R: tauri::Runtime> AgentPanelManager<R> {
     /// What the sheet reads when it opens: the same status every command
     /// returns, with the relay's configured state refreshed first so a pairing
     /// made in Settings since the last turn is visible without one.
-    pub(crate) fn status(&self) -> AgentPanelStatusV1 {
+    fn refresh_status(&self) {
         let (invalidation_id, relay_status, changed) = {
             let mut state = self.lock_state();
             let before = state.relay_status;
@@ -664,11 +688,22 @@ impl<R: tauri::Runtime> AgentPanelManager<R> {
         if changed {
             self.emit_status(invalidation_id, relay_status);
         }
-        self.current_status()
     }
 
-    pub(crate) fn history_list(&self) -> Vec<AgentChatConversationSummaryV1> {
-        history::list(&self.app)
+    pub(crate) fn status_since(
+        &self,
+        generation: Option<&str>,
+        retained: usize,
+    ) -> AgentPanelStatusV1 {
+        self.refresh_status();
+        self.lock_state().status_since(generation, retained)
+    }
+
+    pub(crate) fn history_list(&self, with_turns: bool) -> Vec<AgentChatConversationSummaryV1> {
+        self.history_menu
+            .lock()
+            .unwrap_or_else(|guard| guard.into_inner())
+            .list(&self.app, with_turns)
     }
 
     /// Load a remembered conversation into the sheet.
@@ -689,6 +724,7 @@ impl<R: tauri::Runtime> AgentPanelManager<R> {
             }
             state.conversation_id = Some(conversation_id.to_string());
             state.conversation = turns;
+            state.transcript_generation = uuid::Uuid::new_v4().to_string();
             state.unsaved = false;
             state.turn = None;
             state.proposal = None;
@@ -710,6 +746,7 @@ impl<R: tauri::Runtime> AgentPanelManager<R> {
             }
             state.conversation_id = None;
             state.conversation.clear();
+            state.transcript_generation = uuid::Uuid::new_v4().to_string();
             state.unsaved = false;
             state.turn = None;
             state.proposal = None;
@@ -744,6 +781,7 @@ impl<R: tauri::Runtime> AgentPanelManager<R> {
             }
             state.conversation_id = Some(conversation_id.to_string());
             state.conversation = turns;
+            state.transcript_generation = uuid::Uuid::new_v4().to_string();
             state.unsaved = false;
             state.turn = None;
             state.proposal = None;
@@ -3267,8 +3305,10 @@ fn map_config_error(error: ConfigError) -> AgentPanelCommandErrorV1 {
 #[specta::specta]
 pub fn agent_panel_status(
     manager: State<'_, AgentPanelManager>,
+    generation: Option<String>,
+    retained: Option<usize>,
 ) -> Result<AgentPanelStatusV1, AgentPanelCommandErrorV1> {
-    Ok(manager.status())
+    Ok(manager.status_since(generation.as_deref(), retained.unwrap_or_default()))
 }
 
 #[tauri::command]
@@ -3357,8 +3397,9 @@ pub async fn agent_panel_dismiss_action(
 #[specta::specta]
 pub fn agent_chat_history_list(
     manager: State<'_, AgentPanelManager>,
+    with_turns: Option<bool>,
 ) -> Result<Vec<AgentChatConversationSummaryV1>, AgentPanelCommandErrorV1> {
-    Ok(manager.history_list())
+    Ok(manager.history_list(with_turns.unwrap_or(false)))
 }
 
 /// Sync and so on the main thread, like `agent_chat_new`: the shell can send
@@ -3412,7 +3453,7 @@ pub fn change_agent_panel_enabled_setting(app: AppHandle, enabled: bool) -> Resu
     })?;
     if let Some(manager) = app.try_state::<AgentPanelManager>() {
         if enabled {
-            let _ = manager.status();
+            manager.refresh_status();
         } else {
             manager.disable();
         }
@@ -3632,6 +3673,7 @@ mod tests {
         });
         PanelState {
             invalidation_id: 0,
+            transcript_generation: uuid::Uuid::new_v4().to_string(),
             relay_status: AgentPanelRelayStatusV1::Ready,
             conversation_id: Some(conversation_id.to_string()),
             conversation: vec![SonaAgentChatTurnV1 {
@@ -3664,6 +3706,36 @@ mod tests {
                 base_pack: None,
             }),
             proposal: None,
+        }
+    }
+
+    #[test]
+    fn transcript_cursor_replays_outcomes_and_resets_after_reconnect() {
+        let mut state = active_chat_state("conversation", "live", "first");
+        for index in 0..200 {
+            state.push_conversation(SonaAgentChatTurnV1 {
+                role: SonaAgentChatRoleV1::User,
+                message: format!("question {index}"),
+                outcome: None,
+            });
+        }
+        let full = state.status();
+        let generation = Some(full.transcript_generation.as_str());
+        state.record_latest_user_outcome(SonaAgentChatOutcomeV1::Canceled);
+        let delta = state.status_since(generation, full.stable_turns);
+        assert_eq!(delta.conversation.len(), 1);
+        let mut replay = full.conversation[..delta.retained_turns].to_vec();
+        replay.extend(delta.conversation);
+        assert_eq!(replay, state.status().conversation);
+        assert!(state
+            .status_since(generation, delta.stable_turns)
+            .conversation
+            .is_empty());
+        for (generation, retained) in [(Some("previous process"), 200), (generation, 202)] {
+            assert_eq!(
+                state.status_since(generation, retained).conversation,
+                replay
+            );
         }
     }
 

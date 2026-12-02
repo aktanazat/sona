@@ -21,6 +21,7 @@ struct ChatView: View {
     /// Whether the reader is on the newest line, which is the only time a new
     /// one may move the scrollback.
     @State private var following = true
+    @State private var searchingHistory = false
     /// Which ends of the thread have more beyond them, so only those fade.
     @State private var edges = ChatEdges()
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
@@ -37,7 +38,14 @@ struct ChatView: View {
                 if opening {
                     openingHead
                 } else {
-                    scrollback
+                    ScrollViewReader { proxy in
+                        scrollback.onChange(of: store.searchJump, initial: true) { _, row in
+                            guard let row else { return }
+                            following = false
+                            proxy.scrollTo(row, anchor: .center)
+                            store.searchJump = nil
+                        }
+                    }
                 }
                 footer(opening)
                 if opening {
@@ -128,6 +136,9 @@ struct ChatView: View {
             if store.history.isEmpty {
                 Text("No chats yet")
             } else {
+                Button("Search chats…") { searchingHistory = true }
+                    .disabled(store.busy || store.running)
+                Divider()
                 Picker("Recent chats", selection: conversation) {
                     ForEach(store.history) { summary in
                         Text(summary.title).tag(summary.conversationId)
@@ -149,6 +160,12 @@ struct ChatView: View {
         .modifier(ChatMenuGlyph())
         .help("Recent chats")
         .accessibilityLabel("Recent chats")
+        .popover(isPresented: $searchingHistory) {
+            ChatHistorySearch(store: store) { conversation, index, message in
+                searchingHistory = false
+                store.open(conversation, at: index, matching: message)
+            }
+        }
     }
 
     // MARK: - Body
@@ -320,6 +337,65 @@ struct ChatView: View {
 
     private var conversation: Binding<String> {
         Binding(get: { store.conversationId ?? "" }, set: { store.open($0) })
+    }
+}
+
+private struct ChatHistorySearch: View {
+    let store: ChatStore
+    let select: (String, Int, String) -> Void
+    @State private var history: [AgentChatConversationSummary]?
+    @State private var words = ""
+    @State private var failure: String?
+    @FocusState private var focused: Bool
+
+    private struct Hit: Identifiable {
+        let chat: AgentChatConversationSummary
+        let index: Int
+        let message: String
+        var id: String { "\(chat.id):\(index)" }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            TextField("Search chats", text: $words).focused($focused)
+            if let failure { Text(failure) }
+            else if let history {
+                let term = words.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !term.isEmpty {
+                    let hits = history.flatMap { chat in
+                        (chat.turns ?? []).enumerated().compactMap { index, turn -> Hit? in
+                            turn.message.localizedStandardContains(term)
+                                ? Hit(chat: chat, index: index, message: turn.message) : nil
+                        }
+                    }
+                    if hits.isEmpty { Text("No matching messages").foregroundStyle(.secondary) }
+                    else {
+                        ScrollView {
+                            LazyVStack(alignment: .leading, spacing: 8) {
+                                ForEach(hits) { hit in
+                                    Button {
+                                        select(hit.chat.id, hit.index, hit.message)
+                                    } label: {
+                                        VStack(alignment: .leading, spacing: 2) {
+                                            Text(hit.chat.title).font(.caption).foregroundStyle(.secondary)
+                                            Text(hit.message).lineLimit(2)
+                                        }
+                                    }.buttonStyle(.plain)
+                                }
+                            }
+                        }
+                    }
+                }
+            } else { ProgressView() }
+        }
+        .padding(12)
+        .frame(width: 340)
+        .frame(maxHeight: 320)
+        .task {
+            focused = true
+            do { history = try await store.searchableHistory() }
+            catch { failure = error.localizedDescription }
+        }
     }
 }
 

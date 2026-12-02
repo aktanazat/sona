@@ -16,6 +16,7 @@ use super::protocol::{SonaAgentChatRoleV1, SonaAgentChatTurnV1};
 use crate::fs_util::write_private_file;
 use serde::{Deserialize, Serialize};
 use specta::Type;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use tauri::{AppHandle, Manager, Runtime};
 
@@ -50,6 +51,8 @@ pub struct AgentChatConversationSummaryV1 {
     pub conversation_id: String,
     pub title: String,
     pub updated_at_utc_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turns: Option<Vec<SonaAgentChatTurnV1>>,
 }
 
 /// The file, as it is written.
@@ -197,18 +200,59 @@ fn history_path<R: Runtime>(app: &AppHandle<R>) -> Option<PathBuf> {
     }
 }
 
-pub(crate) fn list<R: Runtime>(app: &AppHandle<R>) -> Vec<AgentChatConversationSummaryV1> {
-    let Some(path) = history_path(app) else {
-        return Vec::new();
-    };
-    read_at(&path)
-        .into_iter()
-        .map(|conversation| AgentChatConversationSummaryV1 {
-            conversation_id: conversation.conversation_id,
-            title: conversation.title,
-            updated_at_utc_ms: conversation.updated_at_utc_ms,
-        })
-        .collect()
+#[derive(Default)]
+pub(super) struct MenuCache {
+    stamp: Option<(std::time::SystemTime, u64, u64)>,
+    rows: Vec<AgentChatConversationSummaryV1>,
+}
+
+impl MenuCache {
+    pub(super) fn list<R: Runtime>(
+        &mut self,
+        app: &AppHandle<R>,
+        with_turns: bool,
+    ) -> Vec<AgentChatConversationSummaryV1> {
+        let Some(path) = history_path(app) else {
+            return Vec::new();
+        };
+        self.list_at(&path, with_turns)
+    }
+
+    fn list_at(&mut self, path: &Path, with_turns: bool) -> Vec<AgentChatConversationSummaryV1> {
+        let Ok(mut file) = std::fs::File::open(path) else {
+            *self = Self::default();
+            return Vec::new();
+        };
+        let stamp = file.metadata().ok().and_then(|meta| {
+            #[cfg(unix)]
+            let file_id = std::os::unix::fs::MetadataExt::ino(&meta);
+            #[cfg(not(unix))]
+            let file_id = 0;
+            Some((meta.modified().ok()?, meta.len(), file_id))
+        });
+        if !with_turns && stamp.is_some() && self.stamp == stamp {
+            return self.rows.clone();
+        }
+        let mut bytes = Vec::new();
+        if file.read_to_end(&mut bytes).is_err() {
+            return Vec::new();
+        }
+        let rows: Vec<_> = decode(&bytes)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|conversation| AgentChatConversationSummaryV1 {
+                conversation_id: conversation.conversation_id,
+                title: conversation.title,
+                updated_at_utc_ms: conversation.updated_at_utc_ms,
+                turns: with_turns.then_some(conversation.turns),
+            })
+            .collect();
+        if !with_turns {
+            self.rows.clone_from(&rows);
+            self.stamp = stamp;
+        }
+        rows
+    }
 }
 
 pub(crate) fn turns_of<R: Runtime>(
@@ -295,6 +339,24 @@ mod tests {
             turns,
             updated_at_utc_ms: 1_700_000_000_000,
         }
+    }
+
+    #[test]
+    fn history_menu_only_reads_turns_on_request_and_follows_atomic_replacements() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("history.json");
+        let mut menu = MenuCache::default();
+        for (title, answer) in [("first", "red"), ("other", "tan")] {
+            let turns = vec![user(title), assistant(answer)];
+            write_at(&path, &[conversation("one", turns.clone())]).unwrap();
+            let lightweight = menu.list_at(&path, false);
+            assert_eq!(lightweight[0].title, title);
+            assert!(lightweight[0].turns.is_none());
+            assert_eq!(menu.list_at(&path, true)[0].turns.as_ref(), Some(&turns));
+            assert_eq!(menu.list_at(&path, false), lightweight);
+        }
+        std::fs::remove_file(&path).unwrap();
+        assert!(menu.list_at(&path, false).is_empty());
     }
 
     #[test]

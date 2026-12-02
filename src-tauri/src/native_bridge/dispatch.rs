@@ -475,9 +475,12 @@ pub(super) async fn call(
             .await?
         }
         "agent_panel_status" => {
+            let mut args = Args::parse(params)?;
+            let generation = args.take("generation")?;
+            let retained = args.take("retained")?;
             let handle = app.clone();
             on_main_thread(app, move || {
-                reply(crate::agent_panel::agent_panel_status(handle.state()))
+                reply(crate::agent_panel::agent_panel_status(handle.state(), generation, retained))
             })
             .await?
         }
@@ -538,9 +541,11 @@ pub(super) async fn call(
             )
         }
         "agent_chat_history_list" => {
+            let mut args = Args::parse(params)?;
+            let with_turns = args.take("withTurns")?;
             let handle = app.clone();
             off_main_thread(move || {
-                reply(crate::agent_panel::agent_chat_history_list(handle.state()))
+                reply(crate::agent_panel::agent_chat_history_list(handle.state(), with_turns))
             })
             .await?
         }
