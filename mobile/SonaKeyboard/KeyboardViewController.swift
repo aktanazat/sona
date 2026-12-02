@@ -7,7 +7,17 @@ private final class KeyboardState: ObservableObject {
     @Published var draft: KeyboardDraft?
     @Published var notice: String?
     @Published var hasFullAccess = false
-    @Published var session = KeyboardSessionState()
+    private var lastWarm = false
+    var session = KeyboardSessionState() {
+        willSet {
+            let nextWarm = newValue.isWarm(at: Date())
+            if nextWarm != lastWarm || newValue.phase != session.phase || newValue.requestID != session.requestID
+                || newValue.message != session.message || newValue.heard != session.heard {
+                objectWillChange.send()
+            }
+            lastWarm = nextWarm
+        }
+    }
     @Published var startURL = DictationLink.url
     @Published var waiting = false
     /// The keyboard's own dictation, which needs the switch and permissions set in the app.
@@ -52,8 +62,8 @@ final class KeyboardViewController: UIInputViewController {
     private var ownEditInFlight = false
     private var editedField: UUID?
     private var lastReloadedDocumentID: UUID?
-    /// Counts applied reloads, so a slower read that finishes after a newer one is dropped.
-    private var reloads = 0
+    private var readingStore = false
+    private var needsStoreRead = false
     /// Counts the keyboard showing and hiding, which may bring it to another field.
     private var shownCount = 0
     private let haptic = UIImpactFeedbackGenerator(style: .light)
@@ -237,7 +247,7 @@ final class KeyboardViewController: UIInputViewController {
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(1))
                 guard !Task.isCancelled else { return }
-                await self?.reloadOffMain()
+                self?.reload(fallback: true)
             }
         }
     }
@@ -685,36 +695,44 @@ final class KeyboardViewController: UIInputViewController {
         (try KeyboardSessionStore.shared().state(), try KeyboardDraftStore.shared().load())
     }
 
-    private func reload() {
+    private func reload(fallback: Bool = false) {
         guard visible else { return }
-        reload(hasFullAccess ? Result { try Self.readStored() } : nil)
-    }
-
-    /// The ticker's reload. Its two coordinated reads held the main thread for about 3 ms
-    /// each second on the simulator, so they run off it; a reload that lands meanwhile is
-    /// newer, and this one is dropped.
-    private func reloadOffMain() async {
-        guard visible, hasFullAccess else { return reload() }
-        let reloadsBefore = reloads
-        let stored = await Task.detached(priority: .userInitiated) { Result { try Self.readStored() } }.value
-        guard reloads == reloadsBefore else { return }
-        reload(stored)
+        guard hasFullAccess else { reload(nil); return }
+        if readingStore {
+            if !fallback { needsStoreRead = true }
+            return
+        }
+        readingStore = true
+        Task {
+            defer { readingStore = false }
+            repeat {
+                needsStoreRead = false
+                let shown = shownCount
+                let field = documentID
+                let result = await Task.detached(priority: .userInitiated) { Result { try Self.readStored() } }.value
+                guard visible else { return }
+                guard hasFullAccess else { reload(nil); return }
+                if shown == shownCount, field == documentID { reload(result) }
+                else { needsStoreRead = true }
+            } while needsStoreRead
+        }
     }
 
     private func reload(_ stored: Result<Stored, Error>?) {
         guard visible else { return }
-        reloads += 1
         lastReloadedDocumentID = documentID
-        state.hasFullAccess = hasFullAccess
-        state.startURL = DictationLink.keyboardURL(documentID: lastReloadedDocumentID, language: typing.language)
+        if state.hasFullAccess != hasFullAccess { state.hasFullAccess = hasFullAccess }
+        let url = DictationLink.keyboardURL(documentID: lastReloadedDocumentID, language: typing.language)
+        if state.startURL != url { state.startURL = url }
         guard hasFullAccess, let stored else {
-            state.draft = nil
+            if state.draft != nil { state.draft = nil }
             state.session = KeyboardSessionState()
-            state.notice = nil
-            state.needsSetup = true
+            if state.notice != nil { state.notice = nil }
+            if !state.needsSetup { state.needsSetup = true }
             return
         }
-        state.needsSetup = !DictationPreferences.keyboardEnabled || !DictationPreferences.keyboardMicrophoneAllowed
+        let needsSetup = !DictationPreferences.keyboardEnabled || !DictationPreferences.keyboardMicrophoneAllowed
+        if state.needsSetup != needsSetup { state.needsSetup = needsSetup }
         do {
             let (session, draft) = try stored.get()
             state.session = session
@@ -737,14 +755,14 @@ final class KeyboardViewController: UIInputViewController {
             }
             switch draft {
             case .waiting(let draft):
-                state.draft = draft
+                if state.draft != draft { state.draft = draft }
                 // Never send a delayed result to a different text field or app.
                 if let documentID, draft.documentID == documentID { insertDraft(arriving: true) }
             case .expired:
                 state.draft = nil
                 state.notice = KeyboardDraftError.expired.localizedDescription
             case .missing:
-                state.draft = nil
+                if state.draft != nil { state.draft = nil }
             }
             refreshRoute(readingStatus: false)
         } catch { show(error) }
@@ -832,8 +850,9 @@ final class KeyboardViewController: UIInputViewController {
     /// route that started it, and it reads the app's latest status first.
     private func refreshRoute(readingStatus: Bool) {
         guard !state.dictating, !state.waiting else { return }
-        if readingStatus, let latest = try? KeyboardSessionStore.shared().state() { state.session = latest }
-        state.route = KeyboardRoute(defaults: DictationPreferences.shared).choice(at: Date(), warm: state.warm)
+        if readingStatus { reload() }
+        let choice = KeyboardRoute(defaults: DictationPreferences.shared).choice(at: Date(), warm: state.warm)
+        if state.route != choice { state.route = choice }
     }
 
     private func dictate(_ event: KeyboardDictation.Event) {

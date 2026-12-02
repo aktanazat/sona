@@ -134,9 +134,10 @@ final class WatchRecorder: NSObject, ObservableObject {
             isRecording = true
             ticker = Task { [weak self] in
                 while !Task.isCancelled {
-                    try? await Task.sleep(nanoseconds: 250_000_000)
+                    do { try await Task.sleep(for: .seconds(1)) } catch { return }
                     guard let self, let recorder = self.recorder else { return }
-                    self.elapsed = recorder.currentTime
+                    let seconds = floor(recorder.currentTime)
+                    if seconds != self.elapsed { self.elapsed = seconds }
                 }
             }
         } catch {
