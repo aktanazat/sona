@@ -114,13 +114,13 @@ final class PhoneParityTests {
     }
 
     @MainActor @Test("A kept recording remains playable after the upload source is removed")
-    func retainedPlayback() throws {
+    func retainedPlayback() async throws {
         let source = directory.appending(path: "recording.pcm")
         let samples = Data(repeating: 1, count: 32000)
         try samples.write(to: source)
         let libraryURL = directory.appending(path: "library", directoryHint: .isDirectory)
         let library = PhoneLibrary(directory: libraryURL)
-        try library.keep(kind: .dictation, title: "Dictation", text: "Friday.", date: now,
+        try await library.keep(kind: .dictation, title: "Dictation", text: "Friday.", date: now,
             audio: CapturedAudio(url: source, byteLength: samples.count, sha256: "", durationMs: 1000))
         try FileManager.default.removeItem(at: source)
         let reopened = PhoneLibrary(directory: libraryURL)
@@ -131,7 +131,7 @@ final class PhoneParityTests {
         #expect(decoded.fileFormat.sampleRate == 16000)
         #expect(Data(try Data(contentsOf: wave).dropFirst(44)) == samples)
         #expect(note.text == "Friday.")
-        try reopened.delete(note)
+        try await reopened.delete(note)
         #expect(!FileManager.default.fileExists(atPath: wave.path))
         #expect(PhoneLibrary(directory: libraryURL).notes.isEmpty)
     }
