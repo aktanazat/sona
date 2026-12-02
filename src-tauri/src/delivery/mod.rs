@@ -7,12 +7,12 @@
 //! claiming more certainty than the platform provides.
 
 use crate::clipboard::{self, ClipboardDispatch};
-use crate::modes::DeliveryPlan;
+use crate::modes::{elapsed_ms, DeliveryPlan};
 use crate::settings::{ClipboardHandling, PasteMethod};
 use serde::{Deserialize, Serialize};
 use specta::Type;
 use std::borrow::Cow;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tauri::AppHandle;
 
 mod call_chat;
@@ -55,6 +55,9 @@ pub struct DeliveryReceipt {
     pub method: DeliveryMethod,
     pub outcome: DeliveryOutcome,
     pub dispatched_at_ms: u64,
+    /// Time to Sona's outcome for this attempt, not time to insertion in the target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observation_ms: Option<u64>,
 }
 
 impl DeliveryReceipt {
@@ -70,7 +73,15 @@ impl DeliveryReceipt {
             method,
             outcome,
             dispatched_at_ms: now_ms(),
+            observation_ms: None,
         }
+    }
+
+    pub(crate) fn observed_since(mut self, started_at: Instant) -> Self {
+        if self.method != DeliveryMethod::None {
+            self.observation_ms = elapsed_ms(started_at, Instant::now());
+        }
+        self
     }
 }
 
@@ -177,6 +188,7 @@ pub fn deliver(
     settings: &DeliveryPlan,
     stopped_at: KeyboardFocus,
 ) -> Delivery {
+    let started_at = Instant::now();
     if let Some(refusal) = settings
         .submit
         .and_then(SubmitRequest::spoken_target)
@@ -186,7 +198,8 @@ pub fn deliver(
             receipt: DeliveryReceipt::new(
                 primary_method(settings),
                 DeliveryOutcome::DefinitelyNotDispatched,
-            ),
+            )
+            .observed_since(started_at),
             text,
             refusal,
         };
@@ -212,7 +225,8 @@ pub fn deliver(
         )
     } else {
         dispatch(app, &composed, settings)
-    };
+    }
+    .observed_since(started_at);
     #[cfg(target_os = "macos")]
     if let Some(observation) = observation {
         let _ = observation.send(receipt.outcome);
@@ -864,7 +878,8 @@ mod tests {
         let receipt = DeliveryReceipt::new(
             DeliveryMethod::ClipboardPaste,
             DeliveryOutcome::DispatchedButUnconfirmed,
-        );
+        )
+        .observed_since(Instant::now());
         let serialized = serde_json::to_value(&receipt).expect("receipt serializes");
         let mut fields = serialized
             .as_object()
@@ -874,6 +889,9 @@ mod tests {
             .collect::<Vec<_>>();
         fields.sort();
 
-        assert_eq!(fields, ["dispatched_at_ms", "method", "outcome"]);
+        assert_eq!(
+            fields,
+            ["dispatched_at_ms", "method", "observation_ms", "outcome"]
+        );
     }
 }

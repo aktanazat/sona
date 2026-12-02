@@ -30,6 +30,7 @@ pub use storage::HistoryStorageStatus;
 /// non-encrypted or locked status should surface the degraded state, and one
 /// that was refused a read while locked should retry.
 pub const HISTORY_STORAGE_EVENT: &str = "history-storage-changed";
+pub(crate) const HISTORY_DELIVERY_OBSERVED_EVENT: &str = "history-delivery-observed";
 
 /// Database migrations for transcription history.
 /// Each migration is applied in order. The library tracks which migrations
@@ -398,6 +399,7 @@ pub(crate) static MIGRATIONS: &[M] = &[
     M::up(crate::planning::work::sort::SORT_MIGRATION),
     // Within a session, rowid is the append order even when clocks move backwards.
     M::up("CREATE INDEX planning_agent_activity_order ON planning_agent_activities(session_id);"),
+    M::up("ALTER TABLE delivery_attempts ADD COLUMN observation_ms INTEGER;"),
 ];
 
 const MAX_HISTORY_PAGE_SIZE: usize = 100;
@@ -1655,21 +1657,11 @@ impl HistoryManager {
                 continue;
             };
             for delivery in &run.deliveries {
-                transaction.execute(
-                    "INSERT INTO delivery_attempts (
-                        history_id,
-                        run_receipt_id,
-                        delivery_method,
-                        delivery_outcome,
-                        dispatched_at_ms
-                    ) VALUES (?1, ?2, ?3, ?4, ?5)",
-                    params![
-                        history_id,
-                        run_receipt_id,
-                        serde_json::to_string(&delivery.delivery.method)?,
-                        serde_json::to_string(&delivery.delivery.outcome)?,
-                        as_sql_i64(delivery.delivery.dispatched_at_ms)?,
-                    ],
+                Self::insert_delivery_attempt(
+                    transaction,
+                    history_id,
+                    *run_receipt_id,
+                    &delivery.delivery,
                 )?;
             }
         }
@@ -2119,6 +2111,9 @@ impl HistoryManager {
             transaction.commit()?;
             Ok((id, run_receipt_id))
         })?;
+        let _ = self
+            .app_handle
+            .emit(HISTORY_DELIVERY_OBSERVED_EVENT, history_id);
         Ok(HistoryDeliveryAttempt {
             id,
             history_id,
@@ -2186,14 +2181,16 @@ impl HistoryManager {
     ) -> Result<i64> {
         conn.execute(
             "INSERT INTO delivery_attempts (
-                history_id, run_receipt_id, delivery_method, delivery_outcome, dispatched_at_ms
-            ) VALUES (?1, ?2, ?3, ?4, ?5)",
+                history_id, run_receipt_id, delivery_method, delivery_outcome, dispatched_at_ms,
+                observation_ms
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![
                 history_id,
                 run_receipt_id,
                 serde_json::to_string(&delivery.method)?,
                 serde_json::to_string(&delivery.outcome)?,
                 as_sql_i64(delivery.dispatched_at_ms)?,
+                delivery.observation_ms.map(as_sql_i64).transpose()?,
             ],
         )?;
         Ok(conn.last_insert_rowid())
@@ -2280,7 +2277,8 @@ impl HistoryManager {
         run_receipt_id: i64,
     ) -> Result<Vec<HistoryDeliveryAttempt>> {
         let mut statement = conn.prepare(
-            "SELECT id, history_id, run_receipt_id, delivery_method, delivery_outcome, dispatched_at_ms
+            "SELECT id, history_id, run_receipt_id, delivery_method, delivery_outcome, dispatched_at_ms,
+                    observation_ms
              FROM delivery_attempts
              WHERE run_receipt_id = ?1
              ORDER BY id ASC",
@@ -3930,6 +3928,10 @@ fn map_delivery_attempt(row: &rusqlite::Row<'_>) -> rusqlite::Result<HistoryDeli
             method: decode_receipt_json(row.get::<_, String>(3)?, 3)?,
             outcome: decode_receipt_json(row.get::<_, String>(4)?, 4)?,
             dispatched_at_ms: as_u64(row.get(5)?, 5)?,
+            observation_ms: row
+                .get::<_, Option<i64>>(6)?
+                .map(|value| as_u64(value, 6))
+                .transpose()?,
         },
     })
 }
@@ -4058,6 +4060,7 @@ mod tests {
                 input_peak: Some(0.1456),
                 input_rms: Some(0.011),
                 realtime_factor: Some(13.82),
+                capture_timing: crate::modes::CaptureTimingReceipt::default(),
             },
             context: ContextReceipt {
                 requested_policy: crate::context::ContextPolicy::None,
@@ -5625,6 +5628,83 @@ mod tests {
     }
 
     #[test]
+    fn capture_timing_receipt_round_trips_without_inheriting_into_a_retry() {
+        let conn = setup_conn();
+        let history_id = insert_entry(&conn, 100, "synthetic dictation", None);
+        let mut original = new_run_receipt(41);
+        original.run.capture_timing = crate::modes::CaptureTimingReceipt {
+            start_to_first_sample_ms: Some(0),
+            start_to_first_partial_ms: Some(117),
+            stop_to_final_recognition_ms: Some(238),
+            cleanup_attempt_ms: Some(604),
+        };
+        let run = HistoryManager::insert_run_receipt(&conn, history_id, None, &original)
+            .expect("insert capture receipt");
+        HistoryManager::insert_delivery_attempt(
+            &conn,
+            history_id,
+            run,
+            &DeliveryReceipt {
+                method: DeliveryMethod::ClipboardPaste,
+                outcome: DeliveryOutcome::DispatchedButUnconfirmed,
+                dispatched_at_ms: 30,
+                observation_ms: Some(22),
+            },
+        )
+        .expect("insert delivery observation");
+        HistoryManager::insert_run_receipt(&conn, history_id, Some(41), &new_run_receipt(42))
+            .expect("insert retry receipt");
+
+        let receipts = HistoryManager::get_run_receipts_with_connection(&conn, history_id)
+            .expect("read Library receipts");
+        let capture = serde_json::to_value(&receipts[0]).expect("encode Library receipt");
+        assert_eq!(
+            capture["mode"]["capture_timing"],
+            serde_json::json!({
+                "start_to_first_sample_ms": 0,
+                "start_to_first_partial_ms": 117,
+                "stop_to_final_recognition_ms": 238,
+                "cleanup_attempt_ms": 604,
+            })
+        );
+        let delivery = &capture["delivery_attempts"][0]["delivery"];
+        assert_eq!(delivery["observation_ms"], 22);
+        assert_eq!(delivery["outcome"], "dispatched_but_unconfirmed");
+        let retry = serde_json::to_value(&receipts[1]).expect("encode retry");
+        assert!(retry["mode"].get("capture_timing").is_none());
+        assert_eq!(retry["delivery_attempts"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn capture_timing_migration_leaves_old_capture_and_delivery_unmeasured() {
+        let mut conn = Connection::open_in_memory().expect("history");
+        Migrations::new(MIGRATIONS[..MIGRATIONS.len() - 1].to_vec())
+            .to_latest(&mut conn)
+            .expect("prior history schema");
+        let history_id = insert_entry(&conn, 100, "old dictation", None);
+        let run = HistoryManager::insert_run_receipt(&conn, history_id, None, &new_run_receipt(41))
+            .expect("insert old run");
+        conn.execute(
+            "INSERT INTO delivery_attempts
+               (history_id, run_receipt_id, delivery_method, delivery_outcome, dispatched_at_ms)
+             VALUES (?1, ?2, '\"clipboard_paste\"', '\"dispatched_but_unconfirmed\"', 30)",
+            params![history_id, run],
+        )
+        .expect("insert old attempt");
+
+        Migrations::new(MIGRATIONS.to_vec())
+            .to_latest(&mut conn)
+            .expect("migrate history");
+        let receipts = HistoryManager::get_run_receipts_with_connection(&conn, history_id)
+            .expect("read migrated receipt");
+        let wire = serde_json::to_value(&receipts[0]).expect("encode migrated receipt");
+        assert!(wire["mode"].get("capture_timing").is_none());
+        assert!(wire["delivery_attempts"][0]["delivery"]
+            .get("observation_ms")
+            .is_none());
+    }
+
+    #[test]
     fn retries_append_immutable_run_and_delivery_records() {
         let mut conn = setup_conn();
         let history_id = insert_entry(&conn, 100, "original raw text", Some("original output"));
@@ -5644,6 +5724,7 @@ mod tests {
                 method: DeliveryMethod::ClipboardPaste,
                 outcome: DeliveryOutcome::DispatchedButUnconfirmed,
                 dispatched_at_ms: 30,
+                observation_ms: None,
             },
         )
         .expect("append delivery observation");

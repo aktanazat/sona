@@ -139,6 +139,7 @@ fn mode_receipt(mode_id: &str, source: ModeSelectionSource) -> ModeReceipt {
         input_peak: None,
         input_rms: None,
         realtime_factor: None,
+        capture_timing: crate::modes::CaptureTimingReceipt::default(),
     }
 }
 

@@ -1508,7 +1508,7 @@ fn replay_live(
             event.payload.tentative
         );
     });
-    tm.arm_stream_on_first_speech(asr);
+    tm.arm_stream_on_first_speech(asr, None);
     let router = tm.stream_router();
     let mut frame = [0.0; FRAME_SAMPLES];
     for (index, chunk) in samples.chunks(FRAME_SAMPLES).enumerate() {

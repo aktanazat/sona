@@ -58,6 +58,31 @@ final class LibraryTests: XCTestCase {
         XCTAssertNil(deleted.entry)
     }
 
+    func testCaptureTimingKeepsMillisecondsAndDoesNotInventMissingStages() throws {
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let oldMode = #"{"settings_revision":1,"mode_id":"message","context_policy":"none","prompt_preset":"minimalist_cleanup"}"#
+        XCTAssertNil(try decoder.decode(ReceiptMode.self, from: Data(oldMode.utf8)).captureTiming)
+        let timing = #","capture_timing":{"start_to_first_sample_ms":0,"stop_to_final_recognition_ms":237}"#
+        let mode = try decoder.decode(ReceiptMode.self, from: Data((oldMode.dropLast() + timing + "}").utf8))
+        let measured = try XCTUnwrap(mode.captureTiming)
+        XCTAssertEqual(LibraryClock.latency(try XCTUnwrap(measured.startToFirstSampleMs)), "0 ms")
+        XCTAssertEqual(LibraryClock.latency(try XCTUnwrap(measured.stopToFinalRecognitionMs)), "237 ms")
+        XCTAssertNil(measured.startToFirstPartialMs)
+        XCTAssertNil(measured.cleanupAttemptMs)
+    }
+
+    func testDeliveryTimingDoesNotChangeTheUnconfirmedOutcome() throws {
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        let oldDelivery = #"{"method":"clipboard_paste","outcome":"dispatched_but_unconfirmed"}"#
+        XCTAssertNil(try decoder.decode(ReceiptDelivery.self, from: Data(oldDelivery.utf8)).observationMs)
+        let current = oldDelivery.dropLast() + #","observation_ms":17}"#
+        let delivery = try decoder.decode(ReceiptDelivery.self, from: Data(current.utf8))
+        XCTAssertEqual(delivery.outcome, .dispatchedButUnconfirmed)
+        XCTAssertEqual(LibraryClock.latency(try XCTUnwrap(delivery.observationMs)), "17 ms")
+    }
+
     private func storage(encrypted: Bool, reason: String?) throws -> StorageStatus {
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase

@@ -33,7 +33,7 @@ use serde_json::value::RawValue;
 use tauri::{AppHandle, Listener, Manager};
 
 use crate::actions::{DICTATION_DELIVERY_EVENT, DICTATION_INPUT_EVENT, DICTATION_KEPT_EVENT};
-use crate::managers::history::HISTORY_STORAGE_EVENT;
+use crate::managers::history::{HISTORY_DELIVERY_OBSERVED_EVENT, HISTORY_STORAGE_EVENT};
 use crate::managers::media_import::MediaImportManager;
 use crate::meeting::learning::WORD_LEARNED_EVENT;
 use crate::settings::SettingsDocument;
@@ -43,12 +43,13 @@ use crate::tray::DICTATION_ACTIVITY_EVENT;
 
 /// The events the managers emit by string name rather than through a specta
 /// type. The typed ones are listed in [`dispatch::TYPED_EVENTS`].
-const NAMED_EVENTS: [&str; 34] = [
+const NAMED_EVENTS: [&str; 35] = [
     DICTATION_ACTIVITY_EVENT,
     DICTATION_DELIVERY_EVENT,
     DICTATION_INPUT_EVENT,
     DICTATION_KEPT_EVENT,
     DICTATION_MEETING_SUGGESTION_EVENT,
+    HISTORY_DELIVERY_OBSERVED_EVENT,
     HISTORY_STORAGE_EVENT,
     SLOW_CONNECTION_EVENT,
     WORD_LEARNED_EVENT,
