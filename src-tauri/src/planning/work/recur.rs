@@ -232,14 +232,29 @@ pub(crate) fn next_of(conn: &Connection, id: &str) -> Result<Option<String>> {
 /// For every repeating item, its rule and how its series has gone: of the
 /// instances closed or past their due day, how many were done by the end
 /// of it.
-pub(crate) fn repeats(conn: &Connection, now_ms: i64) -> Result<HashMap<String, WorkRepeat>> {
-    let mut statement = conn.prepare(
+pub(super) fn repeats(
+    conn: &Connection,
+    now_ms: i64,
+    keys: &super::RowKeys,
+) -> Result<HashMap<String, WorkRepeat>> {
+    let mut statement = keys.prepare(
+        conn,
         "SELECT id, recurrence, coalesce(series_id, id), status, due_at_ms, status_changed_at_ms,
                 archived_at_ms IS NOT NULL
-         FROM planning_tasks WHERE recurrence IS NOT NULL",
+         FROM planning_tasks WHERE recurrence IS NOT NULL /*scope*/",
+        "AND id IN (
+            WITH wanted AS (
+                SELECT COALESCE(series_id, id) AS key FROM planning_tasks
+                WHERE id IN (SELECT value FROM json_each(?1)) AND recurrence IS NOT NULL
+            )
+            SELECT member.id FROM wanted JOIN planning_tasks member ON member.series_id = wanted.key
+            UNION
+            SELECT member.id FROM wanted JOIN planning_tasks member ON member.id = wanted.key
+            WHERE member.series_id IS NULL
+        )",
     )?;
     let rows = statement
-        .query_map([], |row| {
+        .query_map(keys.params(), |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,

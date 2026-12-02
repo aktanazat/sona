@@ -683,9 +683,8 @@ private struct PersonTasks: View {
     /// The tasks as the tracker holds them this moment, so a change made
     /// here shows at once, less the archived and snoozed ones lists hide.
     private func live(_ rows: [WorkItemRow], now: Int64) -> [WorkItemRow] {
-        let live = Dictionary((model.work.items ?? []).map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         let shown = TaskListing.Filter(WorkQuery(), now: now)
-        return rows.map { live[$0.id] ?? $0 }.filter(shown.matches)
+        return rows.map { model.work.item(for: $0.id) ?? $0 }.filter(shown.matches)
     }
 
     private func toggle(_ group: String) {

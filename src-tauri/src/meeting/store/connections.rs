@@ -1,8 +1,166 @@
-use super::{MeetingStore, StoreError};
+use super::{id, loops, series, session_row, workflows, MeetingStore, ReceiptSpeakers, StoreError};
 use crate::integrations::types::{AutoSendRule, Connection, ConnectionPreferences, SendReceipt};
+use crate::meeting::{
+    detection::machine::CalendarEventSummary,
+    types::{GeneratedMeetingArtifacts, MeetingFolderId, MeetingPhase, MeetingSessionId},
+};
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
 
+pub(crate) enum NotesSendClaim<T> {
+    Ready(T),
+    Existing(SendReceipt),
+    Rejected(String),
+}
+
+pub(crate) struct NotesSendRead<'a> {
+    db: &'a rusqlite::Connection,
+    store: &'a MeetingStore,
+}
+
+impl NotesSendRead<'_> {
+    pub(crate) fn meeting(
+        &self,
+        session_id: MeetingSessionId,
+    ) -> Result<(MeetingPhase, Option<i64>, String), StoreError> {
+        let row = session_row(self.db, session_id)?;
+        Ok((row.phase, row.started_at_utc_ms, row.title))
+    }
+
+    pub(crate) fn has_current_notes(
+        &self,
+        session_id: MeetingSessionId,
+    ) -> Result<bool, StoreError> {
+        Ok(self.db.query_row(
+            "SELECT EXISTS (
+                SELECT 1 FROM meeting_artifact_revisions
+                WHERE session_id = ?1 AND state = 'current' AND content_json IS NOT NULL
+            )",
+            [id(session_id)],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub(crate) fn current_notes(
+        &self,
+        session_id: MeetingSessionId,
+    ) -> Result<Option<GeneratedMeetingArtifacts>, StoreError> {
+        let json: Option<String> = self
+            .db
+            .query_row(
+                "SELECT content_json FROM meeting_artifact_revisions
+                  WHERE session_id = ?1 AND state = 'current'
+                  ORDER BY generated_at_utc_ms DESC, rowid ASC LIMIT 1",
+                [id(session_id)],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten();
+        let Some(mut notes) = json
+            .as_deref()
+            .map(super::decode_json::<GeneratedMeetingArtifacts>)
+            .transpose()?
+        else {
+            return Ok(None);
+        };
+        if notes
+            .action_items
+            .iter()
+            .any(|item| !item.owner_edited && item.owner_text.is_some())
+        {
+            let name = self.store.user_name();
+            let my_labels = loops::user_speaker_labels_in(self.db, session_id, name.as_deref())?;
+            ReceiptSpeakers::read(self.db, session_id)?.name_owners(
+                &mut notes.action_items,
+                &my_labels,
+                name.as_deref().unwrap_or("Me"),
+            );
+        }
+        Ok(Some(notes))
+    }
+
+    pub(crate) fn calendar(
+        &self,
+        session_id: MeetingSessionId,
+    ) -> Result<Option<CalendarEventSummary>, StoreError> {
+        workflows::calendar_facts_in(self.db, session_id)
+    }
+
+    pub(crate) fn found_under_way(&self, session_id: MeetingSessionId) -> Result<bool, StoreError> {
+        workflows::calendar_event_found_under_way_in(self.db, session_id)
+    }
+
+    pub(crate) fn series_key(
+        &self,
+        session_id: MeetingSessionId,
+    ) -> Result<Option<String>, StoreError> {
+        series::session_series_key_in(self.db, session_id)
+    }
+
+    pub(crate) fn folder_added_at(
+        &self,
+        session_id: MeetingSessionId,
+        folder_id: MeetingFolderId,
+    ) -> Result<Option<i64>, StoreError> {
+        super::folders::meeting_folder_added_at_in(self.db, session_id, folder_id)
+    }
+
+    pub(crate) fn rules(&self, destination: Option<&str>) -> Result<Vec<AutoSendRule>, StoreError> {
+        connection_rules_in(self.db, destination)
+    }
+}
+
 impl MeetingStore {
+    pub(crate) fn connection_record(&self, id: &str) -> Result<Option<Connection>, StoreError> {
+        let json: Option<String> = self
+            .connection()?
+            .query_row(
+                "SELECT record_json FROM integration_connections WHERE id = ?1",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        json.as_deref().map(super::decode_json).transpose()
+    }
+
+    pub(crate) fn read_connection_notes<T>(
+        &self,
+        read: impl FnOnce(&NotesSendRead<'_>) -> T,
+    ) -> Result<T, StoreError> {
+        let mut db = self.reader()?;
+        let transaction = db.transaction()?;
+        Ok(read(&NotesSendRead {
+            db: &transaction,
+            store: self,
+        }))
+    }
+
+    // The receipt commit is the dispatch decision. A folder change, trash
+    // or artifact write can be before it or after it, never in its snapshot.
+    pub(crate) fn claim_notes_send<T>(
+        &self,
+        receipt: &SendReceipt,
+        dedup: Option<&str>,
+        prepare: impl FnOnce(&NotesSendRead<'_>) -> Result<T, String>,
+    ) -> Result<NotesSendClaim<T>, StoreError> {
+        let mut db = self.connection()?;
+        let transaction = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let prepared = if let Some(existing) = existing_receipt(&transaction, &receipt.id, dedup)? {
+            NotesSendClaim::Existing(existing)
+        } else {
+            let prepared = match prepare(&NotesSendRead {
+                db: &transaction,
+                store: self,
+            }) {
+                Ok(prepared) => prepared,
+                Err(detail) => return Ok(NotesSendClaim::Rejected(detail)),
+            };
+            insert_receipt(&transaction, receipt, dedup)?;
+            NotesSendClaim::Ready(prepared)
+        };
+        transaction.commit()?;
+        Ok(prepared)
+    }
+
     pub(crate) fn connections(&self) -> Result<Vec<Connection>, StoreError> {
         let connection = self.connection()?;
         let mut statement =
@@ -58,13 +216,7 @@ impl MeetingStore {
     }
 
     pub(crate) fn connection_rules(&self) -> Result<Vec<AutoSendRule>, StoreError> {
-        let connection = self.connection()?;
-        let mut statement =
-            connection.prepare("SELECT record_json FROM integration_rules ORDER BY id")?;
-        let records = statement.query_map([], |row| row.get::<_, String>(0))?;
-        records
-            .map(|row| serde_json::from_str(&row?).map_err(|_| StoreError::Corrupt))
-            .collect()
+        connection_rules_in(&*self.connection()?, None)
     }
 
     /// Stamp new consent inside the write transaction, like folder membership commits.
@@ -115,21 +267,10 @@ impl MeetingStore {
     ) -> Result<Option<SendReceipt>, StoreError> {
         let mut connection = self.connection()?;
         let transaction = connection.transaction()?;
-        let existing: Option<String> = transaction.query_row(
-            "SELECT record_json FROM integration_receipts WHERE id = ?1 OR dedup_key = ?2 LIMIT 1",
-            params![receipt.id, dedup], |row| row.get(0),
-        ).optional()?;
-        if let Some(json) = existing {
-            return serde_json::from_str(&json)
-                .map(Some)
-                .map_err(|_| StoreError::Corrupt);
+        if let Some(existing) = existing_receipt(&transaction, &receipt.id, dedup)? {
+            return Ok(Some(existing));
         }
-        transaction.execute(
-            "INSERT INTO integration_receipts (id, connection_id, dedup_key, created_at_utc_ms, record_json)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![receipt.id, receipt.connection_id, dedup, receipt.created_at_utc_ms,
-                serde_json::to_string(receipt).map_err(|_| StoreError::Invalid)?],
-        )?;
+        insert_receipt(&transaction, receipt, dedup)?;
         transaction.commit()?;
         Ok(None)
     }
@@ -172,4 +313,45 @@ impl MeetingStore {
             .map(|row| serde_json::from_str(&row?).map_err(|_| StoreError::Corrupt))
             .collect()
     }
+}
+
+fn connection_rules_in(
+    db: &rusqlite::Connection,
+    destination: Option<&str>,
+) -> Result<Vec<AutoSendRule>, StoreError> {
+    let mut statement = db.prepare(
+        "SELECT record_json FROM integration_rules
+          WHERE ?1 IS NULL OR connection_id = ?1 ORDER BY id",
+    )?;
+    let records = statement.query_map([destination], |row| row.get::<_, String>(0))?;
+    records.map(|row| super::decode_json(&row?)).collect()
+}
+
+fn existing_receipt(
+    db: &rusqlite::Connection,
+    id: &str,
+    dedup: Option<&str>,
+) -> Result<Option<SendReceipt>, StoreError> {
+    let existing: Option<String> = db
+        .query_row(
+            "SELECT record_json FROM integration_receipts WHERE id = ?1 OR dedup_key = ?2 LIMIT 1",
+            params![id, dedup],
+            |row| row.get(0),
+        )
+        .optional()?;
+    existing.as_deref().map(super::decode_json).transpose()
+}
+
+fn insert_receipt(
+    db: &rusqlite::Connection,
+    receipt: &SendReceipt,
+    dedup: Option<&str>,
+) -> Result<(), StoreError> {
+    db.execute(
+        "INSERT INTO integration_receipts (id, connection_id, dedup_key, created_at_utc_ms, record_json)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![receipt.id, receipt.connection_id, dedup, receipt.created_at_utc_ms,
+            serde_json::to_string(receipt).map_err(|_| StoreError::Invalid)?],
+    )?;
+    Ok(())
 }

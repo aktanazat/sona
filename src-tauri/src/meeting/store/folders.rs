@@ -116,15 +116,7 @@ impl MeetingStore {
         session_id: MeetingSessionId,
         folder_id: MeetingFolderId,
     ) -> Result<Option<i64>, StoreError> {
-        let connection = self.connection()?;
-        Ok(connection
-            .query_row(
-                "SELECT added_at_utc_ms FROM meeting_folder_members
-                  WHERE folder_id = ?1 AND session_id = ?2",
-                params![id(folder_id), id(session_id)],
-                |row| row.get(0),
-            )
-            .optional()?)
+        meeting_folder_added_at_in(&*self.connection()?, session_id, folder_id)
     }
 
     /// One folder and every meeting filed in it, read together so a caller
@@ -627,3 +619,18 @@ const FOLDER_FENCE: Fence = Fence {
     read: folder_revision_in,
     bump: bump_folder_revision_in,
 };
+
+pub(super) fn meeting_folder_added_at_in(
+    connection: &Connection,
+    session_id: MeetingSessionId,
+    folder_id: MeetingFolderId,
+) -> Result<Option<i64>, StoreError> {
+    Ok(connection
+        .query_row(
+            "SELECT added_at_utc_ms FROM meeting_folder_members
+          WHERE folder_id = ?1 AND session_id = ?2",
+            params![id(folder_id), id(session_id)],
+            |row| row.get(0),
+        )
+        .optional()?)
+}

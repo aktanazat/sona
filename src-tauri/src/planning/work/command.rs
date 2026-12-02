@@ -9,7 +9,7 @@ use super::parse::{parse, person_named, Lexicon, Said, WorkField};
 use super::types::{
     WorkDirection, WorkDue, WorkItem, WorkItemRow, WorkOwner, WorkPatch, WorkQuery, WorkStatus,
 };
-use super::{list, with_meetings};
+use super::{list, with_read_meetings};
 use crate::managers::history::HistoryManager;
 use crate::meeting::session::MeetingSessionManager;
 use anyhow::Result as StorageResult;
@@ -791,7 +791,7 @@ pub(crate) async fn command_preview(
     };
     let user_name = meetings.user_name();
     let now = Local::now();
-    with_meetings(history, meetings, |history, meeting_conn| {
+    with_read_meetings(history, meetings, |history, meeting_conn| {
         let lexicon = Lexicon::read(history, meeting_conn)?;
         read_command(command_text, &all[start + 1..], verb, &lexicon, &now)
             .map(|reading| {

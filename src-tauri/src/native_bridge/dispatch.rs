@@ -5252,6 +5252,11 @@ pub(super) async fn call(
             let query = args.take("query")?;
             reply(crate::planning::work::work_list(app.state(), app.state(), query).await)
         }
+        "work_person_rows" => {
+            let mut args = Args::parse(params)?;
+            let person_id = args.take("personId")?;
+            reply(crate::planning::work::work_person_rows(app.state(), app.state(), person_id).await)
+        }
         "work_insights" => {
             let mut args = Args::parse(params)?;
             let query = args.take("query")?;

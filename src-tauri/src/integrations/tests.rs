@@ -7,6 +7,7 @@ use crate::meeting::store::workflow_core_tests::{
     store,
 };
 use crate::meeting::store::CalendarEventSource;
+use futures_util::FutureExt;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 fn connection() -> Connection {
@@ -24,15 +25,17 @@ fn eligible_destinations(
     session: MeetingSessionId,
     start: i64,
 ) -> Result<BTreeSet<String>, String> {
-    automatic_destinations(
-        store,
-        session,
-        start,
-        !store
-            .calendar_event_found_under_way(session)
-            .map_err(|e| format!("{e:?}"))?,
-        store.connection_rules().map_err(|e| format!("{e:?}"))?,
-    )
+    store
+        .read_connection_notes(|read| {
+            automatic_destinations(
+                read,
+                session,
+                start,
+                !read.found_under_way(session).map_err(store_error)?,
+                read.rules(None).map_err(store_error)?,
+            )
+        })
+        .map_err(store_error)?
 }
 
 #[test]
@@ -44,9 +47,7 @@ fn overlapping_rules_and_repeated_requests_have_one_external_effect() {
     let operation = uuid::Uuid::new_v4().to_string();
     let first = tauri::async_runtime::block_on(deliver(
         &store,
-        &connection,
-        Some("meeting".into()),
-        &operation,
+        sending_receipt(&connection, Some("meeting".into()), &operation),
         Some("automatic:meeting:connection"),
         || async {
             calls.fetch_add(1, Ordering::SeqCst);
@@ -56,9 +57,7 @@ fn overlapping_rules_and_repeated_requests_have_one_external_effect() {
     .unwrap();
     let second = tauri::async_runtime::block_on(deliver(
         &store,
-        &connection,
-        Some("meeting".into()),
-        &uuid::Uuid::new_v4().to_string(),
+        sending_receipt(&connection, Some("meeting".into()), &uuid::Uuid::new_v4().to_string()),
         Some("automatic:meeting:connection"),
         || async {
             calls.fetch_add(1, Ordering::SeqCst);
@@ -83,9 +82,7 @@ fn a_failed_delivery_has_a_durable_readable_receipt_and_never_replays_silently()
     let operation = uuid::Uuid::new_v4().to_string();
     let receipt = tauri::async_runtime::block_on(deliver(
         &store,
-        &connection,
-        None,
-        &operation,
+        sending_receipt(&connection, None, &operation),
         None,
         || async { Err("The destination did not confirm delivery.".into()) },
     ))
@@ -97,9 +94,7 @@ fn a_failed_delivery_has_a_durable_readable_receipt_and_never_replays_silently()
     );
     let replay = tauri::async_runtime::block_on(deliver(
         &store,
-        &connection,
-        None,
-        &operation,
+        sending_receipt(&connection, None, &operation),
         None,
         || async { panic!("a claimed request must not reach the destination twice") },
     ))
@@ -292,37 +287,475 @@ fn a_series_rule_never_sends_a_meeting_whose_event_was_found_under_way() -> Resu
 }
 
 #[test]
-fn an_automatic_send_matches_no_attendee_of_an_event_found_under_way() {
+fn an_automatic_send_matches_no_attendee_of_an_event_found_under_way() -> Result<(), String> {
     let (_directory, store) = store();
-    let (chosen, found) = chosen_and_found(&store).unwrap();
-    let generated = serde_json::json!({
-        "summary": {"text": "The roadmap is agreed.", "citations": []},
-        "outline": [],
-        "decisions": [],
-        "action_items": [],
-        "key_questions": [],
-        "risks": [],
-        "follow_up_draft": {"text": "", "citations": []}
-    });
+    let (chosen, found) = chosen_and_found(&store).map_err(store_error)?;
+    let connection = connection();
+    store.save_connection(&connection).map_err(store_error)?;
+    grant_automatic(&store, &connection)?;
     for session_id in [chosen, found] {
-        current_artifact(&store, session_id, &generated, 1);
+        seed_notes(&store, session_id, "The roadmap is agreed.", 1);
     }
 
     assert_eq!(
-        automatic_notes(&store, chosen).unwrap().0.attendee_emails,
+        store.read_connection_notes(|read| notes(read, chosen, Some(&connection.id)))
+            .map_err(store_error)??.attendee_emails,
         ["stephen@example.com"]
     );
     assert!(
-        automatic_notes(&store, found)
-            .unwrap()
-            .0
+        store.read_connection_notes(|read| notes(read, found, Some(&connection.id)))
+            .map_err(store_error)??
             .attendee_emails
             .is_empty(),
         "an automatic send matches nobody from an event nobody chose"
     );
     assert_eq!(
-        notes(&store, found).unwrap().attendee_emails,
+        store.read_connection_notes(|read| notes(read, found, None))
+            .map_err(store_error)??.attendee_emails,
         ["stephen@example.com"],
         "a send the person starts still reaches the attendees"
     );
+    Ok(())
+}
+
+fn seed_notes(store: &MeetingStore, session_id: MeetingSessionId, text: &str, at: i64) {
+    current_artifact(
+        store,
+        session_id,
+        &serde_json::json!({
+            "summary": {"text": text, "citations": []},
+            "outline": [],
+            "decisions": [],
+            "action_items": [],
+            "key_questions": [],
+            "risks": [],
+            "follow_up_draft": {"text": "", "citations": []}
+        }),
+        at,
+    );
+}
+
+fn grant_automatic(store: &MeetingStore, connection: &Connection) -> Result<AutoSendRule, String> {
+    let mut rule = AutoSendRule {
+        id: uuid::Uuid::new_v4().to_string(),
+        connection_id: connection.id.clone(),
+        scope: SendScope::All,
+        enabled: true,
+        created_at_utc_ms: 0,
+    };
+    store.save_connection_rule(&mut rule).map_err(store_error)?;
+    seed_connection_grant_time(store, &rule.id, 1).map_err(store_error)?;
+    Ok(rule)
+}
+
+fn send_request(connection: &Connection, session_id: MeetingSessionId) -> SendNotesRequest {
+    SendNotesRequest {
+        connection_id: connection.id.clone(),
+        session_id,
+        operation_id: uuid::Uuid::new_v4().to_string(),
+    }
+}
+
+fn fixture_credential() -> Credential {
+    Credential {
+        token: "test-only-not-a-credential".into(),
+        webhook_url: "https://example.com/never-called".into(),
+    }
+}
+
+#[test]
+fn a_held_send_does_not_block_another_destination_but_serializes_its_own() -> Result<(), String> {
+    let (_directory, store) = store();
+    tauri::async_runtime::block_on(async {
+        let gate = OperationGate::default();
+        let (first, other) = (connection(), connection());
+        for record in [&first, &other] {
+            store.save_connection(record).map_err(store_error)?;
+        }
+        let session = reviewable_meeting(&store, "Synthetic notes", 100);
+        seed_notes(&store, session, "Held meeting.", 1);
+        let first_request = send_request(&first, session);
+        let other_request = send_request(&other, session);
+        let queued_request = send_request(&first, session);
+        let (release, held) = tokio::sync::oneshot::channel();
+        let mut first = std::pin::pin!(send_notes_via(
+            &gate,
+            &store,
+            &first_request,
+            None,
+            async { Ok(fixture_credential()) },
+            |_, _, _| async {
+                held.await.map_err(|error| error.to_string())?;
+                Ok(None)
+            }
+        ));
+        assert!(first.as_mut().now_or_never().is_none());
+        assert_eq!(
+            store
+                .connection_receipt(&first_request.operation_id)
+                .map_err(store_error)?
+                .state,
+            SendState::Sending
+        );
+
+        let mut queued = std::pin::pin!(send_notes_via(
+            &gate,
+            &store,
+            &queued_request,
+            None,
+            async { Ok(fixture_credential()) },
+            |_, _, _| async { Ok(None) }
+        ));
+        assert!(queued.as_mut().now_or_never().is_none());
+        assert!(matches!(
+            store.connection_receipt(&queued_request.operation_id),
+            Err(crate::meeting::store::StoreError::NotFound)
+        ));
+
+        let other = send_notes_via(
+            &gate,
+            &store,
+            &other_request,
+            None,
+            async { Ok(fixture_credential()) },
+            |_, _, _| async { Ok(None) },
+        )
+        .now_or_never()
+        .ok_or("another destination must reach the effect while the first is held")??;
+        assert_eq!(other.state, SendState::Sent);
+
+        release
+            .send(())
+            .map_err(|()| "the held effect was dropped before release")?;
+        assert_eq!(first.await?.state, SendState::Sent);
+        assert_eq!(queued.await?.state, SendState::Sent);
+        Ok(())
+    })
+}
+
+#[test]
+fn deleting_a_rule_fences_an_already_queued_automatic_send() -> Result<(), String> {
+    let (_directory, store) = store();
+    tauri::async_runtime::block_on(async {
+        let gate = OperationGate::default();
+        let connection = connection();
+        store.save_connection(&connection).map_err(store_error)?;
+        let rule = grant_automatic(&store, &connection)?;
+        let session = reviewable_meeting(&store, "Synthetic notes", 100);
+        seed_notes(&store, session, "Do not send after revocation.", 1);
+        assert!(eligible_destinations(&store, session, 100)?.contains(&connection.id));
+
+        let first_request = send_request(&connection, session);
+        let queued_request = send_request(&connection, session);
+        let (release, held) = tokio::sync::oneshot::channel();
+        let mut first = std::pin::pin!(send_notes_via(
+            &gate,
+            &store,
+            &first_request,
+            None,
+            async { Ok(fixture_credential()) },
+            |_, _, _| async {
+                held.await.map_err(|error| error.to_string())?;
+                Ok(None)
+            }
+        ));
+        assert!(first.as_mut().now_or_never().is_none());
+        let mut queued = std::pin::pin!(send_notes_via(
+            &gate,
+            &store,
+            &queued_request,
+            Some("automatic:fixture"),
+            async { Ok(fixture_credential()) },
+            |_, _, _| async { panic!("revoked notes reached the destination") }
+        ));
+        assert!(queued.as_mut().now_or_never().is_none());
+        let mut revoke = std::pin::pin!(delete_rule(&gate, &store, &rule.id));
+        assert!(revoke.as_mut().now_or_never().is_none());
+
+        release
+            .send(())
+            .map_err(|()| "the held effect was dropped before release")?;
+        assert_eq!(first.await?.state, SendState::Sent);
+        assert!(
+            queued.as_mut().now_or_never().is_none(),
+            "a waiting rule mutation must fence queued egress"
+        );
+        revoke.await?;
+        assert_eq!(
+            queued.await,
+            Err("Automatic sending was stopped before this delivery began.".into())
+        );
+        assert_eq!(
+            store
+                .connection_receipt(&queued_request.operation_id)
+                .map_err(store_error)?
+                .state,
+            SendState::Failed
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn a_send_reads_current_notes_after_waiting_for_its_credential() -> Result<(), String> {
+    let (_directory, store) = store();
+    tauri::async_runtime::block_on(async {
+        let gate = OperationGate::default();
+        let connection = connection();
+        store.save_connection(&connection).map_err(store_error)?;
+        let session = reviewable_meeting(&store, "Synthetic notes", 100);
+        seed_notes(&store, session, "The old version.", 1);
+        let request = send_request(&connection, session);
+        let (released, held) = tokio::sync::oneshot::channel();
+        let mut send = std::pin::pin!(send_notes_via(
+            &gate,
+            &store,
+            &request,
+            None,
+            async {
+                held.await.map_err(|error| error.to_string())?;
+                Ok(fixture_credential())
+            },
+            |_, _, document| async move {
+                assert_eq!(document.notes, "The new version.\n");
+                Ok(None)
+            }
+        ));
+        assert!(send.as_mut().now_or_never().is_none());
+        seed_notes(&store, session, "The new version.", 2);
+        released
+            .send(())
+            .map_err(|()| "the credential read was dropped before release")?;
+        assert_eq!(send.await?.state, SendState::Sent);
+        Ok(())
+    })
+}
+
+#[test]
+fn disconnect_fences_its_already_queued_send_without_blocking_another_destination(
+) -> Result<(), String> {
+    let (_directory, store) = store();
+    tauri::async_runtime::block_on(async {
+        let gate = OperationGate::default();
+        let (destination, other) = (connection(), connection());
+        for record in [&destination, &other] {
+            store.save_connection(record).map_err(store_error)?;
+        }
+        let session = reviewable_meeting(&store, "Synthetic notes", 100);
+        seed_notes(&store, session, "Held meeting.", 1);
+        let first_request = send_request(&destination, session);
+        let next_request = send_request(&destination, session);
+        let other_request = send_request(&other, session);
+        let (release, held) = tokio::sync::oneshot::channel();
+        let mut first = std::pin::pin!(send_notes_via(
+            &gate,
+            &store,
+            &first_request,
+            None,
+            async { Ok(fixture_credential()) },
+            |_, _, _| async {
+                held.await.map_err(|error| error.to_string())?;
+                Ok(None)
+            }
+        ));
+        assert!(first.as_mut().now_or_never().is_none());
+        let mut next = std::pin::pin!(send_notes_via(
+            &gate,
+            &store,
+            &next_request,
+            None,
+            async { Ok(fixture_credential()) },
+            |_, _, _| async { panic!("disconnected notes reached the destination") }
+        ));
+        assert!(next.as_mut().now_or_never().is_none());
+        let mut disconnect =
+            std::pin::pin!(disconnect_via(&gate, &store, &destination.id, async {
+                Ok(())
+            }));
+        assert!(disconnect.as_mut().now_or_never().is_none());
+
+        let other = send_notes_via(
+            &gate,
+            &store,
+            &other_request,
+            None,
+            async { Ok(fixture_credential()) },
+            |_, _, _| async { Ok(None) },
+        )
+        .now_or_never()
+        .ok_or("disconnecting one destination must not stall another")??;
+        assert_eq!(other.state, SendState::Sent);
+        release
+            .send(())
+            .map_err(|()| "the held effect was dropped before release")?;
+        assert_eq!(first.await?.state, SendState::Sent);
+        assert!(
+            next.as_mut().now_or_never().is_none(),
+            "disconnect must take access before queued egress"
+        );
+        disconnect.await?;
+        assert_eq!(
+            next.await,
+            Err("This connection has been disconnected.".into())
+        );
+        Ok(())
+    })
+}
+
+#[test]
+fn an_unconfirmed_undo_never_reissues_the_provider_delete() -> Result<(), String> {
+    let (_directory, store) = store();
+    tauri::async_runtime::block_on(async {
+        let gate = OperationGate::default();
+        let destination = connection();
+        store.save_connection(&destination).map_err(store_error)?;
+        let operation_id = uuid::Uuid::new_v4().to_string();
+        deliver(
+            &store,
+            sending_receipt(&destination, None, &operation_id),
+            None,
+            || async {
+                Ok(Some(RemoteUndo::Notion {
+                    page_id: "fixture-page".into(),
+                }))
+            },
+        )
+        .await?;
+        let result = undo_via(
+            &gate,
+            &store,
+            &operation_id,
+            |_| async { Ok(fixture_credential()) },
+            |_, undo| async {
+                Err((
+                    connectors::ProviderFailure::Unconfirmed(
+                        "The service did not confirm the delete.".into(),
+                    ),
+                    undo,
+                ))
+            },
+        )
+        .await;
+        assert_eq!(
+            result,
+            Err("The service did not confirm the delete.".into())
+        );
+        let replay = undo_via(
+            &gate,
+            &store,
+            &operation_id,
+            |_| async { Ok(fixture_credential()) },
+            |_, _| async { panic!("the same undo reached its destination twice") },
+        )
+        .await;
+        assert_eq!(
+            replay,
+            Err("This send has no available Undo. Check the destination.".into())
+        );
+        let receipt = store
+            .connection_receipt(&operation_id)
+            .map_err(store_error)?;
+        assert_eq!(receipt.state, SendState::Sent);
+        assert_eq!(receipt.undo, None);
+        Ok(())
+    })
+}
+
+#[test]
+fn a_confirmed_undo_rejection_preserves_the_handle_for_a_later_attempt() -> Result<(), String> {
+    let (_directory, store) = store();
+    tauri::async_runtime::block_on(async {
+        let gate = OperationGate::default();
+        let destination = connection();
+        store.save_connection(&destination).map_err(store_error)?;
+        let operation_id = uuid::Uuid::new_v4().to_string();
+        let handle = RemoteUndo::Notion {
+            page_id: "fixture-page".into(),
+        };
+        let original = deliver(
+            &store,
+            sending_receipt(&destination, None, &operation_id),
+            None,
+            || async { Ok(Some(handle.clone())) },
+        )
+        .await?;
+        let result = undo_via(
+            &gate,
+            &store,
+            &operation_id,
+            |_| async { Ok(fixture_credential()) },
+            |_, undo| async {
+                Err((
+                    connectors::ProviderFailure::Rejected("Rate limited.".into()),
+                    undo,
+                ))
+            },
+        )
+        .await;
+        assert_eq!(result, Err("Rate limited.".into()));
+        assert_eq!(
+            store
+                .connection_receipt(&operation_id)
+                .map_err(store_error)?,
+            original
+        );
+        undo_via(
+            &gate,
+            &store,
+            &operation_id,
+            |_| async { Ok(fixture_credential()) },
+            |_, undo| async move {
+                assert_eq!(undo, handle);
+                Ok(())
+            },
+        )
+        .await?;
+        let receipt = store
+            .connection_receipt(&operation_id)
+            .map_err(store_error)?;
+        assert_eq!(receipt.state, SendState::Undone);
+        assert_eq!(receipt.undo, None);
+        Ok(())
+    })
+}
+
+#[test]
+fn a_disconnect_waiting_on_administration_fences_a_later_send() -> Result<(), String> {
+    let (_directory, store) = store();
+    tauri::async_runtime::block_on(async {
+        let gate = OperationGate::default();
+        let destination = connection();
+        store.save_connection(&destination).map_err(store_error)?;
+        let session = reviewable_meeting(&store, "Synthetic notes", 100);
+        seed_notes(&store, session, "Do not send after disconnect.", 1);
+        let request = send_request(&destination, session);
+
+        let admin = gate.administration.write().await;
+        let mut disconnect =
+            std::pin::pin!(disconnect_via(&gate, &store, &destination.id, async {
+                Ok(())
+            }));
+        assert!(disconnect.as_mut().now_or_never().is_none());
+        let mut send = std::pin::pin!(send_notes_via(
+            &gate,
+            &store,
+            &request,
+            None,
+            async { Ok(fixture_credential()) },
+            |_, _, _| async { panic!("later send overtook the earlier revoke") },
+        ));
+        assert!(send.as_mut().now_or_never().is_none());
+
+        drop(admin);
+        assert!(
+            send.as_mut().now_or_never().is_none(),
+            "the earlier revoke must reserve the destination"
+        );
+        disconnect.await?;
+        assert_eq!(
+            send.await,
+            Err("This connection has been disconnected.".into())
+        );
+        Ok(())
+    })
 }

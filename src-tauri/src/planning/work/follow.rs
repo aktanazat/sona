@@ -66,10 +66,14 @@ pub(crate) struct FollowUps {
 }
 
 impl FollowUps {
-    pub(crate) fn read(history: &Connection) -> Result<Self> {
-        let mut statement = history.prepare("SELECT task_id, nudged_at_ms FROM planning_nudges")?;
+    pub(super) fn read(history: &Connection, keys: &super::RowKeys) -> Result<Self> {
+        let mut statement = keys.prepare(
+            history,
+            "SELECT task_id, nudged_at_ms FROM planning_nudges WHERE TRUE /*scope*/",
+            "AND task_id IN (SELECT value FROM json_each(?1))",
+        )?;
         let nudged = statement
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .query_map(keys.params(), |row| Ok((row.get(0)?, row.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?;
         Ok(Self { nudged })
     }
@@ -130,8 +134,12 @@ fn morning_of(at_ms: i64) -> Result<i64> {
 
 /// Where each item came from: an agent that made it, a scratchpad note it
 /// cites, a meeting it tracks or cites, and otherwise a person.
-pub(crate) fn item_sources(history: &Connection) -> Result<HashMap<String, WorkSource>> {
-    let mut statement = history.prepare(
+pub(super) fn item_sources(
+    history: &Connection,
+    keys: &super::RowKeys,
+) -> Result<HashMap<String, WorkSource>> {
+    let mut statement = keys.prepare(
+        history,
         "SELECT t.id,
             CASE
               WHEN EXISTS (SELECT 1 FROM planning_task_activity a
@@ -148,9 +156,10 @@ pub(crate) fn item_sources(history: &Connection) -> Result<HashMap<String, WorkS
                 THEN 'meeting'
               ELSE 'person'
             END
-         FROM planning_tasks t",
+         FROM planning_tasks t WHERE TRUE /*scope*/",
+        "AND t.id IN (SELECT value FROM json_each(?1))",
     )?;
-    let rows = statement.query_map([], |row| {
+    let rows = statement.query_map(keys.params(), |row| {
         Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
     })?;
     rows.map(|row| {
@@ -276,7 +285,7 @@ fn pending(
     sent: &HashSet<String>,
     now_ms: i64,
 ) -> Result<(Vec<Reminder>, Vec<Reminder>)> {
-    let follow_ups = FollowUps::read(history)?;
+    let follow_ups = FollowUps::read(history, &super::RowKeys::default())?;
     let (today_ms, tomorrow_ms) = items::today_bounds(now_ms)?;
     let mut due = Vec::new();
     let mut waits = Vec::new();
@@ -1791,7 +1800,8 @@ mod tests {
         desk.cite(&noted, "note", &note);
         desk.cite(&made, "note", &note);
 
-        let sources = item_sources(&desk.history).expect("each item's source");
+        let sources = item_sources(&desk.history, &super::super::RowKeys::default())
+            .expect("each item's source");
         assert_eq!(
             [&typed, &heard, &noted, &made].map(|item| sources.get(&item.id).copied()),
             [

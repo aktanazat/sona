@@ -140,26 +140,142 @@ pub(crate) fn items(conn: &Connection, include_archived: bool) -> Result<Vec<Wor
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
-pub(super) fn in_projects(
-    conn: &Connection,
-    include_archived: bool,
-    projects: &[String],
-) -> Result<Vec<WorkItem>> {
-    let mut statement = conn.prepare(&format!(
-        "SELECT {ITEM_COLUMNS} FROM planning_tasks t
-         WHERE (t.project_id IN (SELECT value FROM json_each(?1)) OR (?2 AND t.project_id IS NULL))
-           AND (?3 OR t.archived_at_ms IS NULL) AND t.trashed_at_ms IS NULL
-         ORDER BY t.number"
-    ))?;
-    let rows = statement.query_map(
-        rusqlite::params![
-            serde_json::to_string(projects)?,
-            projects.iter().any(|id| id == "none"),
-            include_archived
-        ],
-        read_item,
-    )?;
-    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+/// Predicates known before the description and labels are read. All values
+/// are bound; SQL fragments come only from the supported fields below.
+pub(super) struct Candidates {
+    sql: String,
+    values: Vec<rusqlite::types::Value>,
+}
+
+impl Candidates {
+    fn new(include_archived: bool) -> Self {
+        let mut sql =
+            format!("SELECT {ITEM_COLUMNS} FROM planning_tasks t WHERE t.trashed_at_ms IS NULL");
+        if !include_archived {
+            sql.push_str(" AND t.archived_at_ms IS NULL");
+        }
+        Self {
+            sql,
+            values: Vec::new(),
+        }
+    }
+
+    fn condition(&mut self, predicate: &str) {
+        self.sql.push_str(" AND ");
+        self.sql.push_str(predicate);
+    }
+
+    fn bound(&mut self, predicate: &str, value: impl Into<rusqlite::types::Value>) {
+        self.condition(predicate);
+        self.values.push(value.into());
+    }
+
+    pub(super) fn for_query(
+        query: &super::WorkQuery,
+        owners: Option<&HashSet<&str>>,
+        raised: Option<&HashSet<String>>,
+        cycle: Option<super::cycles::CycleWant>,
+        now: i64,
+    ) -> Result<Self> {
+        let mut read = Self::new(query.include_archived);
+        if let Some(projects) = &query.project_ids {
+            let predicate = if projects.iter().any(|id| id == "none") {
+                "(t.project_id IN (SELECT value FROM json_each(?)) OR t.project_id IS NULL)"
+            } else {
+                "t.project_id IN (SELECT value FROM json_each(?))"
+            };
+            read.bound(predicate, serde_json::to_string(projects)?);
+        }
+        if let Some(owners) = owners {
+            read.bound(
+                "t.owner_person_id IN (SELECT value FROM json_each(?))",
+                serde_json::to_string(owners)?,
+            );
+        }
+        if let Some(ids) = raised {
+            read.bound(
+                "t.id IN (SELECT value FROM json_each(?))",
+                serde_json::to_string(ids)?,
+            );
+        }
+        if let Some(statuses) = &query.statuses {
+            read.bound(
+                "t.status IN (SELECT value FROM json_each(?))",
+                serde_json::to_string(statuses)?,
+            );
+        }
+        if let Some(direction) = query.direction {
+            read.condition(match direction {
+                WorkDirection::Mine => "t.owner_is_self",
+                WorkDirection::WaitingOn => "NOT t.owner_is_self AND t.owner_person_id IS NOT NULL",
+                WorkDirection::Unattributed => "NOT t.owner_is_self AND t.owner_person_id IS NULL",
+            });
+        }
+        if let Some(labels) = &query.label_ids {
+            read.bound(
+                "EXISTS (SELECT 1 FROM planning_task_labels l WHERE l.task_id = t.id
+                AND l.label_id IN (SELECT value FROM json_each(?)))",
+                serde_json::to_string(labels)?,
+            );
+        }
+        if let Some(priorities) = &query.priorities {
+            read.bound(
+                "t.priority IN (SELECT value FROM json_each(?))",
+                serde_json::to_string(priorities)?,
+            );
+        }
+        if let Some(before) = query.due_before_ms {
+            read.bound("t.due_at_ms < ?", before);
+        }
+        if let Some(cycle) = cycle {
+            match cycle {
+                super::cycles::CycleWant::In(number) => read.bound("t.cycle = ?", number),
+                super::cycles::CycleWant::NoCycle => read.condition("t.cycle IS NULL"),
+                super::cycles::CycleWant::Nothing => read.condition("FALSE"),
+            }
+        }
+        if !query.include_snoozed {
+            read.awake(now);
+        }
+        Ok(read)
+    }
+
+    pub(super) fn for_person(people: &HashSet<&str>, now: i64) -> Result<Self> {
+        let mut read = Self::new(false);
+        read.bound(
+            "(t.owner_person_id IN (SELECT value FROM json_each(?1)) OR
+            t.for_person_id IN (SELECT value FROM json_each(?1)))",
+            serde_json::to_string(people)?,
+        );
+        read.awake(now);
+        Ok(read)
+    }
+
+    fn awake(&mut self, now: i64) {
+        self.bound(
+            "(t.snoozed_until_ms IS NULL OR t.snoozed_until_ms <= ?)",
+            now,
+        );
+    }
+
+    pub(super) fn read(
+        mut self,
+        conn: &Connection,
+        after: Option<i64>,
+        limit: Option<i64>,
+    ) -> Result<Vec<WorkItem>> {
+        if let Some(after) = after {
+            self.bound("t.number > ?", after);
+        }
+        self.sql.push_str(" ORDER BY t.number");
+        if let Some(limit) = limit {
+            self.sql.push_str(" LIMIT ?");
+            self.values.push(limit.into());
+        }
+        let mut statement = conn.prepare_cached(&self.sql)?;
+        let rows = statement.query_map(rusqlite::params_from_iter(&self.values), read_item)?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
 }
 
 /// The item that tracks a meeting commitment, archived or not.
@@ -229,14 +345,19 @@ pub(crate) fn sub_tasks(conn: &Connection, parent_id: &str) -> Result<Vec<WorkIt
 
 /// Each parent's sub-tasks done out of all of them, by the parent's id.
 /// Archived, canceled and duplicate sub-tasks count for neither.
-pub(crate) fn sub_task_progress(conn: &Connection) -> Result<HashMap<String, WorkProgress>> {
-    let mut statement = conn.prepare(
+pub(super) fn sub_task_progress(
+    conn: &Connection,
+    keys: &super::RowKeys,
+) -> Result<HashMap<String, WorkProgress>> {
+    let mut statement = keys.prepare(
+        conn,
         "SELECT parent_id, sum(status = 'done'), count(*) FROM planning_tasks
          WHERE parent_id IS NOT NULL AND archived_at_ms IS NULL
-           AND status NOT IN ('canceled', 'duplicate')
+           AND status NOT IN ('canceled', 'duplicate') /*scope*/
          GROUP BY parent_id",
+        "AND parent_id IN (SELECT value FROM json_each(?1))",
     )?;
-    let rows = statement.query_map([], |row| {
+    let rows = statement.query_map(keys.params(), |row| {
         Ok((
             row.get(0)?,
             WorkProgress {
@@ -1365,35 +1486,50 @@ pub(crate) fn relations(conn: &Connection, task_id: &str) -> Result<Vec<WorkRela
 }
 
 /// How many unfinished items block each item, by the blocked item's id.
-pub(crate) fn open_blockers(conn: &Connection) -> Result<HashMap<String, u32>> {
-    let mut statement = conn.prepare(
+pub(super) fn open_blockers(
+    conn: &Connection,
+    keys: &super::RowKeys,
+) -> Result<HashMap<String, u32>> {
+    let mut statement = keys.prepare(
+        conn,
         "SELECT r.to_id, count(*) FROM planning_task_relations r
          JOIN planning_tasks b ON b.id = r.from_id
          WHERE r.kind = 'blocks' AND b.status NOT IN ('done', 'canceled', 'duplicate')
-           AND b.archived_at_ms IS NULL
+           AND b.archived_at_ms IS NULL /*scope*/
          GROUP BY r.to_id",
+        "AND r.to_id IN (SELECT value FROM json_each(?1))",
     )?;
-    let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    let rows = statement.query_map(keys.params(), |row| Ok((row.get(0)?, row.get(1)?)))?;
     Ok(rows.collect::<rusqlite::Result<HashMap<_, _>>>()?)
 }
 
 /// How many meetings raised each item, by the id of the item its family
 /// follows: the meetings its commitments were said in and the meetings
 /// cited as its evidence, each counted once.
-pub(crate) fn meetings_raised(conn: &Connection) -> Result<HashMap<String, u32>> {
-    let mut statement = conn.prepare(
-        "SELECT root, count(DISTINCT meeting) FROM (
-             SELECT COALESCE(t.duplicate_of, t.id) AS root, substr(t.source_loop_id, 1, 36) AS meeting
-             FROM planning_tasks t WHERE instr(t.source_loop_id, ':') = 37
+pub(super) fn meetings_raised(
+    conn: &Connection,
+    roots: &super::RowKeys,
+) -> Result<HashMap<String, u32>> {
+    let mut statement = roots.prepare(
+        conn,
+        "WITH family AS NOT MATERIALIZED (
+            SELECT t.id, t.source_loop_id, COALESCE(t.duplicate_of, t.id) AS root
+            FROM planning_tasks t WHERE TRUE /*scope*/
+         )
+         SELECT root, count(DISTINCT meeting) FROM (
+             SELECT root, substr(source_loop_id, 1, 36) AS meeting
+             FROM family WHERE instr(source_loop_id, ':') = 37
              UNION ALL
-             SELECT COALESCE(t.duplicate_of, t.id), CASE e.source_kind
+             SELECT t.root, CASE e.source_kind
                  WHEN 'meeting' THEN e.source_id ELSE substr(e.source_id, 1, 36) END
-             FROM planning_evidence_links e JOIN planning_tasks t ON t.id = e.target_id
+             FROM family t JOIN planning_evidence_links e ON e.target_id = t.id
              WHERE e.target_kind = 'task' AND (e.source_kind = 'meeting'
                  OR (e.source_kind = 'loop' AND instr(e.source_id, ':') = 37))
          ) GROUP BY root",
+        "AND (t.duplicate_of IN (SELECT value FROM json_each(?1)) OR
+              (t.duplicate_of IS NULL AND t.id IN (SELECT value FROM json_each(?1))))",
     )?;
-    let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    let rows = statement.query_map(roots.params(), |row| Ok((row.get(0)?, row.get(1)?)))?;
     Ok(rows.collect::<rusqlite::Result<HashMap<_, _>>>()?)
 }
 

@@ -136,6 +136,126 @@ fn sidebar_counts_due_work_and_a_wait_only_when_its_snooze_ends() {
     );
 }
 
+#[test]
+fn person_board_keeps_owned_and_owed_matches_beyond_two_keyset_pages() {
+    let history = Connection::open_in_memory().unwrap();
+    schema::apply_all(&history).unwrap();
+    let person = operation();
+    let owner = WorkOwner::Person {
+        person_id: person.clone(),
+    };
+    let mut expected = Vec::new();
+    for index in 0..410 {
+        let owned = index % 3 == 0;
+        let owed = index % 2 == 0;
+        let title = format!("Synthetic task {index}");
+        let item = items::insert(
+            &history,
+            &NewItem {
+                title: &title,
+                details: Some("A real description, not a scope marker"),
+                status: WorkStatus::NotStarted,
+                priority: 0,
+                project_id: None,
+                milestone_id: None,
+                owner: if owned { &owner } else { &WorkOwner::Nobody },
+                due_at_ms: None,
+                label_ids: &[],
+                source_loop_id: None,
+                recurrence: None,
+            },
+            WorkActor::Me,
+            AT,
+        )
+        .unwrap();
+        let archived = index == 126;
+        let sleeping = index == 390;
+        history
+            .execute(
+                "UPDATE planning_tasks SET for_person_id = ?1, archived_at_ms = ?2,
+                    snoozed_until_ms = ?3 WHERE id = ?4",
+                rusqlite::params![
+                    owed.then_some(&person),
+                    archived.then_some(AT),
+                    sleeping.then_some(AT + 1),
+                    item.id
+                ],
+            )
+            .unwrap();
+        if (owned || owed) && !archived && !sleeping {
+            expected.push((item.number, title, owned, owed));
+        }
+    }
+    let visible = super::person_rows(&history, None, None, &person, AT).unwrap();
+    assert_eq!(
+        visible
+            .into_iter()
+            .map(|row| (
+                row.item.item.number,
+                row.item.item.title,
+                row.owned,
+                row.owed
+            ))
+            .collect::<Vec<_>>(),
+        expected,
+    );
+}
+
+#[test]
+fn scoped_triage_row_and_detail_keep_blockers_and_duplicate_advice_outside_the_list() {
+    let mut history = Connection::open_in_memory().unwrap();
+    schema::apply_all(&history).unwrap();
+    let mut add = |title, status| {
+        create(
+            &mut history,
+            None,
+            by_me(&operation(), AT),
+            &WorkItemInput {
+                status: Some(status),
+                ..typed(title)
+            },
+        )
+        .unwrap()
+        .value
+    };
+    let original = add("Send the outline", WorkStatus::NotStarted);
+    let triage = add(" Send the outline! ", WorkStatus::Triage);
+    items::add_relation(
+        &history,
+        &original.id,
+        &triage.id,
+        WorkRelationKind::Blocks,
+        WorkActor::Me,
+        AT,
+    )
+    .unwrap();
+    let listed = list(
+        &history,
+        None,
+        None,
+        &WorkQuery {
+            statuses: Some(vec![WorkStatus::Triage]),
+            ..WorkQuery::default()
+        },
+        AT,
+    )
+    .unwrap();
+    let drawer =
+        super::detail(&history, None, None, std::path::Path::new("/"), &triage.id).unwrap();
+    assert_eq!(listed.items, [drawer.item]);
+    assert_eq!(listed.items[0].blocked_by_open_count, 1);
+    let expected = super::types::WorkSuggestionValue::Id(original.id);
+    for suggestions in [&listed.suggestions[&triage.id], &drawer.suggestions] {
+        assert_eq!(
+            suggestions
+                .iter()
+                .find(|s| s.field == super::types::WorkSuggestionField::Duplicate)
+                .map(|s| &s.value),
+            Some(&expected),
+        );
+    }
+}
+
 /// A recorded meeting in which Dana promised each of `promises`, a second
 /// apart, beside an empty tracker, and the clock both of them read.
 struct Desk {

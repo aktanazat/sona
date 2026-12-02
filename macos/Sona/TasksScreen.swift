@@ -102,9 +102,7 @@ extension AppModel {
     /// The tasks planned in the cycle the tab shows, as its page lists them.
     var cycleRows: [WorkItemRow] {
         guard let number = cycleShown?.number else { return [] }
-        return (work.items ?? []).filter {
-            $0.cycle == number && $0.archivedAtMs == nil && $0.status != .triage && $0.status != .duplicate
-        }
+        return work.rows(inCycle: number)
     }
 }
 

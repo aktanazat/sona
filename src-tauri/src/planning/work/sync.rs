@@ -684,12 +684,12 @@ pub(super) fn same_words(title: &str) -> String {
 /// The unfinished items by their words, built once per request: a triage
 /// list asks after every one of its items' duplicates.
 pub(crate) struct OpenTitles<'a> {
-    by_words: HashMap<String, Vec<&'a WorkItem>>,
+    by_words: HashMap<String, Vec<(std::borrow::Cow<'a, str>, i64)>>,
 }
 
 impl<'a> OpenTitles<'a> {
     pub(crate) fn of(all: &'a [WorkItem]) -> Self {
-        let mut by_words: HashMap<String, Vec<&'a WorkItem>> = HashMap::new();
+        let mut by_words: HashMap<String, Vec<_>> = HashMap::new();
         for item in all
             .iter()
             .filter(|item| item.archived_at_ms.is_none() && !item.status.is_closed())
@@ -697,19 +697,59 @@ impl<'a> OpenTitles<'a> {
             by_words
                 .entry(same_words(&item.title))
                 .or_default()
-                .push(item);
+                .push((std::borrow::Cow::Borrowed(item.id.as_str()), item.number));
         }
         Self { by_words }
     }
 
+    /// Only triage needs duplicate advice. A scoped list or detail still
+    /// looks outside its scope for the earliest matching open title.
+    pub(super) fn for_candidates(
+        history: &Connection,
+        items: &[WorkItem],
+    ) -> Result<OpenTitles<'static>> {
+        let mut by_words: HashMap<String, Vec<_>> = items
+            .iter()
+            .filter(|item| item.status == WorkStatus::Triage)
+            .map(|item| (same_words(&item.title), Vec::new()))
+            .collect();
+        if by_words.is_empty() {
+            return Ok(OpenTitles { by_words });
+        }
+        let mut statement = history.prepare_cached(
+            "SELECT title, id, number FROM planning_tasks
+             WHERE archived_at_ms IS NULL AND trashed_at_ms IS NULL
+               AND status NOT IN ('done', 'canceled', 'duplicate')
+             ORDER BY number",
+        )?;
+        let mut rows = statement.query([])?;
+        let mut remaining = by_words.len();
+        while let Some(row) = rows.next()? {
+            let words = same_words(row.get_ref(0)?.as_str()?);
+            if let Some(matches) = by_words.get_mut(&words) {
+                if matches.len() < 2 {
+                    let id: String = row.get(1)?;
+                    matches.push((std::borrow::Cow::Owned(id), row.get(2)?));
+                    if matches.len() == 2 {
+                        remaining -= 1;
+                        if remaining == 0 {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(OpenTitles { by_words })
+    }
+
     /// An unfinished item with the same words as `item`, for a triage item
     /// that may already be tracked.
-    fn same_as(&self, item: &WorkItem) -> Option<&'a WorkItem> {
+    fn same_as(&self, item: &WorkItem) -> Option<(&str, i64)> {
         self.by_words
             .get(&same_words(&item.title))?
             .iter()
-            .copied()
-            .find(|other| other.id != item.id)
+            .find(|(id, _)| id.as_ref() != item.id.as_str())
+            .map(|(id, number)| (id.as_ref(), *number))
     }
 }
 
@@ -726,13 +766,13 @@ pub(crate) fn suggestions(
         return Ok(Vec::new());
     }
     let mut suggestions = fill_suggestions(history, reader, item)?;
-    if let Some(original) = open.same_as(item) {
-        let value = WorkSuggestionValue::Id(original.id.clone());
+    if let Some((id, number)) = open.same_as(item) {
+        let value = WorkSuggestionValue::Id(id.to_owned());
         suggestions.push(WorkFieldSuggestion {
             id: super::triage_hints::id(&item.id, WorkSuggestionField::Duplicate, &value),
             field: WorkSuggestionField::Duplicate,
             value,
-            reason: format!("Same words as #{}", original.number),
+            reason: format!("Same words as #{number}"),
             quote: None,
             at_ms: None,
             meeting_id: None,

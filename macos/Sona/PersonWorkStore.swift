@@ -119,17 +119,12 @@ final class PersonWorkStore {
         do {
             async let work: PersonWorkSnapshot = core.request(
                 "planning_person_work", PersonWorkParams(personId: personId))
-            async let owned: WorkList = core.request(
-                "work_list", PersonTasksParams(query: WorkQuery(ownerPersonIds: [personId])))
-            async let owed: WorkList = core.request(
-                "work_list", PersonTasksParams(query: WorkQuery(filters: [
-                    .condition(WorkCondition(field: .forPerson, op: .is, values: [personId])),
-                ])))
-            let (result, list, owedList) = try await (work, owned, owed)
+            async let scoped = WorkStore.personRows(core: core, personId: personId)
+            let (result, list) = try await (work, scoped)
             guard active, generation == stamp, !Task.isCancelled else { return }
             snapshot = result
-            tasks = list.items
-            owedTasks = owedList.items
+            tasks = list.owned
+            owedTasks = list.owed
             error = nil
         } catch {
             guard active, generation == stamp, !Task.isCancelled else { return }
@@ -140,8 +135,4 @@ final class PersonWorkStore {
 
 private struct PersonWorkParams: Encodable {
     let personId: String
-}
-
-private struct PersonTasksParams: Encodable {
-    let query: WorkQuery
 }

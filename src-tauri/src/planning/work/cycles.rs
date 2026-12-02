@@ -9,7 +9,7 @@ use super::items::{self, local_midnight_ms, local_today};
 use super::store::{self, Refusal};
 use super::types::{
     WorkActor, WorkCycle, WorkCycleDay, WorkCycleProgress, WorkCycleRef, WorkCycleSettings,
-    WorkCycleState, WorkCycleTarget, WorkCycles, WorkItem, WorkStatus,
+    WorkCycleState, WorkCycleTarget, WorkCycles, WorkStatus,
 };
 use super::{blocks, now_ms, recur, run_history, tasks_changed, Done, Effects};
 use crate::managers::history::HistoryManager;
@@ -461,16 +461,6 @@ pub(crate) enum CycleWant {
     In(i64),
     NoCycle,
     Nothing,
-}
-
-impl CycleWant {
-    pub(crate) fn holds(self, item: &WorkItem) -> bool {
-        match self {
-            Self::In(number) => item.cycle == Some(number),
-            Self::NoCycle => item.cycle.is_none(),
-            Self::Nothing => false,
-        }
-    }
 }
 
 pub(crate) fn want(conn: &Connection, cycle: WorkCycleRef, now_ms: i64) -> Result<CycleWant> {

@@ -12,7 +12,7 @@ use super::types::{
     WorkSuggestionValue, WorkVia,
 };
 use super::{
-    edit, now_ms, run_history, run_with_meetings, unique, with_meetings, Change, Done, Effects,
+    edit, now_ms, read_work, run_history, run_with_meetings, unique, Change, Done, Effects,
 };
 use crate::managers::history::HistoryManager;
 use crate::meeting::session::MeetingSessionManager;
@@ -160,10 +160,17 @@ fn read_doer(row: &Row<'_>) -> rusqlite::Result<WorkDoer> {
 }
 
 /// The agent on each item an agent works, by item id.
-pub(super) fn doers(conn: &Connection) -> StorageResult<HashMap<String, WorkDoer>> {
-    let mut statement = conn.prepare("SELECT agent, since_ms, task_id FROM planning_task_doers")?;
+pub(super) fn doers(
+    conn: &Connection,
+    keys: &super::RowKeys,
+) -> StorageResult<HashMap<String, WorkDoer>> {
+    let mut statement = keys.prepare(
+        conn,
+        "SELECT agent, since_ms, task_id FROM planning_task_doers WHERE TRUE /*scope*/",
+        "AND task_id IN (SELECT value FROM json_each(?1))",
+    )?;
     let doers = statement
-        .query_map([], |row| Ok((row.get::<_, String>(2)?, read_doer(row)?)))?
+        .query_map(keys.params(), |row| Ok((row.get::<_, String>(2)?, read_doer(row)?)))?
         .collect::<rusqlite::Result<_>>()?;
     Ok(doers)
 }
@@ -1252,9 +1259,13 @@ pub async fn work_delegate(
     let history = app.state::<Arc<HistoryManager>>();
     let meetings = app.state::<Arc<MeetingSessionManager>>();
     let user_name = meetings.user_name();
-    let detail = with_meetings(&history, &meetings, |history, meeting_conn| {
+    let detail = read_work(
+        Arc::clone(history.inner()),
+        &meetings,
+        move |history, meeting_conn| {
         super::detail(history, meeting_conn, user_name.as_deref(), &root, &id)
-    })
+    },
+    )
     .await?;
     Ok(WorkDelegation {
         prompt: Some(prompt(
