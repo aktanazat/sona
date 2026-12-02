@@ -4,8 +4,15 @@
 "watch.stop" = "Stop";
 "watch.ready" = "Ready";
 "watch.recording" = "Recording";
-"watch.sent" = "Sent to your phone";
-"watch.noPhone" = "Waiting for your phone";
+"watch.deliveryKept" = "Kept on Watch";
+"watch.deliveryQueued" = "Queued";
+"watch.deliveryArrived" = "Arrived on iPhone";
+"watch.deliveryRetry" = "Retry";
+"watch.deliveryRetryHint" = "Send this recording to iPhone again";
+"watch.deliveryTransportFailed" = "Transfer failed";
+"watch.deliveryIntakeFailed" = "iPhone couldn’t save it";
+"watch.deliveryStorageUnavailable" = "Couldn’t save delivery status";
+"watch.deliveryPhoneUnavailable" = "iPhone connection unavailable";
 "watch.microphoneOff" = "Microphone access is off in Settings";
 "watch.microphoneUnavailable" = "The microphone did not start";
 "a11y.watch.record" = "Start recording";
