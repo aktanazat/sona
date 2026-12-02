@@ -8,9 +8,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use base64::Engine;
-
-use super::content::PageAudio;
+use super::content::{AudioSegment, AudioTimeline, PageAudio};
 use super::{Code, SharedPagesError};
 use crate::meeting::store::{MeetingStore, StoreError};
 use crate::meeting::types::{MeetingReviewSnapshot, MeetingSessionId};
@@ -19,6 +17,8 @@ const AFCONVERT: &str = "/usr/bin/afconvert";
 const SAMPLE_RATE: u32 = 16_000;
 const NS_PER_SECOND: u64 = 1_000_000_000;
 const GAP_NS: u64 = 45 * NS_PER_SECOND;
+const FRAME_NS: u64 = NS_PER_SECOND / SAMPLE_RATE as u64;
+const SEGMENT_FRAMES: u64 = GAP_NS / FRAME_NS;
 pub(crate) const PART_BYTES: usize = 24 * 1024 * 1024;
 const MAX_PARTS: usize = 64;
 pub(crate) const MIME: &str = "audio/mp4";
@@ -79,7 +79,7 @@ pub(super) fn moment(
         let expected = samples(end - window.start) - samples(start - window.start);
         let mut written = 0;
         if start < latest {
-            match store.conversation_audio_clip(
+            match store.mix_conversation_audio(
                 review.session.session_id,
                 None,
                 Some(start),
@@ -89,19 +89,13 @@ pub(super) fn moment(
                     if clip.start_offset_ns != start || clip.end_offset_ns != end {
                         return Err(unavailable());
                     }
-                    let pcm = base64::engine::general_purpose::STANDARD
-                        .decode(clip.wav_base64)
-                        .map_err(|_| unavailable())?;
-                    let mut reader =
-                        hound::WavReader::new(Cursor::new(pcm)).map_err(|_| unavailable())?;
-                    for sample in reader.samples::<i16>() {
-                        if written == expected {
-                            return Err(unavailable());
-                        }
-                        writer
-                            .write_sample(sample.map_err(|_| unavailable())?)
-                            .map_err(|_| failed())?;
-                        written += 1;
+                    let pcm = clip.pcm();
+                    written = u128::try_from(pcm.len()).map_err(|_| unavailable())?;
+                    if written > expected {
+                        return Err(unavailable());
+                    }
+                    for sample in pcm {
+                        writer.write_sample(sample).map_err(|_| failed())?;
                     }
                     recorded = true;
                 }
@@ -124,6 +118,7 @@ pub(super) fn moment(
         parts: u32::try_from(bytes.len().div_ceil(PART_BYTES)).map_err(|_| failed())?,
         bytes: u64::try_from(bytes.len()).map_err(|_| failed())?,
         duration_s: span.div_ceil(NS_PER_SECOND),
+        segments: None,
     };
     Ok((description, bytes))
 }
@@ -134,31 +129,73 @@ pub(crate) fn export(
     review: &MeetingReviewSnapshot,
     dest: &Path,
 ) -> Result<(), SharedPagesError> {
-    let session_id = review.session.session_id;
-    let recorded = review
+    let frames = recording_frames(review)?;
+    let scratch = tempfile::tempdir().map_err(|_| failed())?;
+    let wav = scratch.path().join("input.wav");
+    write_wav(store, review.session.session_id, 0..frames, &wav)?;
+    convert(&wav, dest, "m4af")
+}
+
+fn recording_frames(review: &MeetingReviewSnapshot) -> Result<u64, SharedPagesError> {
+    review
         .tracks
         .iter()
-        .filter(|track| track.durable_record_count > 0);
-    let first = recorded
-        .clone()
-        .filter_map(|track| track.first_offset_ns)
-        .min();
-    let latest = recorded.filter_map(|track| track.last_offset_ns).max();
-    let (Some(first), Some(latest)) = (first, latest) else {
-        return Err(unavailable());
-    };
-    let wav = dest.with_extension("export.wav");
-    let written = write_wav(store, session_id, first, latest, &wav);
-    let converted = written.and_then(|()| convert(&wav, dest));
-    let _ = fs::remove_file(&wav);
-    converted
+        .filter(|track| track.durable_record_count > 0)
+        .filter_map(|track| track.last_offset_ns)
+        .max()
+        .map(|end| end / FRAME_NS)
+        .filter(|frames| *frames != 0)
+        .ok_or_else(unavailable)
+}
+
+pub(super) fn has_segments(review: &MeetingReviewSnapshot) -> bool {
+    recording_frames(review).is_ok_and(|frames| frames > SEGMENT_FRAMES)
+}
+
+pub(super) fn segments(
+    store: &MeetingStore,
+    review: &MeetingReviewSnapshot,
+    mut seal_part: impl FnMut(u64, u64, &[u8]) -> Result<(), SharedPagesError>,
+) -> Result<PageAudio, SharedPagesError> {
+    let frames = recording_frames(review)?;
+    let total = frames.div_ceil(SEGMENT_FRAMES);
+    let scratch = tempfile::tempdir().map_err(|_| failed())?;
+    let wav = scratch.path().join("input.wav");
+    let encoded = scratch.path().join("clip.mp4");
+    let mut parts = Vec::new();
+    let mut bytes = 0;
+    for index in 0..total {
+        let start_frame = index * SEGMENT_FRAMES;
+        let end = frames.min(start_frame + SEGMENT_FRAMES);
+        write_wav(store, review.session.session_id, start_frame..end, &wav)?;
+        // The generic MP4 muxer writes a standard edit list, unlike the
+        // Apple M4A muxer whose AAC priming some readers cannot trim.
+        convert(&wav, &encoded, "mp4f")?;
+        let part_len = fs::metadata(&encoded).map_err(|_| failed())?.len();
+        if part_len == 0 || part_len > u64::try_from(PART_BYTES).map_err(|_| failed())? {
+            return Err(failed());
+        }
+        let part = fs::read(&encoded).map_err(|_| failed())?;
+        seal_part(index, total, &part)?;
+        bytes += part_len;
+        if bytes > super::MAX_TREE_BYTES {
+            return Err(SharedPagesError::new(Code::TooLarge, "The recording is larger than the share site can hold."));
+        }
+        parts.push(AudioSegment { start_frame, frames: end - start_frame, bytes: part_len });
+    }
+    Ok(PageAudio {
+        r#type: MIME.to_owned(),
+        parts: u32::try_from(total).map_err(|_| failed())?,
+        bytes,
+        duration_s: frames.div_ceil(u64::from(SAMPLE_RATE)),
+        segments: Some(AudioTimeline { sample_rate: SAMPLE_RATE, parts }),
+    })
 }
 
 fn write_wav(
     store: &MeetingStore,
     session_id: MeetingSessionId,
-    first: u64,
-    latest: u64,
+    frames: Range<u64>,
     path: &Path,
 ) -> Result<(), SharedPagesError> {
     let spec = hound::WavSpec {
@@ -168,51 +205,29 @@ fn write_wav(
         sample_format: hound::SampleFormat::Int,
     };
     let mut writer = hound::WavWriter::create(path, spec).map_err(|_| failed())?;
-    silence(&mut writer, first)?;
-    let mut start = first;
-    while start < latest {
-        match store.conversation_audio_clip(session_id, None, Some(start), None) {
-            Ok(clip) => {
-                let wav = base64::engine::general_purpose::STANDARD
-                    .decode(clip.wav_base64)
-                    .map_err(|_| unavailable())?;
-                let mut reader =
-                    hound::WavReader::new(Cursor::new(wav)).map_err(|_| unavailable())?;
-                for sample in reader.samples::<i16>() {
-                    writer
-                        .write_sample(sample.map_err(|_| unavailable())?)
-                        .map_err(|_| failed())?;
-                }
-                match clip.next_offset_ns {
-                    Some(next) if next > start => start = next,
-                    _ => break,
-                }
-            }
-            Err(StoreError::NotFound) => {
-                let span = GAP_NS.min(latest - start);
-                silence(&mut writer, span)?;
-                start += span;
-            }
-            Err(_) => return Err(unavailable()),
+    let mut start = frames.start;
+    while start < frames.end {
+        let end = frames.end.min(start + SEGMENT_FRAMES);
+        let from_ns = start * FRAME_NS;
+        let through_ns = end * FRAME_NS;
+        let clip = store
+            .mix_share_audio(session_id, from_ns, through_ns)
+            .map_err(|_| unavailable())?;
+        if clip.start_offset_ns != from_ns || clip.end_offset_ns != through_ns {
+            return Err(unavailable());
         }
+        for sample in clip.pcm() {
+            writer.write_sample(sample).map_err(|_| failed())?;
+        }
+        start = end;
     }
     writer.finalize().map_err(|_| failed())
 }
 
-fn silence(
-    writer: &mut hound::WavWriter<std::io::BufWriter<File>>,
-    ns: u64,
-) -> Result<(), SharedPagesError> {
-    for _ in 0..ns * u64::from(SAMPLE_RATE) / NS_PER_SECOND {
-        writer.write_sample(0_i16).map_err(|_| failed())?;
-    }
-    Ok(())
-}
-
-fn convert(wav: &Path, dest: &Path) -> Result<(), SharedPagesError> {
-    let partial = dest.with_extension("partial.m4a");
+fn convert(wav: &Path, dest: &Path, container: &str) -> Result<(), SharedPagesError> {
+    let partial = dest.with_extension(if container == "mp4f" { "partial.mp4" } else { "partial.m4a" });
     let status = Command::new(AFCONVERT)
-        .args(["-f", "m4af", "-d", "aac", "-b", "48000", "-c", "1"])
+        .args(["-f", container, "-d", "aac", "-b", "48000", "-c", "1"])
         .arg(wav)
         .arg(&partial)
         .status()
@@ -245,21 +260,21 @@ pub(crate) fn describe(
         parts: u32::try_from(parts).unwrap_or(u32::MAX),
         bytes,
         duration_s: duration_s(path).or(fallback_duration_s).unwrap_or(0),
+        segments: None,
     })
 }
 
-/// The recording's bytes, which the site serves in `PART_BYTES` parts, and
-/// the page's description of them.
-pub(crate) fn read(
+/// Opens the recording that will be split into `PART_BYTES` parts.
+pub(super) fn open(
     path: &Path,
     fallback_duration_s: Option<u64>,
-) -> Result<(PageAudio, Vec<u8>), SharedPagesError> {
+) -> Result<(PageAudio, File), SharedPagesError> {
     let audio = describe(path, fallback_duration_s)?;
-    let bytes = fs::read(path).map_err(|_| unavailable())?;
-    if u64::try_from(bytes.len()) != Ok(audio.bytes) {
+    let file = File::open(path).map_err(|_| unavailable())?;
+    if file.metadata().map_err(|_| unavailable())?.len() != audio.bytes {
         return Err(unavailable());
     }
-    Ok((audio, bytes))
+    Ok((audio, file))
 }
 
 fn duration_s(path: &Path) -> Option<u64> {
@@ -289,6 +304,10 @@ fn duration_s(path: &Path) -> Option<u64> {
 /// Where a draft keeps its exported recording.
 pub(crate) fn draft_audio_path(draft_dir: &Path) -> PathBuf {
     draft_dir.join("audio.m4a")
+}
+
+pub(super) fn generated_audio_path(draft_dir: &Path, revision: u64) -> PathBuf {
+    draft_dir.join(format!("recording-{revision}.m4a"))
 }
 
 fn unavailable() -> SharedPagesError {

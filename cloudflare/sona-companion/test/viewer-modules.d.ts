@@ -26,6 +26,7 @@ declare module "*?viewer-document-test" {
 }
 
 declare module "*?viewer-document-boot-test" {}
+declare module "*?viewer-segments-test" {}
 
 declare module "*?raw" {
   const source: string;

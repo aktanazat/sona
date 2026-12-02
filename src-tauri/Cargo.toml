@@ -124,6 +124,7 @@ hex = "0.4"
 hkdf = "0.12"
 rtrb = "0.3"
 uuid = { version = "1", features = ["v4", "v5", "serde"] }
+tempfile = "3"
 # Static (bag-of-token) sentence embeddings for history semantic recall. Pure
 # Rust: safetensors + a tokenizer, no ONNX session, no GPU, no ANE.
 # `local-only` compiles out the crate's hf-hub/ureq downloader so this
@@ -327,7 +328,6 @@ tao-macros = { git = "https://github.com/cjpais/tao", rev = "c3bee28c1d446d95f08
 [dev-dependencies]
 # Retained contract and secret-exclusion tests exercise the exported type shape.
 specta-typescript = "0.0.9"
-tempfile = "3"
 tauri = { version = "2.11.5", features = ["test"] }
 # Test-only tokio features for the local socket servers exercising the
 # resumable HTTP downloader; normal builds keep the leaner feature set.

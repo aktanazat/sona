@@ -311,14 +311,15 @@ fn site_rebuild_drops_expired_shares() {
         fs::write(share.join(PAGE_FILE), b"sealed").unwrap();
         fs::write(share.join(EXPIRES_FILE), expires.to_string()).unwrap();
     }
-    let files = [(PAGE_FILE.to_owned(), b"sealed".to_vec())];
+    let files = tempfile::tempdir().unwrap();
+    fs::write(files.path().join(PAGE_FILE), b"sealed").unwrap();
 
     write_tree(
         root.path(),
         "https://example.test",
         &Change::Add {
             slug: "newNewNewNewNewNewNew0",
-            files: &files,
+            files: files.path(),
         },
         now,
     )
@@ -335,13 +336,14 @@ fn site_rebuild_drops_expired_shares() {
 fn deploy_build_keeps_slug_starting_with_dash() {
     let root = tempfile::tempdir().unwrap();
     let slug = "-IKmJ-WLVs_MccgjGriYog";
-    let files = [(PAGE_FILE.to_owned(), b"sealed".to_vec())];
+    let files = tempfile::tempdir().unwrap();
+    fs::write(files.path().join(PAGE_FILE), b"sealed").unwrap();
     write_tree(
         root.path(),
         "https://example.test",
         &Change::Add {
             slug,
-            files: &files,
+            files: files.path(),
         },
         WHEN / 1000,
     )
@@ -452,6 +454,18 @@ fn moment_fixture_in(
     overlapping: bool,
     recorded: bool,
 ) -> super::Result<Draft> {
+    let packets = (0_u64..)
+        .zip([0.875, 0.25, -0.5, -0.875])
+        .filter(|_| recorded)
+        .map(|(sequence, amplitude)| (sequence * 20_000_000, [amplitude; 320]));
+    audio_fixture_in(store, overlapping, packets)
+}
+
+fn audio_fixture_in(
+    store: &std::sync::Arc<crate::meeting::store::MeetingStore>,
+    overlapping: bool,
+    packets: impl IntoIterator<Item = (u64, [f32; 320])>,
+) -> super::Result<Draft> {
     use crate::meeting::store::{TrackCreation, TranscriptRevisionInput, TranscriptSegmentInput};
     use crate::meeting::types::{
         AudioFormat, CapturedPacket, MeetingPlanId, MeetingStoragePlan, PacketDiscontinuityFlags,
@@ -500,7 +514,8 @@ fn moment_fixture_in(
             },
         })
         .map_err(super::store_error)?;
-    if recorded {
+    let mut packets = packets.into_iter().peekable();
+    if packets.peek().is_some() {
         let mut writer = store
             .open_track_writer(
                 session_id,
@@ -514,8 +529,7 @@ fn moment_fixture_in(
                 },
             )
             .map_err(super::store_error)?;
-        for (sequence, amplitude) in (0_u64..).zip([0.875, 0.25, -0.5, -0.875]) {
-            let timestamp = sequence * 20_000_000;
+        for (sequence, (timestamp, pcm)) in (0_u64..).zip(packets) {
             let native_timestamp = i64::try_from(timestamp)
                 .map_err(|_| super::store_error(crate::meeting::store::StoreError::Invalid))?;
             writer
@@ -533,7 +547,7 @@ fn moment_fixture_in(
                         frame_count: 320,
                         discontinuity_flags: PacketDiscontinuityFlags::default(),
                     },
-                    &[amplitude; 320],
+                    &pcm,
                 )
                 .map_err(super::store_error)?;
         }
@@ -592,6 +606,69 @@ fn moment_fixture_in(
     Ok(draft)
 }
 
+#[cfg(target_os = "macos")]
+#[test]
+fn sealed_recording_segments_decode_independently_at_the_original_frame_boundary() {
+    use crate::cloud_sync::crypto::{open_share_payload, SharePayloadContext, SharePayloadDomain};
+    let (directory, store) = store();
+    let tones = [400.0_f32, 1200.0].map(|frequency| {
+        let mut sample = 0.0;
+        [(); 320].map(|()| {
+            let value = (std::f32::consts::TAU * frequency * sample / 16_000.0).sin() * 0.6;
+            sample += 1.0;
+            value
+        })
+    });
+    let draft = audio_fixture_in(
+        &store,
+        false,
+        [44_980_000_000, 45_000_000_000].into_iter().zip(tones),
+    )
+    .unwrap();
+    let id = super::meeting_id(&draft.meeting_id).unwrap();
+    let review = store.review_snapshot(id).unwrap();
+    let key = [33; 32];
+    let slug = "synthetic-segment-test";
+    let manifest = super::audio::segments(&store, &review, |index, total, bytes| {
+        super::seal_file(
+            &key, slug, directory.path(), index, total, SharePayloadDomain::Chunk, bytes,
+        ).map(|_| ())
+    }).unwrap();
+    let timeline = manifest.segments.unwrap();
+    assert_eq!(timeline.sample_rate, 16000);
+    assert_eq!(timeline.parts.iter().map(|part| (part.start_frame, part.frames)).collect::<Vec<_>>(),
+               [(0, 720_000), (720_000, 320)]);
+    for (index, part) in (0_u64..).zip(timeline.parts) {
+        let sealed = fs::read(directory.path().join(format!("audio.{index}.sona"))).unwrap();
+        let audio = open_share_payload(&key, &SharePayloadContext {
+            share_id: slug, index, total: 2, domain: SharePayloadDomain::Chunk,
+        }, &sealed).unwrap();
+        assert_eq!(u64::try_from(audio.len()).unwrap(), part.bytes);
+        let encoded = directory.path().join(format!("verified-{index}.mp4"));
+        let decoded = directory.path().join(format!("verified-{index}.wav"));
+        fs::write(&encoded, audio).unwrap();
+        let converted = std::process::Command::new("/usr/bin/afconvert")
+            .args(["-f", "WAVE", "-d", "LEI16"]).arg(encoded).arg(&decoded)
+            .status().unwrap();
+        assert!(converted.success());
+        let mut wav = hound::WavReader::open(decoded).unwrap();
+        assert_eq!(u64::from(wav.duration()), part.frames);
+        wav.seek(u32::try_from(part.frames - 320).unwrap()).unwrap();
+        let samples = wav.samples::<i16>().collect::<Result<Vec<_>, _>>().unwrap();
+        let energy = |frequency| {
+            let mut phase = 0.0_f32;
+            let mut sum = 0.0_f32;
+            for sample in &samples {
+                sum += f32::from(*sample) * phase.sin();
+                phase += std::f32::consts::TAU * frequency / 16_000.0;
+            }
+            sum.abs()
+        };
+        let (expected, neighbor) = if index == 0 { (400.0, 1200.0) } else { (1200.0, 400.0) };
+        assert!(energy(expected) > 5.0 * energy(neighbor));
+    }
+}
+
 #[test]
 fn sealed_moment_has_only_selected_words_and_exact_preview_samples() {
     use crate::cloud_sync::crypto::{open_share_payload, SharePayloadContext, SharePayloadDomain};
@@ -602,14 +679,14 @@ fn sealed_moment_has_only_selected_words_and_exact_preview_samples() {
     let built = prepared.page_at(chrono::DateTime::UNIX_EPOCH).unwrap();
     let root = [23; 32];
     let slug = "synthetic-moment";
-    let files = super::sealed_files(&root, slug, &built, prepared.audio.as_deref()).unwrap();
-    assert_eq!(
-        files
-            .iter()
-            .map(|(name, _)| name.as_str())
-            .collect::<Vec<_>>(),
-        [PAGE_FILE, "audio.0.sona"]
-    );
+    let mut audio = prepared.audio.as_deref().unwrap();
+    let (files, _) = super::sealed_files(&root, slug, &built, Some(&mut audio)).unwrap();
+    let mut names = fs::read_dir(files.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect::<Vec<_>>();
+    names.sort();
+    assert_eq!(names, ["audio.0.sona", PAGE_FILE]);
     let decrypt = |ciphertext: &[u8], domain| {
         open_share_payload(
             &root,
@@ -623,7 +700,7 @@ fn sealed_moment_has_only_selected_words_and_exact_preview_samples() {
         )
         .unwrap()
     };
-    let json = decrypt(&files[0].1, SharePayloadDomain::Manifest);
+    let json = decrypt(&fs::read(files.path().join(PAGE_FILE)).unwrap(), SharePayloadDomain::Manifest);
     assert!(!String::from_utf8_lossy(&json).contains("OUTSIDE_"));
     let page: super::Page = serde_json::from_slice(&json).unwrap();
     assert_eq!(page.speakers.as_deref().unwrap(), ["Aster", "Clover"]);
@@ -649,7 +726,7 @@ fn sealed_moment_has_only_selected_words_and_exact_preview_samples() {
             && page.action_items.is_none()
             && page.decisions.is_none()
     );
-    let wav = decrypt(&files[1].1, SharePayloadDomain::Chunk);
+    let wav = decrypt(&fs::read(files.path().join("audio.0.sona")).unwrap(), SharePayloadDomain::Chunk);
     assert_eq!(wav, fs::read(preview.audio_path.unwrap()).unwrap());
     let mut reader = hound::WavReader::new(std::io::Cursor::new(wav)).unwrap();
     assert_eq!(reader.spec().sample_rate, 16_000);

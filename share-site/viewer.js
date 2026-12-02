@@ -261,18 +261,47 @@ function isActionItem(value) {
 }
 
 function isAudio(value) {
-  return (
-    exactKeys(value, ["type", "parts", "bytes", "duration_s"]) &&
-    isJsonString(value.type) &&
-    audioType.test(value.type) &&
-    Number.isInteger(value.parts) &&
-    value.parts >= 1 &&
-    value.parts <= MAX_AUDIO_PARTS &&
-    Number.isInteger(value.bytes) &&
-    value.bytes > 0 &&
-    value.bytes <= value.parts * MAX_AUDIO_PART_BYTES &&
-    isSeconds(value.duration_s)
-  );
+  const keys = ["type", "parts", "bytes", "duration_s"];
+  if (
+    !isJsonObject(value) ||
+    !isJsonString(value.type) ||
+    !audioType.test(value.type) ||
+    !Number.isSafeInteger(value.parts) ||
+    value.parts < 1 ||
+    !Number.isSafeInteger(value.bytes) ||
+    value.bytes <= 0 ||
+    !isSeconds(value.duration_s)
+  ) return false;
+  if (exactKeys(value, keys)) {
+    return value.parts <= MAX_AUDIO_PARTS &&
+      value.bytes <= value.parts * MAX_AUDIO_PART_BYTES;
+  }
+  if (!exactKeys(value, [...keys, "segments"]) || value.type !== "audio/mp4") return false;
+  const timeline = value.segments;
+  if (
+    !exactKeys(timeline, ["sample_rate", "parts"]) ||
+    !Number.isSafeInteger(timeline.sample_rate) ||
+    timeline.sample_rate <= 0 ||
+    !Array.isArray(timeline.parts) ||
+    timeline.parts.length !== value.parts
+  ) return false;
+  let end = 0;
+  let bytes = 0;
+  for (const part of timeline.parts) {
+    if (
+      !exactKeys(part, ["start_frame", "frames", "bytes"]) ||
+      part.start_frame !== end ||
+      !Number.isSafeInteger(part.frames) ||
+      part.frames <= 0 ||
+      !Number.isSafeInteger(part.bytes) ||
+      part.bytes <= 0 ||
+      part.bytes > MAX_AUDIO_PART_BYTES
+    ) return false;
+    end += part.frames;
+    bytes += part.bytes;
+    if (!Number.isSafeInteger(end) || bytes > value.bytes) return false;
+  }
+  return bytes === value.bytes && Math.ceil(end / timeline.sample_rate) === value.duration_s;
 }
 
 function isTurn(value, speakerCount) {
@@ -376,6 +405,10 @@ const recording = {
   load: null,
   abort: null,
   url: null,
+  offset: 0,
+  seek: null,
+  duration: null,
+  suspend: null,
 };
 let generation = 0;
 let transcript = null;
@@ -433,8 +466,8 @@ function turnAt(view, seconds) {
 }
 
 function markPlaying() {
-  if (transcript === null || !transcript.timed || !recording.started) return;
-  const index = turnAt(transcript, recording.audio.currentTime);
+  if (transcript === null || !transcript.timed || !recording.started || recording.audio === null) return;
+  const index = turnAt(transcript, recording.offset + recording.audio.currentTime);
   if (index === transcript.active) return;
   const previous = transcript.items[transcript.active];
   if (previous !== undefined) previous.removeAttribute("aria-current");
@@ -445,7 +478,13 @@ function markPlaying() {
 
 function setTimesEnabled(enabled) {
   if (transcript === null || !transcript.timed) return;
-  for (const item of transcript.items) item.firstChild.disabled = !enabled;
+  for (const item of transcript.items) {
+    item.firstChild.disabled = !enabled || outsideRecording(currentPage.transcript[item.firstChild.dataset.index].t);
+  }
+}
+
+function outsideRecording(seconds) {
+  return recording.duration !== null && (seconds < 0 || seconds >= recording.duration);
 }
 
 function copyMoment(index, button) {
@@ -472,6 +511,10 @@ function discardAudio() {
   recording.abort?.abort();
   recording.abort = null;
   recording.load = null;
+  recording.seek = null;
+  recording.duration = null;
+  recording.suspend = null;
+  recording.offset = 0;
   if (recording.audio !== null) recording.audio.pause();
   recording.audio = null;
   if (recording.url !== null) URL.revokeObjectURL(recording.url);
@@ -480,6 +523,10 @@ function discardAudio() {
 }
 
 function playAt(seconds) {
+  if (recording.seek !== null) {
+    recording.seek(seconds, true);
+    return;
+  }
   if (recording.audio === null) {
     pendingMoment = seconds;
     recording.load?.();
@@ -550,12 +597,12 @@ async function applyMoment(seconds) {
   item.scrollIntoView({ block: "center" });
   pendingMoment = seconds;
   if (
-    recording.audio !== null &&
+    recording.seek === null && recording.audio !== null &&
     Number.isFinite(recording.audio.duration)
   ) {
     recording.audio.currentTime = seconds;
     showPlayFrom(seconds);
-  } else if (recording.load !== null) {
+  } else if (recording.load !== null || (recording.seek !== null && !outsideRecording(seconds))) {
     showPlayFrom(seconds);
   }
 }
@@ -569,7 +616,7 @@ function turnItem(page, index, timed) {
     stamp = node("button", "time", time);
     stamp.type = "button";
     stamp.dataset.index = String(index);
-    stamp.disabled = !recording.ready;
+    stamp.disabled = !recording.ready || outsideRecording(turn.t);
     stamp.setAttribute("aria-label", `Play from ${time}`);
   } else {
     stamp = node("span", "time", time);
@@ -788,6 +835,197 @@ async function loadAudio(root, slug, directory, audio, signal) {
   return new Blob(parts, { type: audio.type });
 }
 
+async function loadSegment(place, root, index, total, bytes, signal) {
+  const response = await fetch(new URL(`audio.${index}.sona`, place.directory), { ...fetchOptions, signal });
+  requireValue(response.ok && response.body !== null);
+  const expected = bytes + ENCRYPTED_PAYLOAD_OVERHEAD;
+  const payload = new Uint8Array(expected);
+  const reader = response.body.getReader();
+  let received = 0;
+  let complete = false;
+  try {
+    for (;;) {
+      const chunk = await reader.read();
+      if (chunk.done) break;
+      requireValue(chunk.value.length <= expected - received);
+      payload.set(chunk.value, received);
+      received += chunk.value.length;
+    }
+    requireValue(received === expected);
+    complete = true;
+  } finally {
+    if (!complete) void reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
+  const plaintext = await decryptPayload(root, place.slug, index, total, "chunk", payload);
+  requireValue(plaintext.length === bytes);
+  const blob = new Blob([plaintext], { type: "audio/mp4" });
+  plaintext.fill(0);
+  return blob;
+}
+
+function offerSegmentedRecording(place, key, page) {
+  const timeline = page.audio.segments;
+  const rate = timeline.sample_rate;
+  const last = timeline.parts.at(-1);
+  const frames = last.start_frame + last.frames;
+  const seek = node("input", "recording-position");
+  seek.type = "range";
+  seek.min = "0";
+  seek.max = String((frames - 1) / rate);
+  seek.step = "any";
+  seek.value = "0";
+  seek.setAttribute("aria-label", "Recording position");
+  const time = node("span", "quiet");
+  const button = node("button", "playfrom", "Play recording");
+  button.type = "button";
+  const audio = node("audio");
+  audio.controls = true;
+  audio.preload = "metadata";
+  audio.hidden = true;
+  audio.setAttribute("aria-label", "Recording");
+  const status = node("p", "quiet");
+  status.setAttribute("role", "status");
+  let requested = null;
+  let active = -1;
+  let ready = false;
+  let clipEvents = null;
+  const updatePosition = (seconds) => {
+    seek.value = String(seconds);
+    seek.setAttribute("aria-valuetext", clock(seconds));
+    time.textContent = `${clock(seconds)} / ${clock(frames / rate)}`;
+  };
+  const reset = () => {
+    clipEvents?.abort();
+    ready = false;
+    audio.pause();
+    audio.hidden = true;
+    if (audio.hasAttribute("src")) {
+      audio.removeAttribute("src");
+      audio.load();
+    }
+    if (recording.url !== null) URL.revokeObjectURL(recording.url);
+    recording.url = null;
+  };
+  const offerRetry = () => {
+    reset();
+    active = -1;
+    status.textContent = "";
+    button.hidden = false;
+    button.textContent = "Retry loading recording";
+  };
+  const select = async (seconds, shouldPlay) => {
+    if (currentPage !== page || !isSeconds(seconds) || outsideRecording(seconds)) return;
+    let low = 0;
+    let high = timeline.parts.length;
+    while (low + 1 < high) {
+      const mid = (low + high) >>> 1;
+      if (timeline.parts[mid].start_frame / rate <= seconds) low = mid;
+      else high = mid;
+    }
+    const index = low;
+    const part = timeline.parts[index];
+    const offset = part.start_frame / rate;
+    requested = seconds;
+    updatePosition(seconds);
+    if (active === index && ready) {
+      audio.currentTime = seconds - offset;
+      if (shouldPlay) void audio.play().catch(() => {});
+      return;
+    }
+    recording.abort?.abort();
+    reset();
+    active = index;
+    const abort = new AbortController();
+    recording.abort = abort;
+    const stillCurrent = () => currentPage === page && recording.abort === abort;
+    button.hidden = true;
+    status.textContent = "Loading recording…";
+    let link;
+    try {
+      link = parseFragment(location.hash);
+      requireValue(link.key === key);
+      const blob = await loadSegment(place, link.root, index, timeline.parts.length, part.bytes, abort.signal);
+      if (!stillCurrent() || abort.signal.aborted) return;
+      clipEvents = abort;
+      const eventOptions = { once: true, signal: abort.signal };
+      audio.addEventListener("loadedmetadata", () => {
+        if (!stillCurrent()) return;
+        // AAC presentation duration may be reported at the MP4 movie timescale.
+        if (!Number.isFinite(audio.duration) || Math.abs(audio.duration - part.frames / rate) > 0.001) {
+          recording.abort = null;
+          offerRetry();
+          return;
+        }
+        recording.abort = null;
+        recording.offset = offset;
+        ready = true;
+        audio.currentTime = seconds - offset;
+        audio.hidden = false;
+        status.textContent = "";
+        if (shouldPlay) void audio.play().catch(() => {});
+      }, eventOptions);
+      audio.addEventListener("error", () => {
+        if (currentPage !== page || clipEvents !== abort) return;
+        recording.abort = null;
+        offerRetry();
+      }, eventOptions);
+      recording.url = URL.createObjectURL(blob);
+      audio.src = recording.url;
+    } catch {
+      if (stillCurrent()) {
+        recording.abort = null;
+        offerRetry();
+      }
+    } finally {
+      link?.root.fill(0);
+      if (stillCurrent() && abort.signal.aborted) {
+        recording.abort = null;
+        offerRetry();
+      }
+    }
+  };
+  recording.seek = (seconds, shouldPlay) => { void select(seconds, shouldPlay); };
+  recording.suspend = () => {
+    if (recording.abort !== null) {
+      recording.abort.abort();
+      recording.abort = null;
+      offerRetry();
+    }
+    audio.pause();
+  };
+  recording.duration = frames / rate;
+  recording.audio = audio;
+  recording.ready = true;
+  button.addEventListener("click", () => {
+    const initial = pendingMoment !== null && !outsideRecording(pendingMoment) ? pendingMoment : 0;
+    recording.seek?.(requested ?? initial, true);
+  });
+  seek.addEventListener("input", () => {
+    seek.setAttribute("aria-valuetext", clock(seek.valueAsNumber));
+  });
+  seek.addEventListener("change", () => recording.seek?.(seek.valueAsNumber, !audio.paused));
+  const update = () => {
+    if (!ready) return;
+    updatePosition(recording.offset + audio.currentTime);
+    markPlaying();
+  };
+  audio.addEventListener("timeupdate", update);
+  audio.addEventListener("seeked", update);
+  audio.addEventListener("play", () => {
+    recording.started = true;
+    recording.slot.classList.add("following");
+    update();
+  });
+  audio.addEventListener("ended", () => {
+    if (!ready || active + 1 >= timeline.parts.length) return;
+    const part = timeline.parts[active + 1];
+    recording.seek?.(part.start_frame / rate, true);
+  });
+  updatePosition(0);
+  recording.slot.replaceChildren(button, audio, seek, time, status);
+}
+
 function pageLocation(pathname) {
   const segments = pathname.split("/");
   const last = segments.at(-1);
@@ -899,7 +1137,8 @@ async function openPublished() {
     } finally {
       plaintext.fill(0);
     }
-    if (page.audio !== null) offerRecording(place, key, page);
+    if (page.audio?.segments !== undefined) offerSegmentedRecording(place, key, page);
+    else if (page.audio !== null) offerRecording(place, key, page);
     published = true;
     renderPage(page);
     if (initialMoment !== null) void applyMoment(initialMoment);
@@ -912,6 +1151,7 @@ async function openPublished() {
         return;
       }
       next.root.fill(0);
+      if (recording.seek !== null) recording.suspend?.();
       if (next.key !== key || currentPage === null) {
         location.reload();
         return;
@@ -920,8 +1160,13 @@ async function openPublished() {
       else void applyMoment(next.moment);
     });
     window.addEventListener("pagehide", (event) => {
-      if (!event.persisted) discardAudio();
-    }, { once: true });
+      if (event.persisted) {
+        if (recording.suspend !== null) recording.suspend();
+        else recording.abort?.abort();
+      } else {
+        discardAudio();
+      }
+    });
   } finally {
     root.fill(0);
   }

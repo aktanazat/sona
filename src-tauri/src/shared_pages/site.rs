@@ -112,7 +112,7 @@ pub(crate) fn preview_page(page_json: &str, audio_file_name: Option<&str>) -> St
 pub(crate) enum Change<'a> {
     Add {
         slug: &'a str,
-        files: &'a [(String, Vec<u8>)],
+        files: &'a Path,
     },
     Remove(&'a str),
 }
@@ -175,8 +175,9 @@ pub(crate) fn write_tree(
         let share = root.join(slug);
         fs::create_dir_all(&share)?;
         fs::write(share.join("index.html"), &page)?;
-        for (name, bytes) in *files {
-            fs::write(share.join(name), bytes)?;
+        for entry in fs::read_dir(files)? {
+            let entry = entry?;
+            fs::copy(entry.path(), share.join(entry.file_name()))?;
         }
     }
     Ok(Written {

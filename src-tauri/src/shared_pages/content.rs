@@ -191,6 +191,21 @@ pub struct PageAudio {
     pub parts: u32,
     pub bytes: u64,
     pub duration_s: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub segments: Option<AudioTimeline>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, Type)]
+pub struct AudioTimeline {
+    pub sample_rate: u32,
+    pub parts: Vec<AudioSegment>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, Type)]
+pub struct AudioSegment {
+    pub start_frame: u64,
+    pub frames: u64,
+    pub bytes: u64,
 }
 
 /// The page as it is encrypted and as the preview renders it. Every content

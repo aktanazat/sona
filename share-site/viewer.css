@@ -41,6 +41,8 @@ ul li { margin-top: 4px; }
   background-color: #fff;
 }
 .recording audio { display: block; width: 100%; }
+.recording audio[hidden] { display: none; }
+.recording-position { display: block; width: 100%; margin: 0.45em 0; }
 .recording p { margin: 0; }
 .recording.following {
   position: sticky;

@@ -15,6 +15,7 @@ mod site;
 mod tests;
 
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -30,7 +31,7 @@ use crate::meeting::analytics::MeetingNotesTemplate;
 use crate::meeting::processing;
 use crate::meeting::processing::MeetingProcessingService;
 use crate::meeting::store::{MeetingStore, StoreError};
-use crate::meeting::types::{MeetingPhase, MeetingSessionId};
+use crate::meeting::types::{MeetingPhase, MeetingReviewSnapshot, MeetingSessionId};
 use crate::query::KeptLocal;
 pub(crate) use audio::draft_audio_path;
 pub(crate) use checks::{check_page, people_names};
@@ -197,6 +198,20 @@ pub(crate) fn drafts(paths: &Paths) -> Result<Vec<DraftEntry>> {
         .collect())
 }
 
+pub(crate) fn cached_draft_audio(paths: &Paths, meetings: Meetings<'_>, draft: &Draft) -> Option<PathBuf> {
+    if !draft.include.audio {
+        return None;
+    }
+    let dir = paths.draft_dir(&draft.meeting_id).ok()?;
+    let legacy = audio::draft_audio_path(&dir);
+    if legacy.is_file() {
+        return Some(legacy);
+    }
+    let session = meetings?.session_snapshot(meeting_id(&draft.meeting_id).ok()?).ok()?;
+    let path = audio::generated_audio_path(&dir, session.revision);
+    path.is_file().then_some(path)
+}
+
 /// The draft's exported recording when it includes audio, exporting it from
 /// the meeting the first time. `None` when audio is off.
 pub(crate) fn draft_audio(
@@ -210,9 +225,7 @@ pub(crate) fn draft_audio(
     if !draft.include.audio {
         return Ok(None);
     }
-    let dir = paths.draft_dir(&draft.meeting_id)?;
-    let path = audio::draft_audio_path(&dir);
-    if path.is_file() {
+    if let Some(path) = cached_draft_audio(paths, meetings, draft) {
         return Ok(Some(path));
     }
     let store = meetings
@@ -221,6 +234,8 @@ pub(crate) fn draft_audio(
     let id = meeting_id(&draft.meeting_id)?;
     ensure_shareable(Some(store), id)?;
     let review = store.review_snapshot(id).map_err(|_| audio_unavailable())?;
+    let dir = paths.draft_dir(&draft.meeting_id)?;
+    let path = audio::generated_audio_path(&dir, review.session.revision);
     fs::create_dir_all(&dir).map_err(registry::io_failed)?;
     audio::export(store, &review, &path)?;
     Ok(Some(path))
@@ -464,12 +479,13 @@ pub(crate) fn publish_moment(
     }
     let now = Utc::now();
     let built = prepared.page_at(now)?;
+    let mut audio = prepared.audio.as_deref();
     publish_built(
         paths,
         meetings,
         draft,
         &built,
-        prepared.audio.as_deref(),
+        audio.as_mut().map(|bytes| bytes as &mut dyn Read),
         now,
         Some(prepared.source_revision),
     )
@@ -498,6 +514,53 @@ pub(crate) fn dry_run(built: &BuiltPageView) -> DryRun {
     }
 }
 
+/// The old cache and user-supplied audio have no verified original-mix
+/// revision. Keep their exact bytes rather than transcoding them.
+fn progressive_source<'a>(
+    paths: &Paths,
+    meetings: Meetings<'a>,
+    draft: &Draft,
+    audio_path: Option<&Path>,
+) -> Result<Option<(&'a MeetingStore, MeetingReviewSnapshot)>> {
+    let Some(path) = audio_path.filter(|_| draft.include.audio) else {
+        return Ok(None);
+    };
+    let dir = paths.draft_dir(&draft.meeting_id)?;
+    let revision = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.strip_prefix("recording-"))
+        .and_then(|name| name.strip_suffix(".m4a"))
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|rev| path == audio::generated_audio_path(&dir, *rev));
+    let Some(revision) = revision else {
+        return Ok(None);
+    };
+    let store = meetings.ok_or_else(audio_unavailable)?;
+    let id = meeting_id(&draft.meeting_id)?;
+    ensure_shareable(meetings, id)?;
+    let review = store.review_snapshot(id).map_err(store_error)?;
+    if review.session.revision != revision || review.session.phase.retains_capture_lease() {
+        return Err(audio_unavailable());
+    }
+    Ok(audio::has_segments(&review).then_some((store, review)))
+}
+
+pub(crate) fn dry_run_recording(
+    paths: &Paths,
+    meetings: Meetings<'_>,
+    draft: &Draft,
+    audio_path: Option<&Path>,
+    preview: &BuiltPageView,
+) -> Result<DryRun> {
+    let Some((store, review)) = progressive_source(paths, meetings, draft, audio_path)? else {
+        return Ok(dry_run(preview));
+    };
+    let audio = audio::segments(store, &review, |_, _, _| Ok(()))?;
+    let planned = content::page_from_draft(draft, Some(audio), Utc::now())?;
+    Ok(dry_run(&BuiltPageView(planned)))
+}
+
 /// Seals the page and recording, pushes them as a new share, and returns
 /// the row in `publishing`. The caller then waits with [`settle`].
 pub(crate) fn publish(
@@ -513,9 +576,29 @@ pub(crate) fn publish(
     ensure_shareable(meetings, meeting_id(&draft.meeting_id)?)?;
     paths.require_site()?;
     let now = Utc::now();
-    let audio = match (draft.include.audio, audio_path) {
+    if let Some((store, review)) = progressive_source(paths, meetings, draft, audio_path)? {
+        let slug = base64_url_encode(&random::<16>()?);
+        let root = random::<32>()?;
+        let files = tempfile::tempdir().map_err(registry::io_failed)?;
+        let mut bytes = 0;
+        let description = audio::segments(store, &review, |index, total, part| {
+            bytes += seal_file(&root, &slug, files.path(), index, total, SharePayloadDomain::Chunk, part)?;
+            Ok(())
+        })?;
+        let built = content::page_from_draft(draft, Some(description), now)?;
+        bytes += seal_file(&root, &slug, files.path(), 0, 1, SharePayloadDomain::Manifest, &built.json)?;
+        return publish_staged(
+            paths,
+            meetings,
+            draft,
+            &built,
+            PublishFiles { root, slug, files, bytes, source_revision: Some(review.session.revision) },
+            now,
+        );
+    }
+    let mut audio = match (draft.include.audio, audio_path) {
         (false, _) => None,
-        (true, Some(path)) => Some(audio::read(path, draft.content.duration_s)?),
+        (true, Some(path)) => Some(audio::open(path, draft.content.duration_s)?),
         (true, None) => return Err(audio_unavailable()),
     };
     let built = content::page_from_draft(
@@ -528,32 +611,58 @@ pub(crate) fn publish(
         meetings,
         draft,
         &built,
-        audio.as_ref().map(|(_, bytes)| bytes.as_slice()),
+        audio.as_mut().map(|(_, file)| file as &mut dyn Read),
         now,
         None,
     )
+}
+
+fn seal_file(
+    root: &[u8; 32],
+    slug: &str,
+    dir: &Path,
+    index: u64,
+    total: u64,
+    domain: SharePayloadDomain,
+    data: &[u8],
+) -> Result<u64> {
+    let name = match domain {
+        SharePayloadDomain::Manifest => site::PAGE_FILE.to_owned(),
+        SharePayloadDomain::Chunk => format!("audio.{index}.sona"),
+    };
+    let sealed = seal(root, slug, index, total, domain, data)?;
+    fs::write(dir.join(name), &sealed).map_err(registry::io_failed)?;
+    u64::try_from(sealed.len()).map_err(|_| audio_unavailable())
 }
 
 fn sealed_files(
     root: &[u8; 32],
     slug: &str,
     built: &BuiltPage,
-    audio: Option<&[u8]>,
-) -> Result<Vec<(String, Vec<u8>)>> {
-    let mut files = vec![(
-        site::PAGE_FILE.to_owned(),
-        seal(root, slug, 0, 1, SharePayloadDomain::Manifest, &built.json)?,
-    )];
-    if let (Some(page_audio), Some(bytes)) = (&built.page.audio, audio) {
-        let total = u64::from(page_audio.parts);
-        for (index, part) in (0_u64..).zip(bytes.chunks(audio::PART_BYTES)) {
-            files.push((
-                format!("audio.{index}.sona"),
-                seal(root, slug, index, total, SharePayloadDomain::Chunk, part)?,
-            ));
+    audio: Option<&mut dyn Read>,
+) -> Result<(tempfile::TempDir, u64)> {
+    let dir = tempfile::tempdir().map_err(registry::io_failed)?;
+    let mut written = seal_file(root, slug, dir.path(), 0, 1, SharePayloadDomain::Manifest, &built.json)?;
+    if let (Some(description), Some(audio)) = (&built.page.audio, audio) {
+        let total = u64::from(description.parts);
+        let mut remaining = usize::try_from(description.bytes).map_err(|_| audio_unavailable())?;
+        let mut part = vec![0; remaining.min(audio::PART_BYTES)];
+        for index in 0..total {
+            let bytes = &mut part[..remaining.min(audio::PART_BYTES)];
+            audio.read_exact(bytes).map_err(|_| audio_unavailable())?;
+            written += seal_file(root, slug, dir.path(), index, total, SharePayloadDomain::Chunk, bytes)?;
+            remaining -= bytes.len();
+        }
+        if remaining != 0
+            || !matches!(
+                audio.read_exact(&mut [0]),
+                Err(error) if error.kind() == std::io::ErrorKind::UnexpectedEof
+            )
+        {
+            return Err(audio_unavailable());
         }
     }
-    Ok(files)
+    Ok((dir, written))
 }
 
 fn publish_built(
@@ -561,22 +670,41 @@ fn publish_built(
     meetings: Meetings<'_>,
     draft: &Draft,
     built: &BuiltPage,
-    audio: Option<&[u8]>,
+    audio: Option<&mut dyn Read>,
     now: chrono::DateTime<Utc>,
     source_revision: Option<u64>,
 ) -> Result<ShareRecord> {
     let slug = base64_url_encode(&random::<16>()?);
     let root = random::<32>()?;
-    let mut files = sealed_files(&root, &slug, built, audio)?;
-    let pushed_bytes = files
-        .iter()
-        .map(|(_, bytes)| u64::try_from(bytes.len()).unwrap_or(u64::MAX))
-        .sum();
+    let (files, bytes) = sealed_files(&root, &slug, built, audio)?;
+    publish_staged(
+        paths, meetings, draft, built,
+        PublishFiles { root, slug, files, bytes, source_revision },
+        now,
+    )
+}
+
+struct PublishFiles {
+    root: [u8; 32],
+    slug: String,
+    files: tempfile::TempDir,
+    bytes: u64,
+    source_revision: Option<u64>,
+}
+
+fn publish_staged(
+    paths: &Paths,
+    meetings: Meetings<'_>,
+    draft: &Draft,
+    built: &BuiltPage,
+    staged: PublishFiles,
+    now: chrono::DateTime<Utc>,
+) -> Result<ShareRecord> {
+    let PublishFiles { root, slug, files, bytes: pushed_bytes, source_revision } = staged;
+    let includes_audio = built.page.audio.is_some();
     if let Some(expires_at) = built.expires_at {
-        files.push((
-            site::EXPIRES_FILE.to_owned(),
-            expires_at.timestamp().to_string().into_bytes(),
-        ));
+        fs::write(files.path().join(site::EXPIRES_FILE), expires_at.timestamp().to_string())
+            .map_err(registry::io_failed)?;
     }
     let id = meeting_id(&draft.meeting_id)?;
     let _publication = paths.publication_lock()?;
@@ -620,9 +748,17 @@ fn publish_built(
         &site,
         &Change::Add {
             slug: &slug,
-            files: &files,
+            files: files.path(),
         },
-        || authorize_share(meetings, id, audio.is_some(), source_revision),
+        || {
+            authorize_share(meetings, id, includes_audio, source_revision).map_err(|error| {
+                if draft.moment.is_none() && error.code == Code::MomentChanged {
+                    audio_unavailable()
+                } else {
+                    error
+                }
+            })
+        },
     );
     match pushed {
         Ok(()) => Ok(record),
