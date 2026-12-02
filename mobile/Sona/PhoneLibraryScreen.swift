@@ -14,6 +14,8 @@ struct PhoneLibraryScreen: View {
     @Environment(\.horizontalSizeClass) private var sizeClass
 
     var body: some View {
+        let days = self.days
+        let remoteMeetings = self.remoteMeetings
         LibraryNavigation(split: sizeClass == .regular) {
             List {
                 Section {
@@ -61,7 +63,7 @@ struct PhoneLibraryScreen: View {
                     }
                     .listRowBackground(Theme.surface)
                 }
-                if visible.isEmpty && remoteMeetings.isEmpty {
+                if days.isEmpty && remoteMeetings.isEmpty {
                     Section {
                         VStack(spacing: 4) {
                             Text("library.empty")
@@ -307,8 +309,9 @@ struct PhoneLibraryScreen: View {
     private var days: [DayRun] {
         let calendar = Calendar.current
         var runs: [DayRun] = []
-        for note in visible {
-            if let last = runs.last, calendar.isDate(last.first.date, inSameDayAs: note.date) {
+        for note in library.notes where (filter == nil || note.kind == filter) &&
+            (search.isEmpty || note.title.localizedStandardContains(search) || note.text.localizedStandardContains(search)) {
+            if let last = runs.last?.first.date, calendar.isDate(last, inSameDayAs: note.date) {
                 runs[runs.count - 1].rest.append(note)
             } else {
                 runs.append(DayRun(first: note))
@@ -317,16 +320,12 @@ struct PhoneLibraryScreen: View {
         return runs
     }
 
-    private var visible: [PhoneNote] {
-        library.notes.filter {
-            (filter == nil || $0.kind == filter) &&
-                (search.isEmpty || $0.title.localizedStandardContains(search) || $0.text.localizedStandardContains(search))
-        }
-    }
     private var remoteMeetings: [PhoneMeeting] {
         guard filter == nil || filter == .meeting else { return [] }
-        return (model.board?.meetings ?? []).filter {
-            search.isEmpty || $0.session.title.localizedStandardContains(search) ||
+        let meetings = model.board?.meetings ?? []
+        guard !search.isEmpty else { return meetings }
+        return meetings.filter {
+            $0.session.title.localizedStandardContains(search) ||
                 $0.savedNotes.localizedStandardContains(search) || $0.transcript.localizedStandardContains(search) ||
                 $0.originalTranscript.localizedStandardContains(search) ||
                 ($0.user_notes?.body.localizedStandardContains(search) ?? false) ||
