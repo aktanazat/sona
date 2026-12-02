@@ -128,6 +128,7 @@ impl MeetingStore {
                 "audio_purged",
                 None,
             )?;
+            self.revoke_audio_read_pages();
         }
         let staged = {
             let mut statement = transaction.prepare(
@@ -159,11 +160,19 @@ pub(super) fn require_retained_audio_in(
     connection: &Connection,
     session_id: MeetingSessionId,
 ) -> Result<(), StoreError> {
-    let session = session_row(connection, session_id)?;
-    if session.transcript_purged_at_utc_ms.is_some() {
+    let (transcript_purged, audio_purged, phase): (bool, bool, String) = connection
+        .query_row(
+            "SELECT transcript_purged_at_utc_ms IS NOT NULL, audio_purged_at_utc_ms IS NOT NULL, phase
+             FROM meeting_sessions WHERE id = ?1",
+            params![id(session_id)],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .optional()?
+        .ok_or(StoreError::NotFound)?;
+    if transcript_purged {
         return Err(StoreError::TranscriptDeleted);
     }
-    if session.audio_purged_at_utc_ms.is_some() {
+    if audio_purged || phase_from_db(&phase)? == MeetingPhase::Deleting {
         return Err(StoreError::NotFound);
     }
     Ok(())

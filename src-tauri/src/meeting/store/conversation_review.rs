@@ -1,6 +1,6 @@
 use super::{
     decode_json, decrypt_durable_record, from_i64, id, parse_uuid, session_row, to_i64,
-    track_snapshots, utc_now_ms, DurableRecordDescriptor, DurableTrackRecord, MeetingStore,
+    to_sql_error, utc_now_ms, DurableRecordDescriptor, DurableTrackRecord, MeetingStore,
     StoreError,
 };
 use crate::meeting::context::ConversationLocation;
@@ -17,6 +17,16 @@ const SAMPLE_RATE: u32 = 16_000;
 const NS_PER_SECOND: u64 = 1_000_000_000;
 const SURROUNDING_NS: u64 = 4 * NS_PER_SECOND;
 const CLIP_NS: u64 = 45 * NS_PER_SECOND;
+const CLIP_OVERLAPS: &str = "SELECT source_sequence, source_epoch, start_offset_ns, duration_ns,
+        frame_count, record_offset_bytes, record_bytes
+     FROM meeting_track_records INDEXED BY meeting_records_track_start_idx
+     WHERE track_id = ?1 AND start_offset_ns IS NOT NULL
+       AND start_offset_ns >= ?2 - COALESCE((
+           SELECT MAX(duration_ns) FROM meeting_track_records
+           WHERE track_id = ?1 AND start_offset_ns IS NOT NULL
+       ), 0)
+       AND start_offset_ns < ?3 AND start_offset_ns + duration_ns > ?2
+     ORDER BY source_sequence";
 /// Two saved places this close are the same place.
 pub(super) const SAME_PLACE_METERS: f64 = 100.0;
 
@@ -34,11 +44,25 @@ impl MeetingStore {
         let (track_id, contribution_start, contribution_end, tracks) = {
             let connection = self.connection()?;
             super::audio_retention::require_retained_audio_in(&connection, session_id)?;
-            let session = session_row(&connection, session_id)?;
-            if session.phase == MeetingPhase::Deleting {
-                return Err(StoreError::NotFound);
-            }
-            let tracks = track_snapshots(&connection, session_id)?;
+            let mut statement = connection.prepare_cached(
+                "SELECT t.track_id, t.last_offset_ns
+                 FROM meeting_source_tracks AS t WHERE session_id = ?1
+                   AND EXISTS (SELECT 1 FROM meeting_track_records r WHERE r.track_id = t.track_id)
+                 ORDER BY source_kind",
+            )?;
+            let tracks = statement
+                .query_map([id(session_id)], |row| {
+                    let uuid = parse_uuid(&row.get::<_, String>(0)?).map_err(to_sql_error)?;
+                    let last_offset = row.get::<_, Option<i64>>(1)?;
+                    Ok((
+                        SourceTrackId::from_uuid(uuid),
+                        last_offset
+                            .map(from_i64)
+                            .transpose()
+                            .map_err(to_sql_error)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
             if let Some(segment_id) = segment_id {
                 let source = connection.query_row(
                     "SELECT segment.track_id, segment.start_offset_ns, segment.end_offset_ns
@@ -64,8 +88,7 @@ impl MeetingStore {
         let earliest = contribution_start.saturating_sub(SURROUNDING_NS);
         let latest = tracks
             .iter()
-            .filter(|track| track.durable_record_count > 0)
-            .filter_map(|track| track.last_offset_ns)
+            .filter_map(|(_, last_offset_ns)| *last_offset_ns)
             .max()
             .ok_or(StoreError::NotFound)?;
         let through = match end_offset_ns {
@@ -88,58 +111,29 @@ impl MeetingStore {
         let mut mixed = vec![0_f32; frames];
         let mut coverage = vec![0_u16; frames];
         let mut contribution_present = false;
-        for track in tracks
-            .into_iter()
-            .filter(|track| track.durable_record_count > 0)
-        {
+        let bounds = (to_i64(start)?, to_i64(end)?);
+        for (recording_track, _) in tracks {
             let descriptors = {
                 let connection = self.connection()?;
                 super::audio_retention::require_retained_audio_in(&connection, session_id)?;
-                let mut query = connection.prepare(
-                    "SELECT source_sequence, source_epoch, start_offset_ns, duration_ns,
-                            frame_count, record_offset_bytes, record_bytes
-                     FROM meeting_track_records WHERE track_id = ?1
-                       AND start_offset_ns < ?3 AND start_offset_ns + duration_ns > ?2
-                     ORDER BY source_sequence",
+                // Use the actual longest committed record in the same statement
+                // as the seek. Timestamp resets can reorder starts, and records
+                // are not fixed length; still apply the exact overlap predicate.
+                let mut query = connection.prepare_cached(CLIP_OVERLAPS)?;
+                let rows = query.query_map(
+                    params![id(recording_track), bounds.0, bounds.1],
+                    DurableRecordDescriptor::from_row,
                 )?;
-                let rows = query
-                    .query_map(
-                        params![id(track.track_id), to_i64(start)?, to_i64(end)?],
-                        |row| {
-                            Ok((
-                                row.get::<_, i64>(0)?,
-                                row.get::<_, i64>(1)?,
-                                row.get::<_, i64>(2)?,
-                                row.get::<_, i64>(3)?,
-                                row.get::<_, i64>(4)?,
-                                row.get::<_, i64>(5)?,
-                                row.get::<_, i64>(6)?,
-                            ))
-                        },
-                    )?
-                    .collect::<Result<Vec<_>, _>>()?;
-                rows.into_iter()
-                    .map(|row| {
-                        Ok(DurableRecordDescriptor {
-                            sequence: from_i64(row.0)?,
-                            epoch: from_i64(row.1)?,
-                            start_offset_ns: from_i64(row.2)?,
-                            duration_ns: from_i64(row.3)?,
-                            frame_count: u32::try_from(row.4).map_err(|_| StoreError::Corrupt)?,
-                            record_offset: from_i64(row.5)?,
-                            record_bytes: from_i64(row.6)?,
-                        })
-                    })
-                    .collect::<Result<Vec<_>, StoreError>>()?
+                rows.collect::<Result<Vec<_>, _>>()?
             };
             if descriptors.is_empty() {
                 continue;
             }
-            let key = self.track_key(session_id, track.track_id)?;
-            let mut file = File::open(self.track_files(session_id, track.track_id).records)?;
+            let key = self.track_key(session_id, recording_track)?;
+            let mut file = File::open(self.track_files(session_id, recording_track).records)?;
             for descriptor in descriptors {
-                let record = decrypt_durable_record(&mut file, &key, track.track_id, descriptor)?;
-                if Some(track.track_id) == track_id
+                let record = decrypt_durable_record(&mut file, &key, recording_track, descriptor)?;
+                if Some(recording_track) == track_id
                     && record.start_offset_ns < contribution_end
                     && record.start_offset_ns.saturating_add(record.duration_ns)
                         > contribution_start

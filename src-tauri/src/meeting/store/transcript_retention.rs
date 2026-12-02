@@ -224,6 +224,7 @@ impl MeetingStore {
                 "transcript_purged",
                 None,
             )?;
+            self.revoke_audio_read_pages();
         } else if !pending {
             return Ok(None);
         }

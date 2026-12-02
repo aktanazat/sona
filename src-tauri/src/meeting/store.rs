@@ -137,6 +137,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use uuid::Uuid;
 use zeroize::Zeroizing;
@@ -148,6 +149,8 @@ const RECORD_HEADER_BYTES: usize = 92;
 const INDEX_PLAINTEXT_BYTES: usize = 48;
 const INDEX_RECORD_BYTES: usize = 76;
 const MISSING_OFFSET: u64 = u64::MAX;
+// Bound metadata held while the visitor does I/O or transcription work.
+const DURABLE_DESCRIPTOR_PAGE_SIZE: usize = 128;
 
 /// How soon after a gap ends another of its kind must start to read as the
 /// same loss. A lane coming out of a stall refuses and takes packets in turn
@@ -1721,6 +1724,13 @@ static MIGRATIONS: &[M] = &[
     ),
     // Deleting a saved prompt checks its run log, which grows with every run.
     M::up("CREATE INDEX saved_prompt_runs_prompt_idx ON saved_prompt_runs(prompt_id);"),
+    M::up(include_str!("store/trend_metrics.sql")),
+    M::up(
+        "CREATE INDEX meeting_records_track_start_idx ON meeting_track_records(track_id, start_offset_ns)
+            WHERE start_offset_ns IS NOT NULL;
+         CREATE INDEX meeting_records_track_duration_idx ON meeting_track_records(track_id, duration_ns DESC)
+            WHERE start_offset_ns IS NOT NULL;",
+    ),
 ];
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum StoreError {
@@ -2165,8 +2175,69 @@ impl MeetingTrendValues {
     }
 }
 
-fn meeting_trend_value(value: i64) -> Result<u64, StoreError> {
-    u64::try_from(value).map_err(|_| StoreError::Corrupt)
+#[derive(Default)]
+struct SessionTrendMetrics {
+    audio: CachedTrendMetric,
+    segments: CachedTrendMetric,
+    actions: CachedTrendMetric,
+    visited: bool,
+}
+
+#[derive(Default)]
+struct CachedTrendMetric(Option<(i64, u64)>);
+
+impl CachedTrendMetric {
+    fn at(
+        &mut self,
+        generation: i64,
+        calculate: impl FnOnce() -> Result<u64, StoreError>,
+    ) -> Result<u64, StoreError> {
+        if let Some((cached_generation, value)) = self.0 {
+            if cached_generation == generation {
+                return Ok(value);
+            }
+        }
+        let value = calculate()?;
+        self.0 = Some((generation, value));
+        Ok(value)
+    }
+}
+
+fn verified_captured_duration_ns(
+    connection: &Connection,
+    session_id: &str,
+) -> Result<u64, StoreError> {
+    let mut statement = connection.prepare_cached(
+        "SELECT records.start_offset_ns, records.start_offset_ns + records.duration_ns
+         FROM meeting_source_tracks AS tracks
+         JOIN meeting_track_records AS records ON records.track_id = tracks.track_id
+         WHERE tracks.session_id = ?1 AND records.start_offset_ns IS NOT NULL
+           AND records.duration_ns > 0
+         ORDER BY records.start_offset_ns",
+    )?;
+    let mut intervals = statement.query([session_id])?;
+    let mut total = 0_u64;
+    let mut merged: Option<(i64, i64)> = None;
+    while let Some(row) = intervals.next()? {
+        let start = row.get(0)?;
+        let end = row.get(1)?;
+        if let Some((merged_start, merged_end)) = &mut merged {
+            if start <= *merged_end {
+                *merged_end = (*merged_end).max(end);
+                continue;
+            }
+            total = total
+                .checked_add(merged_end.abs_diff(*merged_start))
+                .ok_or(StoreError::Corrupt)?;
+        }
+        merged = Some((start, end));
+    }
+    if let Some((start, end)) = merged {
+        total = total
+            .checked_add(end.abs_diff(start))
+            .ok_or(StoreError::Corrupt)?;
+    }
+    Ok(total)
 }
 
 /// How a meeting came to carry its calendar event.
@@ -2300,6 +2371,10 @@ pub struct MeetingStore {
     /// The reads that scan every meeting run here, beside the writer, so a
     /// long one never holds up a track worker's commit on `connection`.
     reader: Mutex<Connection>,
+    trend_metrics: Mutex<HashMap<i64, SessionTrendMetrics>>,
+    // A destructive write revokes any unread descriptors from a page already
+    // outside the DB guard. Publication and page reads share `connection`.
+    audio_read_epoch: AtomicU64,
     master_key: Arc<MeetingStorageKey>,
     /// Told of every source-health verdict once it is on disk. The verdicts
     /// are written from the track workers, which have no way to reach the
@@ -2395,6 +2470,8 @@ impl MeetingStore {
             database_path,
             connection: Mutex::new(connection),
             reader: Mutex::new(reader),
+            trend_metrics: Mutex::default(),
+            audio_read_epoch: AtomicU64::default(),
             master_key: Arc::new(master_key),
             health_listener: OnceLock::new(),
             user_name_source: OnceLock::new(),
@@ -4938,239 +5015,84 @@ impl MeetingStore {
         request: DashboardTrendRequest,
         now: DateTime<Local>,
     ) -> Result<MeetingTrendProjection, StoreError> {
-        let mut connection = self.reader()?;
-        Self::trend_projection_with_connection_at(&mut connection, request, now)
-    }
-
-    fn trend_projection_with_connection_at(
-        connection: &mut Connection,
-        request: DashboardTrendRequest,
-        now: DateTime<Local>,
-    ) -> Result<MeetingTrendProjection, StoreError> {
         let calendar =
             LocalCalendarRange::at(now, request.range).map_err(|_| StoreError::Invalid)?;
-        let rows = {
+        let mut metrics = self
+            .trend_metrics
+            .lock()
+            .map_err(|_| StoreError::Unavailable)?;
+        let mut daily_values = HashMap::<_, MeetingTrendValues>::new();
+        let mut all_time_values = MeetingTrendValues::default();
+        {
+            let mut connection = self.reader()?;
             let transaction =
                 connection.transaction_with_behavior(TransactionBehavior::Deferred)?;
-            let mut statement = transaction.prepare(
-                "WITH retained_sessions AS (
-                    SELECT id, revision, created_at_utc_ms, current_transcript_revision_id
-                     FROM meeting_sessions
-                     WHERE phase != 'deleting'
-                 ),
-                 durable_intervals AS (
-                    SELECT
-                        tracks.session_id,
-                        tracks.track_id,
-                        records.source_sequence,
-                        records.start_offset_ns,
-                        records.start_offset_ns + records.duration_ns AS end_offset_ns
-                     FROM meeting_source_tracks AS tracks
-                     JOIN retained_sessions AS sessions ON sessions.id = tracks.session_id
-                     JOIN meeting_track_records AS records ON records.track_id = tracks.track_id
-                     WHERE records.start_offset_ns IS NOT NULL
-                       AND records.duration_ns > 0
-                 ),
-                 ordered_intervals AS (
-                    SELECT
-                        session_id,
-                        track_id,
-                        source_sequence,
-                        start_offset_ns,
-                        end_offset_ns,
-                        MAX(end_offset_ns) OVER (
-                            PARTITION BY session_id
-                            ORDER BY start_offset_ns, end_offset_ns, track_id, source_sequence
-                            ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
-                        ) AS previous_end_offset_ns
-                     FROM durable_intervals
-                 ),
-                 interval_groups AS (
-                    SELECT
-                        session_id,
-                        start_offset_ns,
-                        end_offset_ns,
-                        SUM(
-                            CASE
-                                WHEN previous_end_offset_ns IS NULL
-                                  OR start_offset_ns > previous_end_offset_ns
-                                THEN 1
-                                ELSE 0
-                            END
-                        ) OVER (
-                            PARTITION BY session_id
-                            ORDER BY start_offset_ns, end_offset_ns, track_id, source_sequence
-                            ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW
-                        ) AS interval_group
-                     FROM ordered_intervals
-                 ),
-                 merged_intervals AS (
-                    SELECT
-                        session_id,
-                        interval_group,
-                        MIN(start_offset_ns) AS start_offset_ns,
-                        MAX(end_offset_ns) AS end_offset_ns
-                     FROM interval_groups
-                     GROUP BY session_id, interval_group
-                 ),
-                 verified_duration_by_session AS (
-                    SELECT
-                        session_id,
-                        COALESCE(SUM(end_offset_ns - start_offset_ns), 0)
-                            AS verified_captured_duration_ns
-                     FROM merged_intervals
-                     GROUP BY session_id
-                 ),
-                 segments_by_session AS (
-                    SELECT
-                        sessions.id AS session_id,
-                        COUNT(segments.segment_id) AS transcript_segments
-                     FROM retained_sessions AS sessions
-                     LEFT JOIN meeting_transcript_segments AS segments
-                       ON segments.transcript_revision_id = sessions.current_transcript_revision_id
-                      AND COALESCE((SELECT e.removed
-                                    FROM meeting_segment_edits AS e
-                                    WHERE e.segment_id = segments.segment_id
-                                    ORDER BY e.edit_sequence DESC LIMIT 1), 0) = 0
-                     GROUP BY sessions.id
-                 ),
-                 actions_by_session AS (
-                    SELECT
-                        sessions.id AS session_id,
-                        COALESCE(
-                            SUM(
-                                COALESCE(
-                                    json_array_length(
-                                        artifacts.content_json,
-                                        '$.action_items'
-                                    ),
-                                    0
-                                )
-                            ),
-                            0
-                        ) AS generated_action_items
-                     FROM retained_sessions AS sessions
-                     LEFT JOIN meeting_artifact_revisions AS artifacts
-                       ON artifacts.session_id = sessions.id
-                      AND artifacts.transcript_revision_id =
-                          sessions.current_transcript_revision_id
-                      AND artifacts.input_revision = sessions.revision
-                      AND artifacts.state = 'current'
-                     GROUP BY sessions.id
-                 ),
-                 session_metrics AS (
-                    SELECT
-                        sessions.created_at_utc_ms,
-                        date(
-                            sessions.created_at_utc_ms / 1000,
-                            'unixepoch',
-                            'localtime'
-                        ) AS local_date,
-                        COALESCE(
-                            duration.verified_captured_duration_ns,
-                            0
-                        ) AS verified_captured_duration_ns,
-                        COALESCE(segments.transcript_segments, 0) AS transcript_segments,
-                        COALESCE(actions.generated_action_items, 0) AS generated_action_items
-                     FROM retained_sessions AS sessions
-                     LEFT JOIN verified_duration_by_session AS duration
-                       ON duration.session_id = sessions.id
-                     LEFT JOIN segments_by_session AS segments
-                       ON segments.session_id = sessions.id
-                     LEFT JOIN actions_by_session AS actions
-                       ON actions.session_id = sessions.id
-                 ),
-                 range_days AS (
-                    SELECT
-                        local_date,
-                        COUNT(*) AS meetings,
-                        COALESCE(SUM(verified_captured_duration_ns), 0)
-                            AS verified_captured_duration_ns,
-                        COALESCE(SUM(transcript_segments), 0) AS transcript_segments,
-                        COALESCE(SUM(generated_action_items), 0) AS generated_action_items
-                     FROM session_metrics
-                     WHERE created_at_utc_ms >= ?1 AND created_at_utc_ms < ?2
-                     GROUP BY local_date
-                 ),
-                 all_time AS (
-                    SELECT
-                        COUNT(*) AS meetings,
-                        COALESCE(SUM(verified_captured_duration_ns), 0)
-                            AS verified_captured_duration_ns,
-                        COALESCE(SUM(transcript_segments), 0) AS transcript_segments,
-                        COALESCE(SUM(generated_action_items), 0) AS generated_action_items
-                     FROM session_metrics
-                 )
-                 SELECT
-                    'range_day' AS projection,
-                    local_date,
-                    meetings,
-                    verified_captured_duration_ns,
-                    transcript_segments,
-                    generated_action_items
-                 FROM range_days
-                 UNION ALL
-                 SELECT
-                    'all_time' AS projection,
-                    NULL AS local_date,
-                    meetings,
-                    verified_captured_duration_ns,
-                    transcript_segments,
-                    generated_action_items
-                 FROM all_time",
+            let mut sessions = transaction.prepare_cached(
+                "SELECT g.incarnation, s.id, s.revision, s.current_transcript_revision_id,
+                        s.created_at_utc_ms, g.audio, g.segments, g.actions
+                 FROM meeting_sessions s JOIN meeting_trend_generations g ON g.session_id = s.id
+                 WHERE s.phase != 'deleting'",
             )?;
-            let rows = statement.query_map(
-                params![calendar.start_utc_ms(), calendar.end_exclusive_utc_ms()],
-                |row| {
-                    Ok((
-                        row.get::<_, String>("projection")?,
-                        row.get::<_, Option<String>>("local_date")?,
-                        row.get::<_, i64>("meetings")?,
-                        row.get::<_, i64>("verified_captured_duration_ns")?,
-                        row.get::<_, i64>("transcript_segments")?,
-                        row.get::<_, i64>("generated_action_items")?,
-                    ))
-                },
-            )?;
-            let collected = rows.collect::<std::result::Result<Vec<_>, _>>()?;
-            drop(statement);
-            transaction.commit()?;
-            collected
-        };
-
-        let mut daily_values = HashMap::<String, MeetingTrendValues>::new();
-        let mut all_time_values = MeetingTrendValues::default();
-        for row in rows {
-            let (
-                projection,
-                local_date,
-                meetings,
-                verified_captured_duration_ns,
-                transcript_segments,
-                generated_action_items,
-            ) = row;
-            let values = MeetingTrendValues {
-                meetings: meeting_trend_value(meetings)?,
-                verified_captured_duration_ns: meeting_trend_value(verified_captured_duration_ns)?,
-                transcript_segments: meeting_trend_value(transcript_segments)?,
-                generated_action_items: meeting_trend_value(generated_action_items)?,
-            };
-            match projection.as_str() {
-                "range_day" => {
-                    let local_date = local_date.ok_or(StoreError::Corrupt)?;
-                    daily_values.entry(local_date).or_default().add(values)?;
+            let mut sessions = sessions.query([])?;
+            while let Some(row) = sessions.next()? {
+                let cached = metrics.entry(row.get(0)?).or_default();
+                cached.visited = true;
+                let session_id = || row.get_ref(1)?.as_str().map_err(|_| StoreError::Corrupt);
+                let transcript_id = || {
+                    row.get_ref(3)?
+                        .as_str_or_null()
+                        .map_err(|_| StoreError::Corrupt)
+                };
+                let values = MeetingTrendValues {
+                    meetings: 1,
+                    verified_captured_duration_ns: cached.audio.at(row.get(5)?, || {
+                        verified_captured_duration_ns(&transaction, session_id()?)
+                    })?,
+                    transcript_segments: cached.segments.at(row.get(6)?, || {
+                        let mut statement = transaction.prepare_cached(
+                            "SELECT COUNT(*) FROM meeting_transcript_segments s
+                             WHERE s.transcript_revision_id = ?1
+                               AND COALESCE((SELECT e.removed FROM meeting_segment_edits e
+                                   WHERE e.segment_id = s.segment_id
+                                   ORDER BY e.edit_sequence DESC LIMIT 1), 0) = 0",
+                        )?;
+                        let count = statement.query_row([transcript_id()?], |row| row.get(0))?;
+                        from_i64(count)
+                    })?,
+                    generated_action_items: cached.actions.at(row.get(7)?, || {
+                        let mut statement = transaction.prepare_cached(
+                            "SELECT COALESCE(SUM(json_array_length(content_json, '$.action_items')), 0)
+                             FROM meeting_artifact_revisions
+                             WHERE session_id = ?1 AND transcript_revision_id = ?2
+                               AND input_revision = ?3 AND state = 'current'",
+                        )?;
+                        let count = statement.query_row(
+                            params![session_id()?, transcript_id()?, row.get::<_, i64>(2)?],
+                            |row| row.get(0),
+                        )?;
+                        from_i64(count)
+                    })?,
+                };
+                all_time_values.add(values)?;
+                let created_at_utc_ms = row.get(4)?;
+                if (calendar.start_utc_ms()..calendar.end_exclusive_utc_ms())
+                    .contains(&created_at_utc_ms)
+                {
+                    let date = DateTime::from_timestamp_millis(created_at_utc_ms)
+                        .ok_or(StoreError::Corrupt)?
+                        .with_timezone(&Local)
+                        .date_naive();
+                    daily_values.entry(date).or_default().add(values)?;
                 }
-                "all_time" => all_time_values.add(values)?,
-                _ => return Err(StoreError::Corrupt),
             }
         }
+        metrics.retain(|_, cached| std::mem::take(&mut cached.visited));
+        drop(metrics);
 
         let mut range_values = MeetingTrendValues::default();
         let mut points = Vec::with_capacity(request.range.days());
         for date in calendar.local_dates().map_err(|_| StoreError::Invalid)? {
-            let values = daily_values
-                .remove(&date.format("%F").to_string())
-                .unwrap_or_default();
+            let values = daily_values.remove(&date).unwrap_or_default();
             range_values.add(values)?;
             let totals = values.totals();
             points.push(MeetingTrendPoint {
@@ -6893,6 +6815,7 @@ impl MeetingStore {
             vec![id(job_id)],
         );
         insert_operation_receipt(&transaction, &receipt, now)?;
+        self.revoke_audio_read_pages();
         transaction.commit()?;
         Ok((receipt, job_id))
     }
@@ -7150,7 +7073,9 @@ impl MeetingStore {
             )?;
         }
         if let Some(purged_at) = audio_purged_at_utc_ms {
-            self.connection()?.execute(
+            let connection = self.connection()?;
+            self.revoke_audio_read_pages();
+            connection.execute(
                 "UPDATE meeting_sessions SET audio_purged_at_utc_ms = ?2, audio_purge_pending = 1
                  WHERE id = ?1",
                 params![id(session_id), purged_at],
@@ -7661,50 +7586,46 @@ impl MeetingStore {
         let files = self.track_files(session_id, track_id);
         let key = self.track_key(session_id, track_id)?;
         let mut file = File::open(&files.records)?;
-        let mut after_sequence = after_sequence;
-
-        loop {
-            let descriptor = {
+        let mut after_sequence = after_sequence.map(to_i64).transpose()?.unwrap_or(-1);
+        let track_id_text = id(track_id);
+        let mut page = Vec::new();
+        'pages: loop {
+            let epoch = {
                 let connection = self.connection()?;
-                connection
-                    .query_row(
-                        "SELECT source_sequence, source_epoch, start_offset_ns, duration_ns,
-                                frame_count, record_offset_bytes, record_bytes
-                         FROM meeting_track_records
-                         WHERE track_id = ?1 AND source_sequence > ?2
-                         ORDER BY source_sequence LIMIT 1",
-                        params![
-                            id(track_id),
-                            after_sequence.map(to_i64).transpose()?.unwrap_or(-1_i64),
-                        ],
-                        |row| {
-                            Ok(DurableRecordDescriptor {
-                                sequence: from_i64(row.get(0)?).map_err(to_sql_error)?,
-                                epoch: from_i64(row.get(1)?).map_err(to_sql_error)?,
-                                start_offset_ns: row
-                                    .get::<_, Option<i64>>(2)?
-                                    .map(from_i64)
-                                    .transpose()
-                                    .map_err(to_sql_error)?
-                                    .ok_or_else(|| to_sql_error(StoreError::Corrupt))?,
-                                duration_ns: from_i64(row.get(3)?).map_err(to_sql_error)?,
-                                frame_count: u32::try_from(row.get::<_, i64>(4)?)
-                                    .map_err(|_| to_sql_error(StoreError::Corrupt))?,
-                                record_offset: from_i64(row.get(5)?).map_err(to_sql_error)?,
-                                record_bytes: from_i64(row.get(6)?).map_err(to_sql_error)?,
-                            })
-                        },
-                    )
-                    .optional()?
+                audio_retention::require_retained_audio_in(&connection, session_id)?;
+                let mut statement = connection.prepare_cached(
+                    "SELECT source_sequence, source_epoch, start_offset_ns, duration_ns,
+                            frame_count, record_offset_bytes, record_bytes
+                     FROM meeting_track_records
+                     WHERE track_id = ?1 AND source_sequence > ?2
+                     ORDER BY source_sequence LIMIT ?3",
+                )?;
+                page.extend(statement.query_map(
+                    params![track_id_text, after_sequence, DURABLE_DESCRIPTOR_PAGE_SIZE],
+                    DurableRecordDescriptor::from_row,
+                )?);
+                self.audio_read_epoch.load(Ordering::Acquire)
             };
-            let Some(descriptor) = descriptor else {
+            if page.is_empty() {
                 break;
-            };
-            let record = decrypt_durable_record(&mut file, &key, track_id, descriptor)?;
-            after_sequence = Some(record.sequence);
-            visitor(record)?;
+            }
+            for descriptor in page.drain(..) {
+                if self.audio_read_epoch.load(Ordering::Acquire) != epoch {
+                    continue 'pages;
+                }
+                let record = decrypt_durable_record(&mut file, &key, track_id, descriptor?)?;
+                if self.audio_read_epoch.load(Ordering::Acquire) != epoch {
+                    continue 'pages;
+                }
+                after_sequence = to_i64(record.sequence)?;
+                visitor(record)?;
+            }
         }
         Ok(())
+    }
+
+    fn revoke_audio_read_pages(&self) {
+        self.audio_read_epoch.fetch_add(1, Ordering::Release);
     }
 
     fn track_files(&self, session_id: MeetingSessionId, track_id: SourceTrackId) -> TrackFiles {
@@ -7850,19 +7771,19 @@ impl MeetingStore {
                 insert_durable_record(&transaction, track_id, record)?;
             }
         }
-        transaction.execute(
+        let last_sequence = repaired
+            .records
+            .last()
+            .map(|record| to_i64(record.sequence))
+            .transpose()?
+            .unwrap_or(-1);
+        let deleted = transaction.execute(
             "DELETE FROM meeting_track_records WHERE track_id = ?1 AND source_sequence > ?2",
-            params![
-                id(track_id),
-                to_i64(
-                    repaired
-                        .records
-                        .last()
-                        .map(|record| record.sequence)
-                        .unwrap_or(0)
-                )?
-            ],
+            params![id(track_id), last_sequence],
         )?;
+        if deleted > 0 {
+            self.revoke_audio_read_pages();
+        }
         transaction.commit()?;
         Ok(())
     }
@@ -8238,6 +8159,22 @@ struct DurableRecordDescriptor {
     frame_count: u32,
     record_offset: u64,
     record_bytes: u64,
+}
+
+impl DurableRecordDescriptor {
+    fn from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Self> {
+        let nonnegative = |i| from_i64(row.get(i)?).map_err(to_sql_error);
+        Ok(Self {
+            sequence: nonnegative(0)?,
+            epoch: nonnegative(1)?,
+            start_offset_ns: nonnegative(2)?,
+            duration_ns: nonnegative(3)?,
+            frame_count: u32::try_from(row.get::<_, i64>(4)?)
+                .map_err(|_| to_sql_error(StoreError::Corrupt))?,
+            record_offset: nonnegative(5)?,
+            record_bytes: nonnegative(6)?,
+        })
+    }
 }
 
 struct RepairResult {
@@ -12869,15 +12806,9 @@ mod tests {
             DashboardTrendRange::Days180,
         ] {
             let request = DashboardTrendRequest { range };
-            let trend = {
-                let mut connection = store.connection().expect("store connection");
-                MeetingStore::trend_projection_with_connection_at(
-                    &mut connection,
-                    request,
-                    now.clone(),
-                )
-                .expect("empty meeting trend")
-            };
+            let trend = store
+                .trend_projection_at(request, now.clone())
+                .expect("empty meeting trend");
 
             let MeetingTrendProjection::Available {
                 range: returned_range,
@@ -12948,10 +12879,9 @@ mod tests {
         assert_eq!(filtered.len(), 1);
         assert_eq!(filtered[0].citation.session_id, captured);
 
-        let mut connection = store.connection().expect("store connection");
-        let trend =
-            MeetingStore::trend_projection_with_connection_at(&mut connection, request, now)
-                .expect("meeting trend");
+        let trend = store
+            .trend_projection_at(request, now)
+            .expect("meeting trend");
 
         let MeetingTrendProjection::Available {
             range,
@@ -12990,7 +12920,9 @@ mod tests {
         let request = DashboardTrendRequest {
             range: DashboardTrendRange::Days7,
         };
-        let now = Local::now();
+        let now = DateTime::parse_from_rfc3339("2025-03-11T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Local);
         let calendar =
             LocalCalendarRange::at(now.clone(), request.range).expect("local calendar range");
 
@@ -13011,10 +12943,9 @@ mod tests {
         );
         let _after_range = trend_session(&store, calendar.end_exclusive_utc_ms());
 
-        let mut connection = store.connection().expect("store connection");
-        let trend =
-            MeetingStore::trend_projection_with_connection_at(&mut connection, request, now)
-                .expect("meeting trend");
+        let trend = store
+            .trend_projection_at(request, now)
+            .expect("meeting trend");
 
         let MeetingTrendProjection::Available {
             range_total,
@@ -13036,6 +12967,187 @@ mod tests {
         assert_eq!(
             points.last().map(|point| point.local_date.clone()),
             Some(calendar.end_local_date())
+        );
+    }
+
+    #[test]
+    fn meeting_trend_refreshes_warm_turns_and_actions_without_rescanning_audio() {
+        use std::sync::atomic::AtomicUsize;
+
+        let (_directory, store) = store();
+        let now = DateTime::parse_from_rfc3339("2025-03-11T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Local);
+        let captured = trend_session(&store, now.timestamp_millis());
+        seed_trend_metrics(&store, captured);
+        store
+            .connection()
+            .unwrap()
+            .execute(
+                "INSERT INTO meeting_track_records
+             SELECT track_id, n, 0, n * 1000000, 1000000, 1, 0, 1, 1
+             FROM meeting_source_tracks,
+                  (WITH RECURSIVE numbers(n) AS (
+                       VALUES (1) UNION ALL SELECT n + 1 FROM numbers WHERE n < 1200
+                   ) SELECT n FROM numbers)
+             WHERE session_id = ?1 AND source_kind = 'microphone'",
+                [id(captured)],
+            )
+            .unwrap();
+        let count = Arc::new(AtomicUsize::new(0));
+        let ticks = Arc::clone(&count);
+        store.reader().unwrap().progress_handler(
+            1,
+            Some(move || {
+                ticks.fetch_add(1, Ordering::Relaxed);
+                false
+            }),
+        );
+        let sample = || {
+            count.store(0, Ordering::Relaxed);
+            let result = store
+                .trend_projection_at(
+                    DashboardTrendRequest {
+                        range: DashboardTrendRange::Days7,
+                    },
+                    now,
+                )
+                .unwrap();
+            (result, count.load(Ordering::Relaxed))
+        };
+        let (cold, cold_steps) = sample();
+        let (warm, warm_steps) = sample();
+        assert_eq!(warm, cold);
+        {
+            let connection = store.connection().unwrap();
+            connection.execute(
+                "INSERT INTO meeting_segment_edits
+                 SELECT e.segment_id, 1, 'restored words', 0, 2
+                 FROM meeting_segment_edits e JOIN meeting_transcript_segments t
+                   ON t.segment_id = e.segment_id
+                 JOIN meeting_sessions s ON s.current_transcript_revision_id = t.transcript_revision_id
+                 WHERE s.id = ?1 AND e.removed = 1",
+                [id(captured)],
+            ).unwrap();
+            connection.execute(
+                "UPDATE meeting_artifact_revisions SET content_json = ?1
+                 WHERE session_id = ?2 AND state = 'current'
+                   AND (transcript_revision_id, input_revision) = (
+                       SELECT current_transcript_revision_id, revision FROM meeting_sessions WHERE id = ?2
+                   )",
+                params![encode_json(&trend_artifacts(4)).unwrap(), id(captured)],
+            ).unwrap();
+        }
+        let (edited, edited_steps) = sample();
+        let MeetingTrendProjection::Available {
+            points,
+            all_time,
+            range_total,
+            ..
+        } = edited
+        else {
+            panic!("expected the edited projection");
+        };
+        assert_eq!(
+            all_time,
+            MeetingTrendTotals {
+                meetings: 1,
+                verified_captured_duration_ms: 3000,
+                transcript_segments: 3,
+                generated_action_items: 4,
+            }
+        );
+        assert_eq!(range_total, all_time);
+        assert_eq!(points.last().unwrap().transcript_segments, 3);
+        println!("meeting trend SQLite VM steps: cold={cold_steps}, warm={warm_steps}, edited={edited_steps}");
+        assert!(warm_steps * 10 < cold_steps && edited_steps * 10 < cold_steps);
+    }
+
+    #[test]
+    fn meeting_trend_updates_warm_duration_on_checkpoint_and_recovery_tail_removal() {
+        let (_directory, store) = store();
+        let (session_id, track_id, mut storage) = microphone_track(
+            &store,
+            TimestampBridge {
+                native_anchor_value: 0,
+                native_timescale: 1_000_000_000,
+                host_monotonic_anchor_ns: 0,
+                session_offset_ns: 0,
+            },
+        );
+        storage.checkpoint_interval_ms = 1000;
+        let duration_ms = || {
+            let MeetingTrendProjection::Available { all_time, .. } = store
+                .trend_projection(DashboardTrendRequest {
+                    range: DashboardTrendRange::Days7,
+                })
+                .unwrap()
+            else {
+                panic!("expected all-time capture duration");
+            };
+            all_time.verified_captured_duration_ms
+        };
+        assert_eq!(duration_ms(), 0);
+        let mut writer = store
+            .open_track_writer(session_id, track_id, storage)
+            .unwrap();
+        let samples = vec![0.25; TEST_PACKET_FRAMES as usize];
+        for sequence in 0..3 {
+            writer
+                .accept(captured_packet(track_id, sequence, None), &samples)
+                .unwrap();
+        }
+        assert_eq!(duration_ms(), 0, "uncommitted records are not verified");
+        writer.seal().unwrap();
+        assert_eq!(duration_ms(), 31, "sum nanoseconds before rounding");
+        let records = OpenOptions::new()
+            .write(true)
+            .open(store.track_files(session_id, track_id).records)
+            .unwrap();
+        records.set_len(0).unwrap();
+        drop(records);
+        store.recover_interrupted().unwrap();
+        assert_eq!(duration_ms(), 0);
+    }
+
+    #[test]
+    fn meeting_trend_drops_tombstones_and_rebuilds_a_reused_session_id() {
+        let (_directory, store) = store();
+        let session_id = trend_session(&store, 1);
+        seed_trend_metrics(&store, session_id);
+        let totals = || {
+            let MeetingTrendProjection::Available { all_time, .. } = store
+                .trend_projection(DashboardTrendRequest {
+                    range: DashboardTrendRange::Days7,
+                })
+                .unwrap()
+            else {
+                panic!("expected all-time totals");
+            };
+            all_time
+        };
+        assert_eq!(totals().transcript_segments, 2);
+        let revision = store.session_snapshot(session_id).unwrap().revision;
+        let (_, job_id) = store
+            .reserve_deletion(
+                MeetingOperationId::new(),
+                3,
+                session_id,
+                revision,
+                DeletionCause::Discard,
+            )
+            .unwrap();
+        assert_eq!(totals().meetings, 0);
+        store.finish_deletion(job_id).unwrap();
+        review_ready_session(&store, session_id);
+        assert_eq!(
+            totals(),
+            MeetingTrendTotals {
+                meetings: 1,
+                verified_captured_duration_ms: 0,
+                transcript_segments: 0,
+                generated_action_items: 0,
+            }
         );
     }
 
@@ -13191,6 +13303,143 @@ mod tests {
             vec![1],
             "a mark reads what arrived after it and pays for nothing before it"
         );
+    }
+
+    #[test]
+    fn durable_descriptor_pages_visit_sparse_sequences_committed_during_the_visit() {
+        let (_directory, store) = store();
+        let (session_id, track_id, mut storage) = microphone_track(
+            &store,
+            TimestampBridge {
+                native_anchor_value: 0,
+                native_timescale: 1_000_000_000,
+                host_monotonic_anchor_ns: 0,
+                session_offset_ns: 0,
+            },
+        );
+        storage.checkpoint_interval_ms = 60_000;
+        let mut writer = store
+            .open_track_writer(session_id, track_id, storage)
+            .unwrap();
+        let samples = vec![0.25; TEST_PACKET_FRAMES as usize];
+        let end = u64::try_from(DURABLE_DESCRIPTOR_PAGE_SIZE * 2 + 7).unwrap() * 2;
+        for sequence in (0..end).step_by(2) {
+            writer
+                .accept(captured_packet(track_id, sequence, None), &samples)
+                .unwrap();
+        }
+        writer.checkpoint().unwrap();
+
+        let mut visited = Vec::new();
+        store
+            .visit_durable_track_records(session_id, track_id, Some(9), |record| {
+                assert_eq!(record.samples, samples);
+                if visited.is_empty() {
+                    writer.accept(captured_packet(track_id, end, None), &samples)?;
+                    writer.checkpoint()?;
+                }
+                visited.push(record.sequence);
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(visited, (10..=end).step_by(2).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn durable_record_visit_does_not_deliver_prefetched_audio_after_discard() {
+        let (_directory, store) = store();
+        let (session_id, track_id, storage) = microphone_track(
+            &store,
+            TimestampBridge {
+                native_anchor_value: 0,
+                native_timescale: 1_000_000_000,
+                host_monotonic_anchor_ns: 0,
+                session_offset_ns: 0,
+            },
+        );
+        let mut writer = store
+            .open_track_writer(session_id, track_id, storage)
+            .unwrap();
+        let samples = vec![0.25; TEST_PACKET_FRAMES as usize];
+        for sequence in 0..3 {
+            writer
+                .accept(captured_packet(track_id, sequence, None), &samples)
+                .unwrap();
+        }
+        writer.seal().unwrap();
+        let revision = store.session_snapshot(session_id).unwrap().revision;
+        let mut seen = Vec::new();
+        let result = store.visit_durable_track_records(session_id, track_id, None, |record| {
+            seen.push(record.sequence);
+            if record.sequence == 0 {
+                store.reserve_deletion(
+                    MeetingOperationId::new(),
+                    3,
+                    session_id,
+                    revision,
+                    DeletionCause::Discard,
+                )?;
+            }
+            Ok(())
+        });
+        assert_eq!(result, Err(StoreError::NotFound));
+        assert_eq!(seen, [0]);
+    }
+
+    #[test]
+    fn conversation_audio_seek_mixes_old_long_packets_and_out_of_order_overlaps() {
+        use base64::Engine;
+
+        let (_directory, store) = store();
+        let (session_id, track_id, mut storage) = microphone_track(
+            &store,
+            TimestampBridge {
+                native_anchor_value: 0,
+                native_timescale: 1_000_000_000,
+                host_monotonic_anchor_ns: 0,
+                session_offset_ns: 0,
+            },
+        );
+        storage.record_max_payload_bytes = 16_384;
+        let mut writer = store
+            .open_track_writer(session_id, track_id, storage)
+            .unwrap();
+        for (sequence, (start_ms, duration_ms, value)) in [
+            (100, 20, 0.75),
+            (190, 5, 0.75),
+            (80, 80, 0.25),
+            (150, 20, 0.5),
+            (190, 20, 0.5),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut packet = captured_packet(track_id, sequence as u64, Some(start_ms * 1_000_000));
+            packet.frame_count = duration_ms * 48;
+            let samples = vec![value; packet.frame_count as usize];
+            writer.accept(packet, &samples).unwrap();
+        }
+        writer.seal().unwrap();
+
+        let clip = store
+            .conversation_audio_clip(session_id, None, Some(120_000_000), Some(190_000_000))
+            .unwrap();
+        let wav = base64::engine::general_purpose::STANDARD
+            .decode(clip.wav_base64)
+            .unwrap();
+        assert_eq!(
+            (clip.start_offset_ns, clip.end_offset_ns),
+            (120_000_000, 190_000_000)
+        );
+        let pcm: Vec<_> = wav[44..]
+            .chunks_exact(2)
+            .map(|bytes| i16::from_le_bytes(bytes.try_into().unwrap()))
+            .collect();
+        let expected: Vec<_> = [(480, 8191), (160, 12287), (160, 16383), (320, 0)]
+            .into_iter()
+            .flat_map(|(length, value)| std::iter::repeat_n(value, length))
+            .collect();
+        assert_eq!(pcm, expected);
     }
 
     const CORPUS_READ: &str = "corpus read";
