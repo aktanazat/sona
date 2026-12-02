@@ -11,7 +11,7 @@ use crate::audio_toolkit::{
 };
 use crate::managers::audio::AudioRecordingManager;
 use crate::managers::model::{EngineType, ModelManager};
-use crate::modes::{AsrPlan, CaptureClock};
+use crate::modes::{elapsed_ms, AsrPlan, CaptureClock, CaptureTimingReceipt};
 #[cfg(feature = "cloud-realtime")]
 use crate::modes::{CloudRunPlan, CloudSttProvider};
 use crate::settings::{
@@ -172,11 +172,9 @@ pub struct StreamPhaseEvent {
     pub kind: Option<StreamWorkKind>,
 }
 
-/// Commands sent to the streaming worker thread. Audio frames and the finalize
-/// request travel the same channel so FIFO ordering guarantees every fed frame
-/// is processed before finalize runs.
+/// Audio is drained before finalization; cancellation can discard queued audio.
 enum StreamCmd {
-    Feed(Vec<f32>),
+    Feed(PreviewPacket),
     Finalize(mpsc::Sender<Option<FinalizedStreamText>>),
     Cancel,
 }
@@ -201,14 +199,35 @@ impl From<StreamControl> for StreamCmd {
     }
 }
 
+struct PreviewPacket {
+    samples: Vec<f32>,
+    recycle: mpsc::SyncSender<Vec<f32>>,
+}
+
+impl std::ops::Deref for PreviewPacket {
+    type Target = [f32];
+
+    fn deref(&self) -> &[f32] {
+        &self.samples
+    }
+}
+
+impl Drop for PreviewPacket {
+    fn drop(&mut self) {
+        let _ = self.recycle.try_send(std::mem::take(&mut self.samples));
+    }
+}
+
 struct StreamRoute {
-    audio_tx: mpsc::SyncSender<Vec<f32>>,
+    audio_tx: mpsc::SyncSender<PreviewPacket>,
+    recycle_tx: mpsc::SyncSender<Vec<f32>>,
+    recycled: mpsc::Receiver<Vec<f32>>,
     control_tx: mpsc::Sender<StreamControl>,
     claim: Arc<WorkerClaim>,
 }
 
 struct StreamLanes {
-    audio_rx: mpsc::Receiver<Vec<f32>>,
+    audio_rx: mpsc::Receiver<PreviewPacket>,
     control_rx: mpsc::Receiver<StreamControl>,
     pending_finalize: Option<mpsc::Sender<Option<FinalizedStreamText>>>,
     claim: Arc<WorkerClaim>,
@@ -402,6 +421,8 @@ impl StreamRouter {
 
     fn open(&self) -> StreamLanes {
         let (audio_tx, audio_rx) = mpsc::sync_channel(STREAM_PREVIEW_QUEUE_CAPACITY);
+        // One decoder can hold a packet while the bounded lane holds the rest.
+        let (recycle_tx, recycled) = mpsc::sync_channel(STREAM_PREVIEW_QUEUE_CAPACITY + 1);
         let (control_tx, control_rx) = mpsc::channel();
         let claim = Arc::new(WorkerClaim::new());
         *self
@@ -409,6 +430,8 @@ impl StreamRouter {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(StreamRoute {
             audio_tx,
+            recycle_tx,
+            recycled,
             control_tx,
             claim: Arc::clone(&claim),
         });
@@ -540,7 +563,16 @@ impl StreamRouter {
             if !self.accepting_audio.load(Ordering::Acquire) {
                 break;
             }
-            match route.audio_tx.try_send(chunk.to_vec()) {
+            let mut samples = route
+                .recycled
+                .try_recv()
+                .unwrap_or_else(|_| Vec::with_capacity(STREAM_PREVIEW_FRAME_SAMPLES));
+            samples.clear();
+            samples.extend_from_slice(chunk);
+            match route.audio_tx.try_send(PreviewPacket {
+                samples,
+                recycle: route.recycle_tx.clone(),
+            }) {
                 Ok(()) => {}
                 Err(mpsc::TrySendError::Full(_)) => {
                     self.disable_preview("decoder backlog reached the two-second limit");
@@ -2617,7 +2649,36 @@ impl TranscriptionManager {
         audio: &[f32],
         speech: SpeechEvidence,
         switches: &DecodeSwitches,
+        diagnosis: Option<&mut DecodeDiagnosis>,
+    ) -> Result<BatchDecode> {
+        self.decode_observed(asr, audio, speech, switches, diagnosis, None)
+    }
+
+    pub(crate) fn transcribe_capture(
+        &self,
+        asr: &AsrPlan,
+        audio: &[f32],
+        speech: SpeechEvidence,
+        timing: &mut CaptureTimingReceipt,
+    ) -> Result<BatchDecode> {
+        self.decode_observed(
+            asr,
+            audio,
+            speech,
+            &DecodeSwitches::default(),
+            None,
+            Some(timing),
+        )
+    }
+
+    fn decode_observed(
+        &self,
+        asr: &AsrPlan,
+        audio: &[f32],
+        speech: SpeechEvidence,
+        switches: &DecodeSwitches,
         mut diagnosis: Option<&mut DecodeDiagnosis>,
+        mut timing: Option<&mut CaptureTimingReceipt>,
     ) -> Result<BatchDecode> {
         #[cfg(debug_assertions)]
         if std::env::var("SONA_FORCE_TRANSCRIPTION_FAILURE").is_ok() {
@@ -2646,12 +2707,21 @@ impl TranscriptionManager {
         // The native engine has one owner. Wait without holding the loading
         // mutex, then retain the lease across a load and the complete engine
         // call so imports and dictation make forward progress in FIFO order.
+        let wait = timing.as_ref().map(|_| Instant::now());
         let engine_lease = self.wait_for_load_then_lock_engine_lease();
+        if let (Some(timing), Some(start)) = (timing.as_deref_mut(), wait) {
+            timing.engine_wait_ms = elapsed_ms(start, Instant::now());
+        }
         let active_model = asr.model_id.clone();
         let build = EngineBuild::for_plan(asr);
         let model_is_ready = self.lock_engine().serves(&build);
         if !model_is_ready {
-            self.load_model_for_plan_while_leased(asr)?;
+            let start = timing.as_ref().map(|_| Instant::now());
+            let loaded = self.load_model_for_plan_while_leased(asr);
+            if let (Some(timing), Some(start)) = (timing.as_deref_mut(), start) {
+                timing.model_load_ms = elapsed_ms(start, Instant::now());
+            }
+            loaded?;
         }
         let validated_language =
             effective_language_for_plan(asr, self.model_manager.as_ref(), &active_model);
@@ -2723,6 +2793,7 @@ impl TranscriptionManager {
                 diagnosis.no_speech_check = FilterOutcome::NotApplied("this engine has none");
             }
 
+            let decode_start = timing.as_ref().map(|_| Instant::now());
             let transcribe_result = catch_unwind(AssertUnwindSafe(|| -> Result<String> {
                 let restricted_language = restricted_language_for_audio(
                     &mut engine,
@@ -2759,9 +2830,8 @@ impl TranscriptionManager {
                                     whisper_prompt_fits(&model, prompt)
                                 })
                                 .map(|mut prompt| {
-                                    prompt.first_entry = prompt
-                                        .first_entry
-                                        .saturating_sub(asr.meeting_words.len());
+                                    prompt.first_entry =
+                                        prompt.first_entry.saturating_sub(asr.meeting_words.len());
                                     prompt
                                 })
                             })
@@ -2981,6 +3051,9 @@ impl TranscriptionManager {
                     }
                 }
             }));
+            if let (Some(timing), Some(start)) = (timing, decode_start) {
+                timing.local_decode_ms = elapsed_ms(start, Instant::now());
+            }
 
             let text = match transcribe_result {
                 Ok(inner_result) => {
@@ -5373,7 +5446,10 @@ mod tests {
         let mut lanes = lanes_rx
             .try_recv()
             .expect("first speech started local stream");
-        let onset: Vec<f32> = lanes.audio_rx.try_iter().flatten().collect();
+        let mut onset = Vec::new();
+        for packet in lanes.audio_rx.try_iter() {
+            onset.extend_from_slice(&packet);
+        }
         assert_eq!(onset, expected[..7_680]);
 
         router.feed(&packets[1]);
@@ -5386,7 +5462,7 @@ mod tests {
         let StreamCmd::Feed(continuation) = lanes.recv().expect("live continuation") else {
             panic!("finalize overtook live continuation");
         };
-        assert_eq!(continuation, expected[7_680..]);
+        assert_eq!(&*continuation, &expected[7_680..]);
         assert!(matches!(
             lanes.recv().expect("finalize after live audio"),
             StreamCmd::Finalize(_)
@@ -5414,7 +5490,7 @@ mod tests {
         let mut frames = Vec::new();
         loop {
             match lanes.recv().expect("audio before finalize") {
-                StreamCmd::Feed(pcm) => frames.push(pcm),
+                StreamCmd::Feed(pcm) => frames.push(pcm.to_vec()),
                 StreamCmd::Finalize(_) => break,
                 StreamCmd::Cancel => panic!("stream unexpectedly cancelled"),
             }
@@ -5474,13 +5550,16 @@ mod tests {
         router.feed(&audio);
 
         assert!(router.preview_degraded());
-        let queued: Vec<f32> = lanes.audio_rx.try_iter().flatten().collect();
+        let mut queued = Vec::new();
+        for packet in lanes.audio_rx.try_iter() {
+            queued.extend_from_slice(&packet);
+        }
         let capacity_samples = STREAM_PREVIEW_QUEUE_CAPACITY * STREAM_PREVIEW_FRAME_SAMPLES;
         assert_eq!(queued, audio[..capacity_samples]);
         assert!(queued.len() <= STREAM_PREVIEW_QUEUE_SAMPLES);
 
         router.feed(&[0.75; STREAM_PREVIEW_FRAME_SAMPLES]);
-        assert_eq!(lanes.audio_rx.try_recv(), Err(mpsc::TryRecvError::Empty));
+        assert!(matches!(lanes.audio_rx.try_recv(), Err(mpsc::TryRecvError::Empty)));
     }
 
     /// A stream worker waits behind any other engine owner, such as a long

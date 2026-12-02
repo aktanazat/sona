@@ -562,10 +562,10 @@ fn create_audio_recorder(
             VAD_STREAMING_HANGOVER_FRAMES,
         )
         .with_selected_channel(selected_channel)
-        .with_level_callback({
+        .with_level_callback(utils::level_meter_enabled, {
             let app_handle = app_handle.clone();
             move |levels| {
-                utils::emit_levels(&app_handle, &levels);
+                utils::emit_levels(&app_handle, levels);
             }
         })
         .with_audio_callback({

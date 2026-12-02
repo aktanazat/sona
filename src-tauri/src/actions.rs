@@ -641,6 +641,7 @@ fn transcribe_frozen_run(
     run: &RunPlan,
     samples: &[f32],
     speech: SpeechEvidence,
+    timing: &mut CaptureTimingReceipt,
 ) -> anyhow::Result<FrozenTranscript> {
     if let Some(cloud) = run.cloud() {
         let finalization = manager.finalize_cloud_stream();
@@ -653,12 +654,12 @@ fn transcribe_frozen_run(
             manager.emit_stream_engine(StreamEngine::LocalFallback);
         }
         resolve_cloud_finalization(run, cloud, finalization, samples, |fallback, audio| {
-            manager.transcribe_with_evidence(fallback, audio, speech)
+            manager.transcribe_capture(fallback, audio, speech, timing)
         })
     } else {
         let decode =
             select_final_transcription(manager.finalize_stream(run.asr()), samples, |audio| {
-                manager.transcribe_with_evidence(run.asr(), audio, speech)
+                manager.transcribe_capture(run.asr(), audio, speech, timing)
             })?;
         Ok(FrozenTranscript::Final {
             text: decode.text,
@@ -677,13 +678,14 @@ fn transcribe_frozen_run(
     run: &RunPlan,
     samples: &[f32],
     speech: SpeechEvidence,
+    timing: &mut CaptureTimingReceipt,
 ) -> anyhow::Result<FrozenTranscript> {
     if run.cloud().is_some() {
         Ok(FrozenTranscript::HeldCloudUnavailable)
     } else {
         let decode =
             select_final_transcription(manager.finalize_stream(run.asr()), samples, |audio| {
-                manager.transcribe_with_evidence(run.asr(), audio, speech)
+                manager.transcribe_capture(run.asr(), audio, speech, timing)
             })?;
         Ok(FrozenTranscript::Final {
             text: decode.text,
@@ -1804,6 +1806,38 @@ async fn rollback_cancelled_no_speech_history(
     }
 }
 
+async fn finish_capture<W: Future, P: Future>(
+    writer: W,
+    prepare: P,
+    local_only: bool,
+) -> (W::Output, P::Output) {
+    if local_only {
+        tokio::join!(writer, prepare)
+    } else {
+        // A command may publish a conversation. A remote rewrite may send words.
+        // Do neither while a cancelled recording could still be in the writer.
+        (writer.await, prepare.await)
+    }
+}
+
+fn write_capture_recording(path: &std::path::Path, samples: &[f32]) -> (bool, Option<u64>) {
+    let started = Instant::now();
+    let saved = match crate::audio_toolkit::save_wav_file(path, samples) {
+        Ok(()) => match crate::audio_toolkit::verify_wav_file(path, samples.len()) {
+            Ok(()) => true,
+            Err(error) => {
+                error!("WAV verification failed: {error}");
+                false
+            }
+        },
+        Err(error) => {
+            error!("Failed to save WAV file: {error}");
+            false
+        }
+    };
+    (saved, elapsed_ms(started, Instant::now()))
+}
+
 /// Persist VAD-rejected microphone audio without sending it to an ASR engine.
 /// A silent recording can still be useful evidence when the user checks their
 /// input device, so History retains the verified WAV and an explicit receipt.
@@ -1814,7 +1848,7 @@ async fn persist_no_speech_capture(
     run: &RunPlan,
     samples: Vec<f32>,
     level: InputLevel,
-    timing: CaptureTimingReceipt,
+    mut timing: CaptureTimingReceipt,
 ) -> NoSpeechPersistence {
     let sample_count = samples.len();
     let duration_ms = duration_ms(sample_count);
@@ -1823,27 +1857,13 @@ async fn persist_no_speech_capture(
     let wav_saved = if samples.is_empty() {
         false
     } else {
-        let completed_pcm = share_completed_pcm(samples);
-        let wav_path_for_write = wav_path.clone();
-        let wav_path_for_verify = wav_path.clone();
-        let samples_for_wav = Arc::clone(&completed_pcm);
-        match tauri::async_runtime::spawn_blocking(move || {
-            crate::audio_toolkit::save_wav_file(&wav_path_for_write, samples_for_wav.as_slice())
-        })
-        .await
+        let path = wav_path.clone();
+        match tauri::async_runtime::spawn_blocking(move || write_capture_recording(&path, &samples))
+            .await
         {
-            Ok(Ok(())) => {
-                match crate::audio_toolkit::verify_wav_file(&wav_path_for_verify, sample_count) {
-                    Ok(()) => true,
-                    Err(error) => {
-                        error!("No-speech WAV verification failed: {error}");
-                        false
-                    }
-                }
-            }
-            Ok(Err(error)) => {
-                error!("Failed to save no-speech WAV: {error}");
-                false
+            Ok((saved, elapsed)) => {
+                timing.recording_write_and_verify_ms = elapsed;
+                saved
             }
             Err(error) => {
                 error!("No-speech WAV task panicked: {error}");
@@ -2538,10 +2558,7 @@ impl TranscribeAction {
                         let wav_path_for_verify = wav_path.clone();
                         let samples_for_wav = Arc::clone(&completed_pcm);
                         let wav_handle = tauri::async_runtime::spawn_blocking(move || {
-                            crate::audio_toolkit::save_wav_file(
-                                &wav_path,
-                                samples_for_wav.as_slice(),
-                            )
+                            write_capture_recording(&wav_path, samples_for_wav.as_slice())
                         });
 
                         // Transcribe concurrently with WAV save. If a live stream was
@@ -2552,33 +2569,77 @@ impl TranscribeAction {
                             (true, false) => SpeechEvidence::Undetected,
                             (false, _) => SpeechEvidence::Unknown,
                         };
-                        let transcription_result =
-                            transcribe_frozen_run(&tm, &run, completed_pcm.as_slice(), speech);
+                        let transcription_result = transcribe_frozen_run(
+                            &tm,
+                            &run,
+                            completed_pcm.as_slice(),
+                            speech,
+                            &mut timing,
+                        );
                         if matches!(&transcription_result, Ok(FrozenTranscript::Final { .. })) {
                             timing.stop_to_final_recognition_ms =
                                 elapsed_ms(stop_time, Instant::now());
                         }
 
-                        // Await WAV save and verify
-                        let wav_saved = match wav_handle.await {
-                            Ok(Ok(())) => {
-                                match crate::audio_toolkit::verify_wav_file(
-                                    &wav_path_for_verify,
-                                    sample_count,
-                                ) {
-                                    Ok(()) => true,
-                                    Err(e) => {
-                                        error!("WAV verification failed: {}", e);
-                                        false
+                        let local_only = run.command().is_none()
+                            && (!run.post_process_requested()
+                                || run.prompt().llm.as_ref().is_none_or(|llm| {
+                                    llm.provider.id == LOCAL_CLEANUP_PROVIDER_ID
+                                }));
+                        let (written, prepared) = finish_capture(
+                            wav_handle,
+                            async {
+                                match &transcription_result {
+                                    Ok(FrozenTranscript::Final {
+                                        text,
+                                        spoken_send,
+                                        model_produced_text,
+                                        ..
+                                    }) if capture_verdict(speech, *model_produced_text)
+                                        == CaptureVerdict::Transcribed
+                                        && !rm.was_cancelled_since(cancel_generation) =>
+                                    {
+                                        if *spoken_send && text.is_empty() {
+                                            Some((
+                                                ProcessedTranscription {
+                                                    final_text: String::new(),
+                                                    post_processed_text: None,
+                                                    rewrite: RewriteOutcome::NotRequested,
+                                                },
+                                                None,
+                                            ))
+                                        } else {
+                                            if post_process {
+                                                if use_streaming_overlay {
+                                                    tm.emit_stream_working(
+                                                        StreamWorkKind::Polishing,
+                                                    );
+                                                } else {
+                                                    show_processing_overlay(&ah);
+                                                }
+                                            }
+                                            complete_unless_cancelled(
+                                                process_transcription_output_with_timing(
+                                                    &ah, text, &run,
+                                                ),
+                                                || rm.was_cancelled_since(cancel_generation),
+                                            )
+                                            .await
+                                        }
                                     }
+                                    _ => None,
                                 }
+                            },
+                            local_only,
+                        )
+                        .await;
+                        let wav_saved = match written {
+                            Ok((saved, elapsed)) => {
+                                timing.recording_write_and_verify_ms = elapsed;
+                                saved
                             }
-                            Ok(Err(e)) => {
-                                error!("Failed to save WAV file: {}", e);
-                                false
-                            }
-                            Err(e) => {
-                                error!("WAV save task panicked: {}", e);
+                            Err(error) => {
+                                error!("WAV save task panicked: {error}");
                                 false
                             }
                         };
@@ -2686,44 +2747,10 @@ impl TranscribeAction {
                                         return;
                                     }
                                 }
-                                let submit_only = spoken_send && transcription.is_empty();
-                                if post_process && !submit_only {
-                                    if use_streaming_overlay {
-                                        tm.emit_stream_working(StreamWorkKind::Polishing);
-                                    } else {
-                                        show_processing_overlay(&ah);
-                                    }
-                                }
-                                let processed = if submit_only {
-                                    ProcessedTranscription {
-                                        final_text: String::new(),
-                                        post_processed_text: None,
-                                        rewrite: RewriteOutcome::NotRequested,
-                                    }
-                                } else {
-                                    let Some((processed, cleanup_ms)) = complete_unless_cancelled(
-                                        process_transcription_output_with_timing(
-                                            &ah,
-                                            &transcription,
-                                            &run,
-                                        ),
-                                        || rm.was_cancelled_since(cancel_generation),
-                                    )
-                                    .await
-                                    else {
-                                        debug!(
-                                            "Transcription operation cancelled during output handling"
-                                        );
-                                        return;
-                                    };
-                                    timing.cleanup_attempt_ms = cleanup_ms;
-                                    processed
-                                };
-
-                                if rm.was_cancelled_since(cancel_generation) {
-                                    debug!("Transcription operation cancelled before paste");
+                                let Some((processed, cleanup_ms)) = prepared else {
                                     return;
-                                }
+                                };
+                                timing.cleanup_attempt_ms = cleanup_ms;
 
                                 let history_entry = PendingHistoryEntry::from_run(
                                     file_name,
@@ -3114,6 +3141,44 @@ mod tests {
         // involved, never "a capture we happened not to measure".
         assert_eq!(entry.run_receipt.input_peak, Some(0.0714));
         assert_eq!(entry.run_receipt.input_rms, Some(0.0153));
+    }
+
+    #[tokio::test]
+    async fn capture_timing_cancellation_during_wav_blocks_external_or_command_output() {
+        use futures_util::FutureExt;
+        use std::cell::Cell;
+        for (local_only, expected) in [(false, false), (true, true)] {
+            let (release, writer) = tokio::sync::oneshot::channel::<()>();
+            let cancelled = Cell::new(false);
+            let entered = Cell::new(false);
+            let prepare = async {
+                if !cancelled.get() {
+                    entered.set(true);
+                }
+            };
+            let mut operation = std::pin::pin!(super::finish_capture(writer, prepare, local_only));
+            assert!(operation.as_mut().now_or_never().is_none());
+            assert_eq!(entered.get(), expected);
+            cancelled.set(true);
+            release.send(()).unwrap();
+            operation.await.0.unwrap();
+            assert_eq!(entered.get(), expected);
+        }
+    }
+
+    #[test]
+    fn capture_timing_records_a_verified_file_and_distinguishes_failed_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("capture.wav");
+        let samples = [0.0, 0.5, -0.5];
+        let (saved, measured) = super::write_capture_recording(&path, &samples);
+        assert!(saved && measured.is_some());
+        crate::audio_toolkit::verify_wav_file(&path, samples.len()).unwrap();
+        let (saved, measured) = super::write_capture_recording(dir.path(), &samples);
+        assert!(
+            !saved && measured.is_some(),
+            "a timed attempt is not a saved recording"
+        );
     }
 
     #[test]

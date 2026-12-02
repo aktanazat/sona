@@ -20,7 +20,7 @@ use crate::meeting::people_types::{
 };
 use crate::meeting::store::heard_plans::plans_without_record_in;
 use crate::meeting::store::workflows::{
-    workflow_succeeded_for_calendar_event_in, workflow_succeeded_for_session_in,
+    successful_workflow_sessions_in, workflow_succeeded_for_calendar_event_in,
 };
 use crate::meeting::store::{MeetingStore, StoreError, READABLE_ARTIFACT_CONTENT};
 use crate::meeting::types::MeetingSessionId;
@@ -31,7 +31,10 @@ use uuid::Uuid;
 
 impl MeetingStore {
     /// Membership after the transcript writer's last attribution pass.
-    pub(crate) fn linked_person_ids(&self, session_id: MeetingSessionId) -> Result<Vec<String>, StoreError> {
+    pub(crate) fn linked_person_ids(
+        &self,
+        session_id: MeetingSessionId,
+    ) -> Result<Vec<String>, StoreError> {
         let conn = self.reader()?;
         let mut statement = conn.prepare_cached(
             "SELECT DISTINCT person_id FROM meeting_person_links WHERE meeting_id = ?1 ORDER BY person_id",
@@ -141,17 +144,16 @@ impl MeetingStore {
         let mut connection = self.reader()?;
         let transaction = connection.transaction()?;
         let revision = people_revision_in(&transaction)?;
-        let mut entries = Vec::new();
-        for entry in all_open_loops_in(&transaction, user_name.as_deref())? {
-            if workflow_succeeded_for_session_in(
-                &transaction,
-                WorkflowId::Continuity,
-                entry.meeting_id,
-            )? {
-                entries.push(entry);
-            }
-        }
-        entries.truncate(limit);
+        let eligible = successful_workflow_sessions_in(&transaction, WorkflowId::Continuity)?;
+        let entries = if eligible.is_empty() || limit == 0 {
+            Vec::new()
+        } else {
+            all_open_loops_in(&transaction, user_name.as_deref())?
+                .into_iter()
+                .filter(|entry| eligible.contains(&entry.meeting_id))
+                .take(limit)
+                .collect()
+        };
         let result = OpenLoopsInboxResult {
             schema_version: SCHEMA_VERSION,
             revision,
@@ -856,17 +858,17 @@ fn gate_continuity_facts_in(
     connection: &Connection,
     facts: &mut PersonFacts,
 ) -> Result<(), StoreError> {
+    if facts.meetings.is_empty() && facts.open_loops.is_empty() {
+        return Ok(());
+    }
+    let eligible = successful_workflow_sessions_in(connection, WorkflowId::Continuity)?;
     for meeting in &mut facts.meetings {
-        if !workflow_succeeded_for_session_in(connection, WorkflowId::Continuity, meeting.id)? {
+        if !eligible.contains(&meeting.id) {
             meeting.series_number = 1;
         }
     }
     for open_loop in &mut facts.open_loops {
-        if !workflow_succeeded_for_session_in(
-            connection,
-            WorkflowId::Continuity,
-            open_loop.meeting_id,
-        )? {
+        if !eligible.contains(&open_loop.meeting_id) {
             open_loop.carried_since_at_utc_ms = None;
             open_loop.raised_in_meetings = 1;
         }
@@ -911,20 +913,22 @@ fn links_for_person_in(
             ))
         })?
         .collect::<Result<Vec<_>, _>>()?;
+    if rows.is_empty() {
+        return Ok(Vec::new());
+    }
     let continuity_enabled =
         super::super::workflows::workflow_enabled_in(connection, WorkflowId::Continuity)?;
+    let eligible = if continuity_enabled {
+        successful_workflow_sessions_in(connection, WorkflowId::Continuity)?
+    } else {
+        Default::default()
+    };
     rows.into_iter()
         .map(|(meeting_id, source, confidence)| {
             let meeting_id = Uuid::parse_str(&meeting_id).map_err(|_| StoreError::Corrupt)?;
             let meeting_id = MeetingSessionId::from_uuid(meeting_id);
             let mut meeting = meeting_summary_in(connection, meeting_id, person_id)?;
-            if !continuity_enabled
-                || !workflow_succeeded_for_session_in(
-                    connection,
-                    WorkflowId::Continuity,
-                    meeting_id,
-                )?
-            {
+            if !eligible.contains(&meeting_id) {
                 meeting.series_number = 1;
             }
             Ok(PersonMeetingLink {

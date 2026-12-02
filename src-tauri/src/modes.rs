@@ -2620,6 +2620,14 @@ pub struct CaptureTimingReceipt {
     pub stop_to_final_recognition_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cleanup_attempt_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub engine_wait_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_load_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub local_decode_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recording_write_and_verify_ms: Option<u64>,
 }
 
 impl CaptureTimingReceipt {

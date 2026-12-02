@@ -245,6 +245,10 @@ struct ReceiptCaptureTiming: Decodable {
     let startToFirstPartialMs: UInt64?
     let stopToFinalRecognitionMs: UInt64?
     let cleanupAttemptMs: UInt64?
+    let engineWaitMs: UInt64?
+    let modelLoadMs: UInt64?
+    let localDecodeMs: UInt64?
+    let recordingWriteAndVerifyMs: UInt64?
 }
 
 /// How a mode's rewrite ended, on the receipt and in the capture notice.

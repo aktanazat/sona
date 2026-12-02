@@ -44,8 +44,7 @@ pub mod system;
 mod tests;
 pub mod tools;
 
-use crate::managers::history::semantic::SemanticModel;
-use crate::managers::history::{HistoryEntry, HistoryManager, HistoryPage};
+use crate::managers::history::{HistoryEntry, HistoryManager, HistoryPage, SemanticQuery};
 use crate::meeting::loop_types::MeetingLoopId;
 use crate::meeting::people_types::{PersonId, PersonListEntry, PersonMeetingHeadline};
 use crate::meeting::session::MeetingSessionManager;
@@ -80,12 +79,6 @@ const MAX_SNIPPET_CHARS: usize = 280;
 /// well above what a person who closes loops will ever have, and the inbox and
 /// the review screen both reach them by meeting regardless.
 const LOOP_SCAN_DEPTH: usize = 200;
-
-/// Meetings whose semantic chunks may be built during one search. The push at
-/// artifact completion is what normally keeps the index current; this is what
-/// covers meetings that finished before the index existed, and it is bounded
-/// so a search never pays for a whole corpus.
-const INDEX_TOP_UP_PER_SEARCH: usize = 2;
 
 /// What a caller wants searched. `All` is every scope this plane produces.
 #[derive(
@@ -539,16 +532,15 @@ fn task_rows(
         })?,
         None => HashSet::new(),
     };
-    Ok(crate::planning::work::search(conn, &tokens(query))?
+    Ok(crate::planning::work::search(conn, &tokens(query), &hidden)?
         .into_iter()
-        .filter(|(item, _)| !hidden.contains(&item.id))
-        .map(|(item, snippet)| QueryRow {
+        .map(|item| QueryRow {
             kind: QueryRowKind::Task,
             title: bounded(
                 &format!("S-{} {}", item.number, item.title),
                 MAX_TITLE_CHARS,
             ),
-            snippet: bounded(&snippet, MAX_SNIPPET_CHARS),
+            snippet: bounded(&item.snippet, MAX_SNIPPET_CHARS),
             when_utc_ms: item.updated_at_ms,
             link: task_link(&item.id),
             id: item.id,
@@ -601,9 +593,9 @@ pub async fn search(
     let kept_local = audience.kept_local(&store)?;
     // Dictations are the one source behind an async API, and the only read the
     // assembly below cannot do itself, so it happens here.
-    let dictations = if scope.includes(QueryRowKind::Dictation) {
-        let page = history
-            .search_history_entries(
+    let (dictations, semantic_query) = if scope.includes(QueryRowKind::Dictation) {
+        let (page, semantic_query) = history
+            .search_history_entries_with_semantic_query(
                 query,
                 cursor.as_ref().and_then(|cursor| cursor.dictation_id),
                 // One more than the page, so the merge can tell a full page
@@ -620,16 +612,20 @@ pub async fn search(
                 }
             })?;
         match page {
-            HistoryPage::Entries(page) => page.entries,
+            HistoryPage::Entries(page) => (page.entries, semantic_query),
             HistoryPage::CursorGone => return Err(QueryError::UnknownCursor),
         }
     } else {
-        Vec::new()
+        (Vec::new(), None)
     };
-    let model = history.semantic_model();
+    // A dictation miss may have started the fetch while the model was absent.
+    // Keep that chance to see a freshly installed model on this first page.
+    let semantic_query = semantic_query.or_else(|| {
+        history.semantic_model().map(|model| SemanticQuery::new(query, model))
+    });
     let page = assemble(
         &store,
-        model.as_deref(),
+        semantic_query.as_ref(),
         dictations,
         SearchRequest {
             scope,
@@ -677,7 +673,7 @@ pub async fn search(
         candidates.extend(tasks);
     }
     let (entries, next_cursor) = merge(candidates, cursor.as_ref(), limit);
-    let reason = search_reason(&entries, model.as_deref(), scope);
+    let reason = search_reason(&entries, semantic_query.is_some(), scope);
     Ok(QuerySearchPage {
         schema_version: QUERY_SCHEMA_VERSION,
         entries,
@@ -688,7 +684,7 @@ pub async fn search(
 
 pub(crate) fn assemble(
     store: &MeetingStore,
-    model: Option<&SemanticModel>,
+    semantic_query: Option<&SemanticQuery<'_>>,
     dictations: Vec<HistoryEntry>,
     request: SearchRequest<'_>,
 ) -> Result<QuerySearchPage, QueryError> {
@@ -709,19 +705,25 @@ pub(crate) fn assemble(
         // row per hidden meeting still leaves a full page of the rest. A source
         // thinned below its limit would let the cursor pass rows for good.
         let fetch = fetch + kept_local.map_or(0, |hidden| hidden.sessions().len());
-        for candidate in store.query_meetings_lexical(query, before, fetch)? {
-            candidates.push(meeting_row(candidate));
-        }
-        if let Some(model) = model {
-            // Bounded index maintenance for meetings that finished before this
-            // index existed, before the scan reads it.
-            semantic::top_up_index(store, model, INDEX_TOP_UP_PER_SEARCH);
-            // Pushed after the lexical half so the dedupe keeps the literal
-            // match's words as the snippet when both halves find one meeting.
-            for candidate in semantic::meeting_matches(store, model, query, before, fetch)? {
-                candidates.push(meeting_row(candidate));
+        let lexical = store.query_meetings_lexical(query, before, fetch)?;
+        let mut semantic_rows = Vec::new();
+        if let Some(query) = semantic_query {
+            semantic_rows = semantic::meeting_matches(store, query, before, fetch)?;
+            if !semantic_rows.is_empty() {
+                let lexical_ids: HashSet<_> = lexical.iter().map(|row| row.session_id).collect();
+                // Preserve the scan's membership/page width: prune only after
+                // it picks its rows, before spending work on these snippets.
+                semantic_rows.retain(|row| {
+                    !lexical_ids.contains(&row.session_id)
+                        && !kept_local
+                            .is_some_and(|hidden| hidden.sessions().contains(&row.session_id))
+                });
+                for row in &mut semantic_rows {
+                    semantic::narrow_snippet(row, query);
+                }
             }
         }
+        candidates.extend(lexical.into_iter().chain(semantic_rows).map(meeting_row));
     }
 
     for entry in dictations {
@@ -785,7 +787,7 @@ pub(crate) fn assemble(
         candidates.retain(|row| !kept_local.hides_row(row));
     }
     let (entries, next_cursor) = merge(candidates, cursor, limit);
-    let reason = search_reason(&entries, model, scope);
+    let reason = search_reason(&entries, semantic_query.is_some(), scope);
     Ok(QuerySearchPage {
         schema_version: QUERY_SCHEMA_VERSION,
         entries,
@@ -804,12 +806,12 @@ pub(crate) fn assemble(
 /// people or loop page says nothing about it.
 fn search_reason(
     entries: &[QueryRow],
-    model: Option<&SemanticModel>,
+    semantic_available: bool,
     scope: QueryScope,
 ) -> Option<QueryPageReason> {
     let recalls_by_meaning =
         scope.includes(QueryRowKind::Meeting) || scope.includes(QueryRowKind::Dictation);
-    if model.is_none() && recalls_by_meaning {
+    if !semantic_available && recalls_by_meaning {
         return Some(QueryPageReason::SemanticUnavailable);
     }
     entries.is_empty().then_some(QueryPageReason::NoRows)

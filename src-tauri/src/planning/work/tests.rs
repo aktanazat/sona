@@ -73,6 +73,69 @@ fn typed(title: &str) -> WorkItemInput {
     }
 }
 
+#[test]
+fn sidebar_counts_due_work_and_a_wait_only_when_its_snooze_ends() {
+    use super::types::WorkCounts;
+
+    let history = Connection::open_in_memory().unwrap();
+    schema::apply_all(&history).unwrap();
+    let add = |owner: &WorkOwner, status, due_at_ms| {
+        items::insert(
+            &history,
+            &NewItem {
+                title: "Synthetic task",
+                details: Some("Omit from the count"),
+                status,
+                priority: 0,
+                project_id: None,
+                milestone_id: None,
+                owner,
+                due_at_ms,
+                label_ids: &[],
+                source_loop_id: None,
+                recurrence: None,
+            },
+            WorkActor::Me,
+            AT,
+        )
+        .unwrap()
+        .id
+    };
+    let mine = add(&WorkOwner::Myself, WorkStatus::InProgress, Some(AT));
+    let wait = add(
+        &WorkOwner::Person {
+            person_id: operation(),
+        },
+        WorkStatus::InProgress,
+        Some(AT - Duration::days(1).num_milliseconds()),
+    );
+    add(&WorkOwner::Nobody, WorkStatus::Triage, None);
+    super::agents::set_doer(&history, &mine, Some("Synthetic agent"), AT).unwrap();
+    let wake = AT + 1;
+    history
+        .execute(
+            "UPDATE planning_tasks SET snoozed_until_ms = ?1 WHERE id = ?2",
+            rusqlite::params![wake, wait],
+        )
+        .unwrap();
+    let visible = WorkCounts {
+        triage: 1,
+        mine_open: 1,
+        mine_due_today: 1,
+        agents_open: 1,
+        ..WorkCounts::default()
+    };
+    assert_eq!(items::sidebar_counts(&history, AT).unwrap(), visible);
+    assert_eq!(
+        items::sidebar_counts(&history, wake).unwrap(),
+        WorkCounts {
+            waiting_on: 1,
+            waiting_on_stale: 1,
+            ..visible
+        }
+    );
+}
+
 /// A recorded meeting in which Dana promised each of `promises`, a second
 /// apart, beside an empty tracker, and the clock both of them read.
 struct Desk {
@@ -984,6 +1047,47 @@ fn the_list_search_reads_a_task_s_comments() {
 }
 
 #[test]
+fn corpus_task_search_matches_across_unicode_text_number_and_comments() -> anyhow::Result<()> {
+    let mut desk = desk(&[]);
+    let at = desk.tick();
+    let input = WorkItemInput {
+        details: Some("CAFÉ renovation".into()),
+        ..typed("Synthetic railing")
+    };
+    let task = create(&mut desk.history, None, by_me(&operation(), at), &input)?.value;
+    for (offset, text) in [(1, "Marine deposit arrived"), (2, "Another marine deposit")] {
+        super::comments::add(
+            &desk.history,
+            WorkCommentSubject::Task,
+            &task.id,
+            None,
+            super::comments::Author {
+                actor: WorkActor::Me,
+                agent: None,
+            },
+            text,
+            at + offset,
+        )?;
+    }
+    let terms = [
+        format!("s-{}", task.number),
+        "afé".into(),
+        "rail".into(),
+        "arine".into(),
+        "posit".into(),
+    ];
+    let hits = super::search(&desk.history, &terms, &Default::default())?;
+    assert_eq!(
+        hits.into_iter()
+            .map(|hit| (hit.id, hit.snippet))
+            .collect::<Vec<_>>(),
+        [(task.id.clone(), "Marine deposit arrived".to_owned())]
+    );
+    assert!(super::search(&desk.history, &terms, &[task.id].into())?.is_empty());
+    Ok(())
+}
+
+#[test]
 fn a_change_made_while_the_conversations_are_closed_reaches_its_commitment_when_they_open() {
     let mut desk = desk(&["Send the outline"]);
     let (item, loop_id) = desk.accepted();
@@ -1801,11 +1905,21 @@ fn a_followed_task_hears_once_its_last_open_blocker_is_done() {
     }
     let mut desk = desk(&[]);
     let mut made = Vec::new();
-    for title in ["Sign the lease", "Move in", "Paint the walls", "Buy the paint"] {
+    for title in [
+        "Sign the lease",
+        "Move in",
+        "Paint the walls",
+        "Buy the paint",
+    ] {
         let at = desk.tick();
-        let item = create(&mut desk.history, None, by_me(&operation(), at), &typed(title))
-            .expect("a task")
-            .value;
+        let item = create(
+            &mut desk.history,
+            None,
+            by_me(&operation(), at),
+            &typed(title),
+        )
+        .expect("a task")
+        .value;
         made.push(item);
     }
     let [lease, move_in, paint, buy] = made.as_slice() else {
@@ -2132,8 +2246,8 @@ fn a_done_parent_cancels_its_accepted_subtasks_with_a_notice_that_undoes_it() {
     .expect("subtasks closed");
     let canceled = desk.item(&started.id).status;
     let left = desk.item(&proposed.id).status;
-    let notices = inbox::notifications(&desk.history, inbox::Shown::default(), desk.now)
-        .expect("the inbox");
+    let notices =
+        inbox::notifications(&desk.history, inbox::Shown::default(), desk.now).expect("the inbox");
     let notice = notices
         .iter()
         .find(|notice| notice.kind == inbox::NotificationKind::Housekeeping)
@@ -2168,8 +2282,13 @@ fn a_closed_parent_s_one_notice_covers_and_undoes_grandchildren_without_status_n
     let charts = typed_item(&mut desk, "Draw the charts");
     let charts = sub_task_of(&mut desk, &charts, &deck.id);
     for id in [&deck.id, &charts.id] {
-        inbox::subscribe(&desk.history, id, inbox::SubscribeReason::Subscribed, desk.now)
-            .expect("following the sub-task");
+        inbox::subscribe(
+            &desk.history,
+            id,
+            inbox::SubscribeReason::Subscribed,
+            desk.now,
+        )
+        .expect("following the sub-task");
     }
 
     let at = desk.tick();
@@ -2192,8 +2311,8 @@ fn a_closed_parent_s_one_notice_covers_and_undoes_grandchildren_without_status_n
         &mut done.effects,
     )
     .expect("sub-tasks closed");
-    let notices = inbox::notifications(&desk.history, inbox::Shown::default(), desk.now)
-        .expect("the inbox");
+    let notices =
+        inbox::notifications(&desk.history, inbox::Shown::default(), desk.now).expect("the inbox");
     let at = desk.tick();
     let undone = super::batches::undo(
         &desk.history,
@@ -2209,7 +2328,10 @@ fn a_closed_parent_s_one_notice_covers_and_undoes_grandchildren_without_status_n
             .iter()
             .map(|notice| (notice.kind, notice.item_id.clone()))
             .collect::<Vec<_>>(),
-        [(inbox::NotificationKind::Housekeeping, Some(launch.id.clone()))]
+        [(
+            inbox::NotificationKind::Housekeeping,
+            Some(launch.id.clone())
+        )]
     );
     assert_eq!(undone.restored, 2);
     assert_eq!(desk.item(&charts.id).status, charts.status);

@@ -13,6 +13,7 @@ use std::{
     time::Duration,
 };
 
+use futures_util::{stream, StreamExt};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Listener};
 use uuid::Uuid;
@@ -470,6 +471,7 @@ struct ProjectionCheckpoints {
     profile: Option<dictation_profile::Inputs>,
     memory: Option<memory_index::Inputs>,
     work: Option<work_today::Checkpoint>,
+    sorter: Option<thought_sorter::Checkpoint>,
 }
 
 struct ProjectionIdentity {
@@ -1891,7 +1893,7 @@ impl CloudSyncRuntime {
             dictation_profile::sync(self, &access, &mut projections.profile).await?;
             memory_index::sync(self, &access, &mut projections.memory).await?;
             work_today::sync(self, &access, &mut projections.work).await?;
-            self.sort_phone_thoughts(&access).await?;
+            self.sort_phone_thoughts(&access, &mut projections.sorter).await?;
         }
         Ok(())
     }
@@ -3375,6 +3377,7 @@ impl CloudSyncRuntime {
         let object = self
             .fetch_remote_object(access, object_id, revision_id)
             .await?;
+        self.require_request_permission(&access.state)?;
         match object {
             RemoteObject::Meeting(bundle) => {
                 self.install_or_conflict(access, object_id, revision_id, sequence, *bundle)
@@ -3685,9 +3688,9 @@ impl CloudSyncRuntime {
         Ok(DeviceRecordingImport::new(audio, manifest, object_id))
     }
 
-    /// Fetch a revision's chunks in order, check each against the digest the
-    /// service returns as its ETag, and hand it to `receive`. Returns the
-    /// `(index, size, digest)` descriptors the writer's signature covers.
+    /// Prefetch a revision's immutable chunks, then verify each service ETag
+    /// and hand it to `receive` in source order. Returns the `(index, size,
+    /// digest)` descriptors the writer's signature covers.
     ///
     /// Nothing here decides what a chunk means: a meeting bundle keeps the
     /// ciphertext until its signature checks out, and a recording writes
@@ -3706,15 +3709,27 @@ impl CloudSyncRuntime {
                 .map_err(|_| CloudRuntimeError::IntegrityFailure)?,
         );
         let mut total_bytes = 0_u64;
-        for index in 0..envelope.chunk_count {
+        // Each response can be up to 4 MiB. Keep only one small window of
+        // ciphertext in flight, independent of the size of a recording.
+        const CHUNKS_IN_FLIGHT: usize = 3;
+        let mut chunks = stream::iter(0..envelope.chunk_count)
+            .map(|index| {
+                let credentials = &credentials;
+                async move {
+                    self.require_request_permission(&access.state)?;
+                    let chunk = access
+                        .client
+                        .object_chunk(credentials, object_id, revision_id, index)
+                        .await
+                        .map_err(CloudRuntimeError::Client);
+                    self.persist_clock(&access.store, &access.client);
+                    Ok::<_, CloudRuntimeError>((index, chunk?))
+                }
+            })
+            .buffered(CHUNKS_IN_FLIGHT);
+        while let Some(result) = chunks.next().await {
+            let (index, chunk) = result?;
             self.require_request_permission(&access.state)?;
-            let chunk = access
-                .client
-                .object_chunk(&credentials, object_id, revision_id, index)
-                .await
-                .map_err(CloudRuntimeError::Client);
-            self.persist_clock(&access.store, &access.client);
-            let chunk = chunk?;
             let digest = sha256_base64url(&chunk.bytes);
             let expected_etag = format!("\"{digest}\"");
             if chunk.etag.as_deref() != Some(expected_etag.as_str()) || chunk.bytes.len() < 28 {
@@ -3725,9 +3740,8 @@ impl CloudSyncRuntime {
             total_bytes = total_bytes
                 .checked_add(size)
                 .ok_or(CloudRuntimeError::IntegrityFailure)?;
-            // What the envelope declared is also the ceiling on what this loop
-            // may read, so a revision that keeps handing out bytes stops here
-            // rather than after it has spent all of them.
+            // In addition to each response's cap, the signed envelope bounds
+            // the total that can be passed to the receiver.
             if total_bytes > envelope.total_bytes {
                 return Err(CloudRuntimeError::IntegrityFailure);
             }

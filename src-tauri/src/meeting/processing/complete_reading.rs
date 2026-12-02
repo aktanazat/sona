@@ -802,28 +802,28 @@ pub(super) struct LeftOut {
 
 fn repair_summary_comparisons(
     lines: &mut Vec<RawCitedText>,
-    evidence: &[MeetingEvidence],
+    sources: &ReadingSources<'_>,
 ) -> Result<bool, Rejection> {
     let mut changed = false;
     let mut index = 0;
     while index < lines.len() {
         let line = &lines[index];
-        let mut sources: Vec<_> = evidence
+        let mut cited_sources: Vec<_> = sources.evidence
             .iter()
             .filter(|source| line.citations.contains(&source.citation.entity_id))
             .collect();
-        let spoken: Vec<_> = sources.iter().map(|source| source.text.as_str()).collect();
+        let spoken: Vec<_> = cited_sources.iter().map(|source| source.text.as_str()).collect();
         if !crate::meeting::said_and_written::unsupported_comparison(&line.text, &spoken) {
             index += 1;
             continue;
         }
-        validate_cited_text(line, evidence, "summary")?;
-        sources.sort_by_key(|source| source.citation.start_offset_ns);
-        sources.dedup_by(|first, second| first.citation.entity_id == second.citation.entity_id);
-        if lines.len() - 1 + sources.len() > MAX_SUMMARY_LINES {
+        validate_cited_text(line, sources, "summary")?;
+        cited_sources.sort_by_key(|source| source.citation.start_offset_ns);
+        cited_sources.dedup_by(|first, second| first.citation.entity_id == second.citation.entity_id);
+        if lines.len() - 1 + cited_sources.len() > MAX_SUMMARY_LINES {
             return Err(ReplyRule::Count.on("summary"));
         }
-        let replacements: Vec<_> = sources
+        let replacements: Vec<_> = cited_sources
             .iter()
             .map(|source| RawCitedText {
                 text: format!("\"{}\"", source.text.trim()),
@@ -884,11 +884,10 @@ fn read_notes_part(
             .map_err(|()| ReadingError::Invalid(EngineFailureCause::ReplyNotStructured))?;
         scope.restore_notes(&mut raw)?;
         let mut content =
-            validate_artifact_output(&raw, &evidence.transcript, speakers, &evidence.template)?;
-        raw.summary.retain(keeps_summary_line(&evidence.transcript));
-        if repair_summary_comparisons(&mut raw.summary, &evidence.transcript)? {
-            content =
-                validate_artifact_output(&raw, &evidence.transcript, speakers, &evidence.template)?;
+            validate_artifact_output(&raw, scope.sources, speakers, &evidence.template)?;
+        raw.summary.retain(keeps_summary_line(scope.sources));
+        if repair_summary_comparisons(&mut raw.summary, scope.sources)? {
+            content = validate_artifact_output(&raw, scope.sources, speakers, &evidence.template)?;
         }
         Ok((raw.summary, content))
     })
@@ -957,7 +956,7 @@ fn marks_line(mark: &NotesMark, line: &MeetingEvidence) -> bool {
 
 /// The `lines` as they were said, cited and in meeting order, or `None` when
 /// there are none or they hold more words than one entry does.
-fn as_said(lines: &[&MeetingEvidence], evidence: &ArtifactEvidence) -> Option<CitedArtifactText> {
+fn as_said(lines: &[&MeetingEvidence], sources: &ReadingSources<'_>) -> Option<CitedArtifactText> {
     let said = RawCitedText {
         text: lines
             .iter()
@@ -969,7 +968,7 @@ fn as_said(lines: &[&MeetingEvidence], evidence: &ArtifactEvidence) -> Option<Ci
             .map(|line| line.citation.entity_id.clone())
             .collect(),
     };
-    validate_cited_text(&said, &evidence.transcript, "marks").ok()
+    validate_cited_text(&said, sources, "marks").ok()
 }
 
 /// Adds `line` to the summary in meeting order, unless the summary would
@@ -1038,14 +1037,18 @@ fn add_summary_line(content: &mut GeneratedMeetingArtifacts, line: CitedArtifact
 /// something, and a plain mark that neither the summary nor a topic cites
 /// adds its lines to the summary. A mark covering no line, or more words
 /// than one entry holds, is left as it is.
-fn keep_marked_moments(content: &mut GeneratedMeetingArtifacts, evidence: &ArtifactEvidence) {
+fn keep_marked_moments(
+    content: &mut GeneratedMeetingArtifacts,
+    evidence: &ArtifactEvidence,
+    sources: &ReadingSources<'_>,
+) {
     for mark in &evidence.marks {
         let lines: Vec<_> = evidence
             .transcript
             .iter()
             .filter(|line| marks_line(mark, line))
             .collect();
-        let Some(said) = as_said(&lines, evidence) else {
+        let Some(said) = as_said(&lines, sources) else {
             continue;
         };
         let line_of = |citation: &ArtifactCitation| {
@@ -1103,7 +1106,7 @@ fn keep_marked_moments(content: &mut GeneratedMeetingArtifacts, evidence: &Artif
                     .copied()
                     .filter(|line| line.text.contains(['?', '？']))
                     .collect();
-                keep_in(&mut content.key_questions, as_said(&asked, evidence));
+                keep_in(&mut content.key_questions, as_said(&asked, sources));
             }
             NotesMarkKind::KeyPoint => {
                 let covered = cites_mark(&content.summary)
@@ -1163,12 +1166,13 @@ fn keep_marked_moments(content: &mut GeneratedMeetingArtifacts, evidence: &Artif
 pub(super) fn notes(
     generator: &dyn MeetingTextGenerator,
     evidence: &ArtifactEvidence,
+    sources: &ReadingSources<'_>,
     speakers: &HashMap<String, &str>,
     prompt: &str,
     check: impl Fn() -> Result<(), RunFailure>,
 ) -> Result<GeneratedMeetingArtifacts, ReadingError> {
     let source_scope =
-        SourceScope::new(&evidence.transcript).map_err(|()| EngineFailureCause::EvidencePack)?;
+        SourceScope::new(sources).map_err(|()| EngineFailureCause::EvidencePack)?;
     let budget = part_budget(generator, prompt, ARTIFACT_MAX_TOKENS);
     let mut reply_tokens = budget.reply_tokens;
     let mut longest = usize::MAX;
@@ -1229,7 +1233,7 @@ pub(super) fn notes(
                 round + 1
             );
             left_out.truncate(round_start);
-            return joined_as_written(previous, left_out, evidence).and_then(joined);
+            return joined_as_written(previous, left_out, evidence, sources).and_then(joined);
         }
         if sections.is_empty() {
             return Err(first_left_out(left_out, round_start));
@@ -1237,7 +1241,7 @@ pub(super) fn notes(
         let sections = match <[_; 1]>::try_from(sections) {
             Ok([(_, mut content)]) => {
                 content.left_out = left_out_spans(evidence, left_out);
-                keep_marked_moments(&mut content, evidence);
+                keep_marked_moments(&mut content, evidence, sources);
                 return if round == 0 {
                     Ok(content)
                 } else {
@@ -1278,7 +1282,7 @@ pub(super) fn notes(
                     round + 1,
                     packed_bytes(&next)
                 );
-                return joined_as_written(sections, left_out, evidence).and_then(joined);
+                return joined_as_written(sections, left_out, evidence, sources).and_then(joined);
             }
             Ok(next) if round == 0 || packed_bytes(&next) < packed_bytes(&input) => next,
             Ok(next) => {
@@ -1289,7 +1293,7 @@ pub(super) fn notes(
                     packed_bytes(&next),
                     packed_bytes(&input)
                 );
-                return joined_as_written(sections, left_out, evidence).and_then(joined);
+                return joined_as_written(sections, left_out, evidence, sources).and_then(joined);
             }
             Err(error) => {
                 log::warn!(
@@ -1297,7 +1301,7 @@ pub(super) fn notes(
                     sections.len(),
                     round + 1
                 );
-                return joined_as_written(sections, left_out, evidence).and_then(joined);
+                return joined_as_written(sections, left_out, evidence, sources).and_then(joined);
             }
         };
         previous = sections;
@@ -1306,7 +1310,7 @@ pub(super) fn notes(
         "Meeting notes kept {} sections as written after {MAX_REDUCTION_ROUNDS} rounds",
         previous.len()
     );
-    joined_as_written(previous, left_out, evidence).and_then(joined)
+    joined_as_written(previous, left_out, evidence, sources).and_then(joined)
 }
 
 /// Sections of one meeting's notes put together in order without the model:
@@ -1317,6 +1321,7 @@ fn joined_as_written(
     sections: Vec<(Vec<RawCitedText>, GeneratedMeetingArtifacts)>,
     left_out: Vec<LeftOut>,
     evidence: &ArtifactEvidence,
+    sources: &ReadingSources<'_>,
 ) -> Result<GeneratedMeetingArtifacts, ReadingError> {
     let count = sections.len();
     let mut summaries = Vec::with_capacity(count);
@@ -1367,7 +1372,7 @@ fn joined_as_written(
         }
         fits
     });
-    let (summary, summary_trace) = validate_summary_lines(&summary_lines, &evidence.transcript)?;
+    let (summary, summary_trace) = validate_summary_lines(&summary_lines, sources)?;
     if let Some(titles) = evidence.template.fixed_titles() {
         outline.sort_by_key(|topic| titles.clone().position(|title| title == topic.title.text));
     }
@@ -1389,7 +1394,7 @@ fn joined_as_written(
     };
     drop_repeated_items(&mut content);
     drop_restated_items(&mut content);
-    keep_marked_moments(&mut content, evidence);
+    keep_marked_moments(&mut content, evidence, sources);
     Ok(content)
 }
 
@@ -2216,7 +2221,6 @@ fn merge_reply(
 /// One part's ledgers, several of them when the part was read in halves.
 fn read_ledger_part(
     generator: &dyn MeetingTextGenerator,
-    evidence: &ArtifactEvidence,
     haystack: &str,
     prompt: &str,
     pack: &Pack,
@@ -2227,7 +2231,6 @@ fn read_ledger_part(
     read_part(pack, MAX_SPLITS, usize::MAX, &|text| {
         read_ledger_pack(
             generator,
-            evidence,
             haystack,
             prompt,
             text,
@@ -2244,13 +2247,14 @@ fn read_ledger_part(
 pub(super) fn ledger(
     generator: &dyn MeetingTextGenerator,
     evidence: &ArtifactEvidence,
+    sources: &ReadingSources<'_>,
     speakers: &HashMap<String, &str>,
     haystack: &str,
     check: impl Fn() -> Result<(), RunFailure>,
 ) -> Result<MeetingLedger, ReadingError> {
     let prompt = ledger_system_prompt();
     let source_scope =
-        SourceScope::new(&evidence.transcript).map_err(|()| EngineFailureCause::EvidencePack)?;
+        SourceScope::new(sources).map_err(|()| EngineFailureCause::EvidencePack)?;
     let budget = part_budget(generator, &prompt, LEDGER_MAX_TOKENS);
     let input = ledger_packs(&source_scope, speakers, budget.evidence_bytes)?;
     let mut sections = Vec::with_capacity(input.len());
@@ -2258,7 +2262,6 @@ pub(super) fn ledger(
     for (index, pack) in input.iter().enumerate() {
         let part = read_ledger_part(
             generator,
-            evidence,
             haystack,
             &prompt,
             pack,

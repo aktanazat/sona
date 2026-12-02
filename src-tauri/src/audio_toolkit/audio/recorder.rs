@@ -576,12 +576,20 @@ enum ReadyOn {
     FirstSound,
 }
 
+type LevelCallback = dyn Fn(&[f32]) + Send + Sync;
+
+#[derive(Clone)]
+struct LevelMeter {
+    enabled: fn() -> bool,
+    emit: Arc<LevelCallback>,
+}
+
 struct ConsumerInputs {
     in_sample_rate: u32,
     vad: Option<VadConfig>,
     lane: CaptureConsumer,
     cmd_rx: mpsc::Receiver<Cmd>,
-    level_cb: Option<Arc<dyn Fn(Vec<f32>) + Send + Sync + 'static>>,
+    level_cb: Option<LevelMeter>,
     audio_cb: Option<AudioFrameCallback>,
     stream_running_at: Instant,
     meeting_control: Arc<MeetingCallbackControl>,
@@ -593,7 +601,7 @@ pub struct AudioRecorder {
     cmd_tx: Option<mpsc::Sender<Cmd>>,
     worker_handle: Option<std::thread::JoinHandle<()>>,
     vad: Option<VadConfig>,
-    level_cb: Option<Arc<dyn Fn(Vec<f32>) + Send + Sync + 'static>>,
+    level_cb: Option<LevelMeter>,
     audio_cb: Option<AudioFrameCallback>,
     /// Which input channel to use. None = average all (original behavior).
     selected_channel: Option<usize>,
@@ -648,11 +656,14 @@ impl AudioRecorder {
         }
     }
 
-    pub fn with_level_callback<F>(mut self, cb: F) -> Self
+    pub(crate) fn with_level_callback<F>(mut self, enabled: fn() -> bool, cb: F) -> Self
     where
-        F: Fn(Vec<f32>) + Send + Sync + 'static,
+        F: Fn(&[f32]) + Send + Sync + 'static,
     {
-        self.level_cb = Some(Arc::new(cb));
+        self.level_cb = Some(LevelMeter {
+            enabled,
+            emit: Arc::new(cb),
+        });
         self
     }
 
@@ -1858,13 +1869,19 @@ fn run_consumer(inputs: ConsumerInputs) {
             window_size = candidate;
         }
     }
-    let mut visualizer = AudioVisualiser::new(
-        in_sample_rate,
-        window_size,
-        BUCKETS,
-        400.0,  // vocal_min_hz
-        4000.0, // vocal_max_hz
-    );
+    let make_visualizer = || {
+        AudioVisualiser::new(
+            in_sample_rate,
+            window_size,
+            BUCKETS,
+            400.0,  // vocal_min_hz
+            4000.0, // vocal_max_hz
+        )
+    };
+    let mut visualizer = level_cb
+        .as_ref()
+        .filter(|meter| (meter.enabled)())
+        .map(|_| make_visualizer());
 
     fn handle_frame(
         samples: &[f32],
@@ -2052,7 +2069,9 @@ fn run_consumer(inputs: ConsumerInputs) {
                     spool = next_spool.take();
                     silence_until_speech = (policy != VadPolicy::Disabled).then(Vec::new);
                     recording = true;
-                    visualizer.reset();
+                    if let Some(visualizer) = &mut visualizer {
+                        visualizer.reset();
+                    }
                     frame_resampler.reset();
                     // Reconfigure the single VAD engine for this session's policy
                     // and clear its smoothing + recurrent state before it sees
@@ -2402,10 +2421,12 @@ fn run_consumer(inputs: ConsumerInputs) {
         let listen_for_sound = ready_on == ReadyOn::FirstSound && capture_ready_tx.is_some();
         let mut dictate = |chunk: &[f32]| {
             heard_sound |= listen_for_sound && chunk.iter().any(|&sample| sample != 0.0);
-            if let Some(buckets) = visualizer.feed(chunk) {
-                if let Some(cb) = &level_cb {
-                    cb(buckets);
+            if let Some(meter) = level_cb.as_ref().filter(|meter| (meter.enabled)()) {
+                if let Some(buckets) = visualizer.get_or_insert_with(make_visualizer).feed(chunk) {
+                    (meter.emit)(buckets);
                 }
+            } else if let Some(visualizer) = &mut visualizer {
+                visualizer.reset();
             }
             absorb_dictation!(chunk);
         };
