@@ -373,6 +373,9 @@ const recording = {
   audio: null,
   ready: false,
   started: false,
+  load: null,
+  abort: null,
+  url: null,
 };
 let generation = 0;
 let transcript = null;
@@ -387,7 +390,7 @@ function showState([title, detail]) {
   generation += 1;
   transcript = null;
   currentPage = null;
-  if (recording.audio !== null) recording.audio.pause();
+  discardAudio();
   document.title = title;
   view.replaceChildren(node("h1", null, title), node("p", null, detail));
 }
@@ -465,14 +468,33 @@ function copyMoment(index, button) {
   );
 }
 
+function discardAudio() {
+  recording.abort?.abort();
+  recording.abort = null;
+  recording.load = null;
+  if (recording.audio !== null) recording.audio.pause();
+  recording.audio = null;
+  if (recording.url !== null) URL.revokeObjectURL(recording.url);
+  recording.url = null;
+  recording.ready = false;
+}
+
+function playAt(seconds) {
+  if (recording.audio === null) {
+    pendingMoment = seconds;
+    recording.load?.();
+    return;
+  }
+  recording.audio.currentTime = seconds;
+  recording.audio.play().catch(() => {});
+}
+
 function showPlayFrom(seconds) {
   if (playFromButton === null) {
     playFromButton = node("button", "playfrom");
     playFromButton.type = "button";
     playFromButton.addEventListener("click", () => {
-      if (recording.audio === null || pendingMoment === null) return;
-      recording.audio.currentTime = pendingMoment;
-      recording.audio.play().catch(() => {});
+      if (pendingMoment !== null) playAt(pendingMoment);
     });
   }
   if (!playFromButton.isConnected) recording.slot.append(playFromButton);
@@ -533,6 +555,8 @@ async function applyMoment(seconds) {
   ) {
     recording.audio.currentTime = seconds;
     showPlayFrom(seconds);
+  } else if (recording.load !== null) {
+    showPlayFrom(seconds);
   }
 }
 
@@ -561,7 +585,6 @@ function turnItem(page, index, timed) {
     link.type = "button";
     link.dataset.index = String(index);
     link.setAttribute("aria-label", "Copy link to this moment");
-    link.addEventListener("click", () => copyMoment(index, link));
     item.append(link);
   }
   if (transcript !== null && index === transcript.active)
@@ -611,10 +634,11 @@ function transcriptSection(page) {
   listElement.addEventListener("click", (event) => {
     const target = event.target;
     if (!(target instanceof Element)) return;
-    const button = target.closest("button.time");
-    if (button === null || button.disabled || recording.audio === null) return;
-    recording.audio.currentTime = turns[Number(button.dataset.index)].t;
-    recording.audio.play().catch(() => {});
+    const button = target.closest("button[data-index]");
+    if (button === null || button.disabled) return;
+    const index = Number(button.dataset.index);
+    if (button.classList.contains("moment")) copyMoment(index, button);
+    else playAt(turns[index].t);
   });
   appendTurns(page, 0, Math.min(turns.length, FIRST_TURNS));
   return section("Transcript", listElement);
@@ -728,7 +752,7 @@ function nextPaint() {
   );
 }
 
-async function loadAudio(root, slug, directory, audio) {
+async function loadAudio(root, slug, directory, audio, signal) {
   const parts = Array.from({ length: audio.parts });
   let next = 0;
   const worker = async () => {
@@ -737,7 +761,7 @@ async function loadAudio(root, slug, directory, audio) {
       next += 1;
       const response = await fetch(
         new URL(`audio.${index}.sona`, directory),
-        fetchOptions,
+        { ...fetchOptions, signal },
       );
       requireValue(response.ok);
       const payload = new Uint8Array(await response.arrayBuffer());
@@ -771,6 +795,44 @@ function pageLocation(pathname) {
   const slug = segments.at(-1);
   if (slug === undefined || !slugPattern.test(slug)) return null;
   return { slug, directory: new URL(`${segments.join("/")}/`, location.origin) };
+}
+
+function offerRecording(place, key, page) {
+  const offer = (label) => {
+    recording.ready = true;
+    const button = node("button", "playfrom", label);
+    button.type = "button";
+    button.addEventListener("click", () => playAt(pendingMoment ?? 0));
+    recording.slot.replaceChildren(button);
+    setTimesEnabled(true);
+  };
+  recording.load = async () => {
+    if (recording.abort !== null || currentPage !== page) return;
+    const abort = new AbortController();
+    recording.abort = abort;
+    let link;
+    try {
+      link = parseFragment(location.hash);
+      requireValue(link.key === key);
+      recording.slot.replaceChildren(node("p", "quiet", "Loading recording…"));
+      const blob = await loadAudio(link.root, place.slug, place.directory, page.audio, abort.signal);
+      if (abort.signal.aborted || currentPage !== page) return;
+      const audio = document.createElement("audio");
+      recording.url = URL.createObjectURL(blob);
+      audio.src = recording.url;
+      useAudio(audio);
+      audio.addEventListener("loadedmetadata", () => {
+        if (recording.audio === audio) playAt(pendingMoment ?? 0);
+      }, { once: true });
+    } catch {
+      if (!abort.signal.aborted && currentPage === page) offer("Retry loading recording");
+      abort.abort();
+    } finally {
+      link?.root.fill(0);
+      if (recording.abort === abort) recording.abort = null;
+    }
+  };
+  offer("Play recording");
 }
 
 async function openPublished() {
@@ -837,7 +899,7 @@ async function openPublished() {
     } finally {
       plaintext.fill(0);
     }
-    if (page.audio !== null) recordingNote("Loading the recording");
+    if (page.audio !== null) offerRecording(place, key, page);
     published = true;
     renderPage(page);
     if (initialMoment !== null) void applyMoment(initialMoment);
@@ -857,16 +919,9 @@ async function openPublished() {
       if (next.moment === null) clearMoment();
       else void applyMoment(next.moment);
     });
-    if (page.audio === null) return;
-    await nextPaint();
-    try {
-      const blob = await loadAudio(root, place.slug, place.directory, page.audio);
-      const audio = document.createElement("audio");
-      audio.src = URL.createObjectURL(blob);
-      useAudio(audio);
-    } catch {
-      recordingFailed();
-    }
+    window.addEventListener("pagehide", (event) => {
+      if (!event.persisted) discardAudio();
+    }, { once: true });
   } finally {
     root.fill(0);
   }

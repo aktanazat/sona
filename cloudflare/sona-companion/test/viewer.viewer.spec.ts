@@ -261,6 +261,45 @@ async function seal(
   return payload;
 }
 
+it("reads no recording on page open and retries a requested transcript timestamp", async () => {
+  const slug = "AAAAAAAAAAAAAAAAAAAAAA";
+  const key = fixture.share_aes_gcm_hkdf.root;
+  const root = decodeBase64Url(key);
+  const body = new Uint8Array([1, 2, 3]);
+  const manifest = await seal(root, slug, "manifest", textEncoder.encode(JSON.stringify({
+    format: "sona-meeting-page-v1", title: "Review", for_person: null, date: null, duration_s: 20,
+    summary: null, decisions: null, notes: null, action_items: null, speakers: ["Speaker"],
+    transcript: [{ s: 0, t: 12, text: "Twelve seconds in." }], shared_at: "2026-01-01T00:00:00Z",
+    expires_at: null, audio: { type: "audio/mp4", parts: 1, bytes: body.length, duration_s: 20 },
+  })));
+  const sealed = await seal(root, slug, "chunk", body);
+  let requests = 0;
+  server.use(
+    http.get(`/${slug}/page.sona`, () => new HttpResponse(manifest)),
+    http.get(`/${slug}/audio.0.sona`, () => ++requests === 1
+      ? new HttpResponse(null, { status: 503 }) : new HttpResponse(sealed)),
+  );
+  history.replaceState(null, "", `/${slug}/#v=1&k=${key}`);
+  document.body.innerHTML = '<main id="view"></main>';
+  const createURL = Object.getOwnPropertyDescriptor(URL, "createObjectURL");
+  Object.defineProperty(URL, "createObjectURL", { configurable: true, value: () => "blob:fixture" });
+  try {
+    // The viewer boots on import and needs this test's URL, DOM and server.
+    await import("../../../share-site/viewer.js?viewer-document-boot-test");
+    await vi.waitFor(() => expect(document.querySelector(".said p")?.textContent).toBe("Twelve seconds in."));
+    expect(requests).toBe(0);
+    document.querySelector<HTMLButtonElement>(".time")?.click();
+    await vi.waitFor(() => expect(document.querySelector(".recording button")?.textContent).toBe("Retry loading recording"));
+    document.querySelector<HTMLButtonElement>(".recording button")?.click();
+    await vi.waitFor(() => expect(document.querySelector("audio")).not.toBeNull());
+    expect(document.querySelector("audio")?.getAttribute("src")).toBe("blob:fixture");
+    expect(requests).toBe(2);
+  } finally {
+    if (createURL) Object.defineProperty(URL, "createObjectURL", createURL);
+    else Reflect.deleteProperty(URL, "createObjectURL");
+  }
+});
+
 function texts(container: Element, selector: string): (string | null)[] {
   return [...container.querySelectorAll(selector)].map(
     (element) => element.textContent,
