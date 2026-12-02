@@ -8,6 +8,7 @@ import {
 } from "./client";
 import {
   type Cluster,
+  type OpenedObject,
   type VaultKeys,
   clusterHue,
   idempotencyKey,
@@ -43,6 +44,11 @@ function retryDelay(count: number): number {
  * and a card written for every thought that has none.
  */
 export class Sorter {
+  private readonly openedThoughts = new WeakMap<
+    FeedObject,
+    Extract<OpenedObject, { kind: "thought" }>
+  >();
+
   constructor(private readonly deps: SorterDeps) {}
 
   async pass(): Promise<PassResult> {
@@ -72,8 +78,10 @@ export class Sorter {
         await this.apply(feed, change);
         synced += 1;
       }
-      feed.cursor = page.next_cursor;
-      await this.deps.state.saveFeed(feed);
+      if (page.changes.length !== 0 || feed.cursor !== page.next_cursor) {
+        feed.cursor = page.next_cursor;
+        await this.deps.state.saveFeed(feed);
+      }
       if (!page.has_more) return synced;
     }
   }
@@ -144,8 +152,14 @@ export class Sorter {
       log(`object ${head.object_id} is not readable: ${String(error)}`);
       return revision;
     }
-    if (opened.kind === "thought")
-      return { kind: "thought", revision_id: head.revision_id };
+    if (opened.kind === "thought") {
+      const object: FeedObject = {
+        kind: "thought",
+        revision_id: head.revision_id,
+      };
+      this.openedThoughts.set(object, opened);
+      return object;
+    }
     if (opened.kind === "card") {
       const { cluster, thought_id } = opened.manifest;
       return {
@@ -158,24 +172,21 @@ export class Sorter {
     return revision;
   }
 
-  private clusters(feed: Feed): Cluster[] {
-    const byKey = new Map<string, Cluster>();
-    for (const object of Object.values(feed.objects)) {
-      if (object.kind !== "card" || byKey.has(object.cluster.key)) continue;
-      byKey.set(object.cluster.key, {
-        hue: clusterHue(object.cluster.key),
-        key: object.cluster.key,
-        name: object.cluster.name,
-      });
-    }
-    return [...byKey.values()];
-  }
-
   /** Write a card for every thought without one whose retry, if any, is due. */
   private async sortUnfiled(feed: Feed): Promise<number> {
     const filed = new Set<string>();
+    const clusters: Cluster[] = [];
+    const clusterKeys = new Set<string>();
+    function addCluster(cluster: Pick<Cluster, "key" | "name">) {
+      if (!clusterKeys.has(cluster.key)) {
+        clusters.push({ ...cluster, hue: clusterHue(cluster.key) });
+        clusterKeys.add(cluster.key);
+      }
+    }
     for (const object of Object.values(feed.objects)) {
-      if (object.kind === "card") filed.add(object.thought_id);
+      if (object.kind !== "card") continue;
+      filed.add(object.thought_id);
+      addCluster(object.cluster);
     }
     let sorted = 0;
     for (const [thoughtId, object] of Object.entries(feed.objects)) {
@@ -184,7 +195,7 @@ export class Sorter {
       const now = this.deps.client.nowUtcMs();
       if (attempt !== undefined && now < attempt.next_at_utc_ms) continue;
       try {
-        const card = await this.file(feed, thoughtId, object.revision_id, now);
+        const card = await this.file(clusters, thoughtId, object, now);
         delete feed.attempts[thoughtId];
         filed.add(thoughtId);
         if (card === null) {
@@ -198,6 +209,7 @@ export class Sorter {
             revision_id: card.revisionId,
             thought_id: thoughtId,
           };
+          addCluster(card.cluster);
           sorted += 1;
           this.deps.log(
             `filed thought ${thoughtId} as "${card.title}" in ${card.cluster.name}`,
@@ -223,9 +235,9 @@ export class Sorter {
    * another sorter committed it first, and the change feed brings it here.
    */
   private async file(
-    feed: Feed,
+    clusters: Cluster[],
     thoughtId: string,
-    revisionId: string,
+    object: FeedObject,
     now: number,
   ): Promise<{
     cluster: Cluster;
@@ -234,14 +246,13 @@ export class Sorter {
     title: string;
   } | null> {
     const { client, identity, keys, model } = this.deps;
-    const opened = await openManifest(
-      keys,
-      await client.manifest(thoughtId, revisionId),
-    );
+    const revisionId = object.revision_id;
+    const opened =
+      this.openedThoughts.get(object) ??
+      (await openManifest(keys, await client.manifest(thoughtId, revisionId)));
     if (opened.kind !== "thought")
       throw new Error("head is no longer a thought");
     const thought = opened.manifest;
-    const clusters = this.clusters(feed);
     const card = buildCard({
       classification:
         thought.text.trim().length === 0
