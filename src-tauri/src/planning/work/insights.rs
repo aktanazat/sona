@@ -105,46 +105,49 @@ pub(crate) fn measure(
     let mut triage = Vec::new();
     let (mut accepted, mut declined) = (0, 0);
     let mut history = conn.prepare(
-        "SELECT at_ms, kind, from_value, to_value FROM planning_task_activity
-         WHERE task_id = ?1 AND kind IN ('created', 'status', 'accepted', 'declined', 'duplicate')
-         ORDER BY at_ms, rowid",
+        "SELECT selected.key, a.at_ms, a.kind, a.from_value, a.to_value
+         FROM json_each(?1) AS selected CROSS JOIN planning_task_activity a
+         WHERE a.task_id = selected.value AND a.kind IN ('created', 'status', 'accepted', 'declined', 'duplicate')
+         ORDER BY selected.key, a.at_ms, a.rowid",
     )?;
-    for item in items {
-        let rows = history.query_map([&item.id], |row| {
-            Ok((
-                row.get::<_, i64>(0)?,
-                row.get::<_, String>(1)?,
-                row.get::<_, Option<String>>(2)?,
-                row.get::<_, Option<String>>(3)?,
-            ))
-        })?;
-        let mut entered = None;
-        for (index, row) in rows.enumerate() {
-            let (at_ms, kind, from, to) = row?;
-            if index == 0 && kind != "created" && from.as_deref() == Some("triage") {
+    let ids = items.iter().map(|item| &item.id).collect::<Vec<_>>();
+    let mut rows = history.query([serde_json::to_string(&ids)?])?;
+    let mut previous = None;
+    let mut entered = None;
+    while let Some(row) = rows.next()? {
+        let index: usize = row.get(0)?;
+        let at_ms: i64 = row.get(1)?;
+        let kind: String = row.get(2)?;
+        let from: Option<String> = row.get(3)?;
+        let to: Option<String> = row.get(4)?;
+        if previous != Some(index) {
+            previous = Some(index);
+            entered = None;
+            let item = &items[index];
+            if kind != "created" && from.as_deref() == Some("triage") {
                 entered = Some(item.created_at_ms);
             }
-            match kind.as_str() {
-                "accepted" | "declined" => {
-                    let Some(start_ms) = entered.take() else {
-                        continue;
-                    };
-                    if !within(at_ms) {
-                        continue;
-                    }
-                    triage.push(Span {
-                        end_ms: at_ms,
-                        took_ms: (at_ms - start_ms).max(0),
-                    });
-                    if kind == "accepted" {
-                        accepted += 1;
-                    } else {
-                        declined += 1;
-                    }
+        }
+        match kind.as_str() {
+            "accepted" | "declined" => {
+                let Some(start_ms) = entered.take() else {
+                    continue;
+                };
+                if !within(at_ms) {
+                    continue;
                 }
-                _ => {
-                    entered = (to.as_deref() == Some("triage")).then(|| entered.unwrap_or(at_ms));
+                triage.push(Span {
+                    end_ms: at_ms,
+                    took_ms: (at_ms - start_ms).max(0),
+                });
+                if kind == "accepted" {
+                    accepted += 1;
+                } else {
+                    declined += 1;
                 }
+            }
+            _ => {
+                entered = (to.as_deref() == Some("triage")).then(|| entered.unwrap_or(at_ms));
             }
         }
     }
@@ -153,23 +156,24 @@ pub(crate) fn measure(
         let back = u32::try_from((now_ms - span.end_ms) / WEEK_MS).unwrap_or(u32::MAX);
         count - 1 - back.min(count - 1)
     };
-    let weeks = (0..count)
-        .map(|week| {
-            let end_ms = now_ms - i64::from(count - 1 - week) * WEEK_MS;
-            let took = |spans: &[Span]| {
-                WorkTiming::of(
-                    spans
-                        .iter()
-                        .filter(|span| week_of(span) == week)
-                        .map(|span| span.took_ms)
-                        .collect(),
-                )
-            };
+    let buckets = |spans: &[Span]| {
+        let mut weeks = vec![Vec::new(); count as usize];
+        for span in spans {
+            weeks[week_of(span) as usize].push(span.took_ms);
+        }
+        weeks
+    };
+    let weeks = buckets(&lead)
+        .into_iter()
+        .zip(buckets(&triage))
+        .enumerate()
+        .map(|(week, (lead, triage))| {
+            let end_ms = now_ms - i64::from(count - 1 - week as u32) * WEEK_MS;
             WorkInsightsWeek {
                 start_ms: (end_ms - WEEK_MS).max(from_ms),
                 end_ms,
-                lead: took(&lead),
-                triage: took(&triage),
+                lead: WorkTiming::of(lead),
+                triage: WorkTiming::of(triage),
             }
         })
         .collect();

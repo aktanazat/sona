@@ -316,30 +316,15 @@ fn activities(conn: &Connection, session_id: &str) -> Result<Vec<WorkSessionActi
 
 fn view(
     stored: Stored,
-    log: Vec<WorkSessionActivity>,
-    full: bool,
+    activities: Vec<WorkSessionActivity>,
+    last_activity_at_ms: Option<i64>,
+    last_agent_at_ms: Option<i64>,
+    question: Option<WorkSessionActivity>,
+    unread_prompts: Vec<WorkSessionActivity>,
     now_ms: i64,
 ) -> Result<WorkSession> {
     let plan: Vec<WorkPlanStep> = serde_json::from_str(&stored.plan_json)?;
-    let from_agent: Vec<&WorkSessionActivity> = log
-        .iter()
-        .filter(|activity| activity.kind.from_agent())
-        .collect();
-    let last_agent = from_agent.last().copied();
-    let last_activity_at_ms = log.last().map(|activity| activity.at_ms);
-    let question = view_question(&log).cloned();
-    let unread_prompts: Vec<WorkSessionActivity> = log
-        .iter()
-        .skip(
-            log.iter()
-                .rposition(|activity| activity.kind.from_agent())
-                .map_or(0, |at| at + 1),
-        )
-        .filter(|activity| activity.kind == WorkSessionActivityKind::Prompt)
-        .cloned()
-        .collect();
-    let heard_ms = last_agent
-        .map(|activity| activity.at_ms)
+    let heard_ms = last_agent_at_ms
         .into_iter()
         .chain(stored.heartbeat_at_ms)
         .max();
@@ -370,7 +355,7 @@ fn view(
         plan,
         question,
         unread_prompts,
-        activities: if full { log } else { Vec::new() },
+        activities,
         folder: stored.folder,
         watched: stored.watched_session.is_some(),
     })
@@ -379,7 +364,16 @@ fn view(
 pub(crate) fn session(conn: &Connection, id: &str, now_ms: i64) -> Result<WorkSession> {
     let found = stored(conn, id)?;
     let log = activities(conn, &found.id)?;
-    view(found, log, true, now_ms)
+    let last = log.last().map(|activity| activity.at_ms);
+    let agent = log.iter().rposition(|activity| activity.kind.from_agent());
+    let heard = agent.map(|i| log[i].at_ms);
+    let question = view_question(&log).cloned();
+    let prompts = log[agent.map_or(0, |i| i + 1)..]
+        .iter()
+        .filter(|activity| activity.kind == WorkSessionActivityKind::Prompt)
+        .cloned()
+        .collect();
+    view(found, log, last, heard, question, prompts, now_ms)
 }
 
 pub(crate) fn sessions(
@@ -390,20 +384,55 @@ pub(crate) fn sessions(
 ) -> Result<Vec<WorkSession>> {
     let task_id = task_id.map(store::uuid).transpose()?;
     let mut statement = conn.prepare(&format!(
-        "SELECT {SESSION_COLUMNS} FROM planning_agent_sessions
-         WHERE (?1 IS NULL OR task_id = ?1) AND (?2 = 0 OR ended_at_ms IS NULL)
-         ORDER BY created_at_ms DESC, id DESC"
+        "SELECT s.*, tail.at_ms, agent.at_ms, agent.rowid, agent.kind, tail.rowid
+         FROM (SELECT {SESSION_COLUMNS} FROM planning_agent_sessions
+               WHERE (?1 IS NULL OR task_id = ?1) AND (?2 = 0 OR ended_at_ms IS NULL)) s
+         LEFT JOIN planning_agent_activities tail ON tail.rowid = (
+             SELECT max(rowid) FROM planning_agent_activities WHERE session_id = s.id)
+         LEFT JOIN planning_agent_activities agent ON agent.rowid = (
+             SELECT max(rowid) FROM planning_agent_activities
+             WHERE session_id = s.id AND kind NOT IN ('prompt', 'stop'))
+         ORDER BY s.created_at_ms DESC, s.id DESC"
     ))?;
-    let found: Vec<Stored> = statement
-        .query_map(params![task_id, open], read_stored)?
-        .collect::<rusqlite::Result<_>>()?;
-    found
-        .into_iter()
-        .map(|stored| {
-            let log = activities(conn, &stored.id)?;
-            view(stored, log, false, now_ms)
-        })
-        .collect()
+    let mut messages = conn.prepare(&format!(
+        "SELECT {ACTIVITY_COLUMNS} FROM planning_agent_activities
+         WHERE session_id = ?1 AND rowid >= ?2 AND
+               ((rowid = ?2 AND kind = 'elicitation') OR kind = 'prompt') ORDER BY rowid"
+    ))?;
+    let mut rows = statement.query(params![task_id, open])?;
+    let mut summaries = Vec::new();
+    while let Some(row) = rows.next()? {
+        let stored = read_stored(row)?;
+        let agent: Option<i64> = row.get(14)?;
+        let kind: Option<String> = row.get(15)?;
+        let tail: Option<i64> = row.get(16)?;
+        let mut question = None;
+        let mut prompts = Vec::new();
+        if kind.as_deref() == Some("elicitation") || tail != agent {
+            for activity in messages.query_map(
+                params![&stored.id, agent.unwrap_or(i64::MIN)],
+                read_activity,
+            )? {
+                let activity = activity?;
+                if activity.kind == WorkSessionActivityKind::Prompt {
+                    question = None;
+                    prompts.push(activity);
+                } else {
+                    question = Some(activity);
+                }
+            }
+        }
+        summaries.push(view(
+            stored,
+            Vec::new(),
+            row.get(12)?,
+            row.get(13)?,
+            question,
+            prompts,
+            now_ms,
+        )?);
+    }
+    Ok(summaries)
 }
 
 fn text(value: Option<&str>) -> Option<String> {
@@ -822,7 +851,14 @@ pub(crate) fn watch(
         "INSERT OR IGNORE INTO planning_agent_sessions
             (id, task_id, agent, created_at_ms, folder, watched_session)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        params![id, task.id, agent, at_ms, watched.folder, watched.session_id],
+        params![
+            id,
+            task.id,
+            agent,
+            at_ms,
+            watched.folder,
+            watched.session_id
+        ],
     )?;
     conn.execute(
         "UPDATE planning_agent_sessions
@@ -1182,14 +1218,21 @@ mod tests {
             input: Some("cargo test".to_owned()),
         };
         let state = |id: &str, at: i64| session(&conn, id, at).expect("the record").state;
-        let first = watch(&conn, &task, "Claude Code", &step("start", Watched::Started), 1)
-            .expect("a kept start");
+        let first = watch(
+            &conn,
+            &task,
+            "Claude Code",
+            &step("start", Watched::Started),
+            1,
+        )
+        .expect("a kept start");
         assert_eq!(state(&first, 20_000), WorkSessionState::Active);
         for (event, kept, at) in [
             ("bash", bash(), 2),
             ("stop", Watched::Turn { message: None }, 3),
         ] {
-            let id = watch(&conn, &task, "Claude Code", &step(event, kept), at).expect("a kept step");
+            let id =
+                watch(&conn, &task, "Claude Code", &step(event, kept), at).expect("a kept step");
             assert_eq!(id, first);
         }
         let record = session(&conn, &first, 4).expect("the record");
@@ -1200,13 +1243,23 @@ mod tests {
         let kept: Vec<_> = record
             .activities
             .iter()
-            .map(|activity| (activity.kind, activity.action.as_deref(), activity.body.as_deref()))
+            .map(|activity| {
+                (
+                    activity.kind,
+                    activity.action.as_deref(),
+                    activity.body.as_deref(),
+                )
+            })
             .collect();
         assert_eq!(
             kept,
             [
                 (WorkSessionActivityKind::Action, Some("Bash"), None),
-                (WorkSessionActivityKind::Response, None, Some("Finished a turn")),
+                (
+                    WorkSessionActivityKind::Response,
+                    None,
+                    Some("Finished a turn")
+                ),
             ]
         );
         watch(&conn, &task, "Claude Code", &step("again", bash()), 5).expect("a kept step");

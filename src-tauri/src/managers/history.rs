@@ -396,6 +396,8 @@ pub(crate) static MIGRATIONS: &[M] = &[
     ),
     M::up(crate::planning::work::batches::SORT_MOVES_MIGRATION),
     M::up(crate::planning::work::sort::SORT_MIGRATION),
+    // Within a session, rowid is the append order even when clocks move backwards.
+    M::up("CREATE INDEX planning_agent_activity_order ON planning_agent_activities(session_id);"),
 ];
 
 const MAX_HISTORY_PAGE_SIZE: usize = 100;
