@@ -159,6 +159,7 @@ impl MeetingStore {
         session_id: MeetingSessionId,
         now_utc_ms: i64,
     ) -> Result<Option<TranscriptPurge>, StoreError> {
+        let privacy = self.share_privacy_fence()?;
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let current = session_row(&transaction, session_id)?;
@@ -239,6 +240,8 @@ impl MeetingStore {
             rows.collect::<Result<Vec<_>, _>>()?
         };
         drop(connection);
+        self.clear_moment_previews(session_id)?;
+        drop(privacy);
         let path = validated_relative(&self.root, &id(session_id))?;
         match fs::remove_dir_all(&path) {
             Ok(()) => {}

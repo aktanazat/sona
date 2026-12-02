@@ -2377,6 +2377,7 @@ pub struct MeetingStore {
     // A destructive write revokes any unread descriptors from a page already
     // outside the DB guard. Publication and page reads share `connection`.
     audio_read_epoch: AtomicU64,
+    moment_previews: Mutex<HashMap<Uuid, crate::shared_pages::MomentPreviewFiles>>,
     master_key: Arc<MeetingStorageKey>,
     /// Told of every source-health verdict once it is on disk. The verdicts
     /// are written from the track workers, which have no way to reach the
@@ -2474,6 +2475,7 @@ impl MeetingStore {
             reader: Mutex::new(reader),
             trend_metrics: Mutex::default(),
             audio_read_epoch: AtomicU64::default(),
+            moment_previews: Mutex::default(),
             master_key: Arc::new(master_key),
             health_listener: OnceLock::new(),
             user_name_source: OnceLock::new(),
@@ -3709,6 +3711,47 @@ impl MeetingStore {
 
     pub fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// Serializes publication with disclosure-changing writes across GUI and CLI
+    /// processes without taking the SQLite writer away from track workers.
+    pub(crate) fn share_privacy_fence(&self) -> Result<File, StoreError> {
+        let path = self.root.join(".share-privacy.lock");
+        let file = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)?;
+        set_private_file_permissions(&path)?;
+        file.lock()?;
+        Ok(file)
+    }
+
+    pub(crate) fn moment_preview_parent(&self, session_id: MeetingSessionId) -> PathBuf {
+        self.root.join(id(session_id)).join(".moment-previews")
+    }
+
+    pub(crate) fn own_moment_preview(
+        &self,
+        owner: Uuid,
+        files: crate::shared_pages::MomentPreviewFiles,
+    ) -> Result<(), StoreError> {
+        self.moment_previews.lock().map_err(|_| StoreError::Unavailable)?.insert(owner, files);
+        Ok(())
+    }
+
+    pub(crate) fn release_moment_preview(&self, owner: Uuid) -> Result<(), StoreError> {
+        let files = self.moment_previews.lock().map_err(|_| StoreError::Unavailable)?.remove(&owner);
+        drop(files);
+        Ok(())
+    }
+
+    fn clear_moment_previews(&self, session_id: MeetingSessionId) -> Result<(), StoreError> {
+        match fs::remove_dir_all(self.moment_preview_parent(session_id)) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.into()),
+        }
     }
 
     pub fn diarization_model_directory(&self) -> PathBuf {
@@ -6702,6 +6745,7 @@ impl MeetingStore {
         expected_revision: u64,
         cause: DeletionCause,
     ) -> Result<(OperationReceipt, MeetingDeletionJobId), StoreError> {
+        let _privacy = self.share_privacy_fence()?;
         if let Some(receipt) = self.operation_receipt(operation_id)? {
             let job_id = receipt
                 .effect_ids
@@ -6709,6 +6753,9 @@ impl MeetingStore {
                 .and_then(|value| parse_uuid(value).ok())
                 .map(MeetingDeletionJobId::from_uuid)
                 .ok_or(StoreError::Corrupt)?;
+            if let Some(session) = receipt.session_id {
+                self.clear_moment_previews(session)?;
+            }
             return Ok((receipt, job_id));
         }
         let mutation = StoreMutation {
@@ -6819,6 +6866,8 @@ impl MeetingStore {
         insert_operation_receipt(&transaction, &receipt, now)?;
         self.revoke_audio_read_pages();
         transaction.commit()?;
+        drop(connection);
+        self.clear_moment_previews(session_id)?;
         Ok((receipt, job_id))
     }
 
@@ -6858,6 +6907,7 @@ impl MeetingStore {
         let live = validated_relative(&self.root, &job.live_relative_path)?;
         let trash = validated_relative(&self.root, &job.trash_relative_path)?;
         if live.exists() {
+            self.clear_moment_previews(MeetingSessionId::from_uuid(parse_uuid(&job.session_id)?))?;
             if let Some(parent) = trash.parent() {
                 ensure_private_directory(parent)?;
             }
@@ -6996,6 +7046,7 @@ impl MeetingStore {
         job_id: MeetingDeletionJobId,
         now_utc_ms: i64,
     ) -> Result<MeetingSessionId, StoreError> {
+        let _privacy = self.share_privacy_fence()?;
         let (trash_relative_path, bundle_json, deleted_at_utc_ms, cause) = self
             .connection()?
             .query_row(
@@ -13356,17 +13407,15 @@ mod tests {
         let mut writer = store
             .open_track_writer(session_id, track_id, storage)
             .unwrap();
-        for (sequence, (start_ms, duration_ms, value)) in [
+        for (sequence, (start_ms, duration_ms, value)) in (0_u64..).zip([
             (100, 20, 0.75),
             (190, 5, 0.75),
             (80, 80, 0.25),
             (150, 20, 0.5),
             (190, 20, 0.5),
-        ]
-        .into_iter()
-        .enumerate()
+        ])
         {
-            let mut packet = captured_packet(track_id, sequence as u64, Some(start_ms * 1_000_000));
+            let mut packet = captured_packet(track_id, sequence, Some(start_ms * 1_000_000));
             packet.frame_count = duration_ms * 48;
             let samples = vec![value; packet.frame_count as usize];
             writer.accept(packet, &samples).unwrap();

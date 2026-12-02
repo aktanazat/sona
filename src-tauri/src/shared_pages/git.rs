@@ -17,10 +17,12 @@ const COMMIT_MESSAGE: &str = "Update shared pages";
 
 /// Fetches `remote` into the clone at `dir`, resets the working tree to
 /// what is live, lets `apply` rewrite it, and pushes the result.
-pub(crate) fn publish(
+/// The authorization guard belongs to one attempted push, not its preparation.
+pub(crate) fn publish<G>(
     dir: &Path,
     remote: &str,
     mut apply: impl FnMut(&Path) -> Result<(), SharedPagesError>,
+    mut authorize: impl FnMut() -> Result<G, SharedPagesError>,
 ) -> Result<(), SharedPagesError> {
     prepare_clone(dir, remote)?;
     let mut retried = false;
@@ -35,7 +37,10 @@ pub(crate) fn publish(
             live.as_deref().unwrap_or_default()
         );
         let refspec = format!("{commit}:refs/heads/main");
-        let pushed = run(dir, &["push", "--quiet", &lease, "origin", &refspec])?;
+        let pushed = {
+            let _privacy = authorize()?;
+            run(dir, &["push", "--quiet", &lease, "origin", &refspec])?
+        };
         if pushed.status.success() {
             let upkeep: [&[&str]; 4] = [
                 &["update-ref", "refs/remotes/origin/main", commit.as_str()],

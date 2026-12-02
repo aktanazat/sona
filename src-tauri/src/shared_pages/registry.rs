@@ -4,7 +4,7 @@
 
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::Write;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -206,13 +206,22 @@ impl Paths {
     /// Holds `.lock` exclusively; the GUI core and the CLI are separate
     /// processes. Waits briefly, then refuses with `locked`.
     pub(crate) fn lock(&self) -> Result<Lock, SharedPagesError> {
+        self.lock_file(".lock")
+    }
+
+    /// The working tree is shared across processes, independently of the registry.
+    pub(super) fn publication_lock(&self) -> Result<Lock, SharedPagesError> {
+        self.lock_file(".publish.lock")
+    }
+
+    fn lock_file(&self, name: &str) -> Result<Lock, SharedPagesError> {
         fs::create_dir_all(&self.root).map_err(io_failed)?;
         let file = OpenOptions::new()
             .create(true)
             .truncate(false)
             .write(true)
             .mode(0o600)
-            .open(self.root.join(".lock"))
+            .open(self.root.join(name))
             .map_err(io_failed)?;
         let started = Instant::now();
         loop {
@@ -236,6 +245,82 @@ impl Paths {
 /// Released when dropped.
 pub(crate) struct Lock {
     _file: File,
+}
+
+/// A native sheet owns this directory through the store, never through a draft.
+pub(crate) struct MomentPreviewFiles {
+    pub(super) dir: PathBuf,
+    _lease: File,
+}
+
+impl MomentPreviewFiles {
+    pub(super) fn create(parent: &Path) -> Result<Self, SharedPagesError> {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)
+            .map_err(io_failed)?;
+        // A surviving lease belongs to another sheet or process; a crashed
+        // owner no longer holds the lock. Creation and purge share the fence.
+        for entry in fs::read_dir(parent).map_err(io_failed)? {
+            let entry = entry.map_err(io_failed)?;
+            if !entry.file_type().map_err(io_failed)?.is_dir() {
+                continue;
+            }
+            let path = entry.path();
+            match OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(path.join(".lease"))
+            {
+                Ok(lease) => match lease.try_lock() {
+                    Ok(()) => remove_preview_dir(&path).map_err(io_failed)?,
+                    Err(TryLockError::WouldBlock) => {}
+                    Err(TryLockError::Error(error)) => return Err(io_failed(error)),
+                },
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                    remove_preview_dir(&path).map_err(io_failed)?;
+                }
+                Err(error) => return Err(io_failed(error)),
+            }
+        }
+        let dir = parent.join(uuid::Uuid::new_v4().to_string());
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&dir)
+            .map_err(io_failed)?;
+        let lease = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(dir.join(".lease"))
+            .and_then(|lease| {
+                lease.lock()?;
+                Ok(lease)
+            });
+        match lease {
+            Ok(lease) => Ok(Self { dir, _lease: lease }),
+            Err(error) => {
+                let _ = remove_preview_dir(&dir);
+                Err(io_failed(error))
+            }
+        }
+    }
+}
+
+impl Drop for MomentPreviewFiles {
+    fn drop(&mut self) {
+        if let Err(error) = remove_preview_dir(&self.dir) {
+            log::warn!("Could not clear an automatic moment preview: {error}");
+        }
+    }
+}
+
+fn remove_preview_dir(path: &Path) -> std::io::Result<()> {
+    match fs::remove_dir_all(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        other => other,
+    }
 }
 
 fn read_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>, SharedPagesError> {

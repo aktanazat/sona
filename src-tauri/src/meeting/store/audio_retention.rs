@@ -71,6 +71,7 @@ impl MeetingStore {
         session_id: MeetingSessionId,
         now_utc_ms: i64,
     ) -> Result<bool, StoreError> {
+        let privacy = self.share_privacy_fence()?;
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let current = session_row(&transaction, session_id)?;
@@ -140,6 +141,8 @@ impl MeetingStore {
         };
         transaction.commit()?;
         drop(connection);
+        self.clear_moment_previews(session_id)?;
+        drop(privacy);
         let session = validated_relative(&self.root, &id(session_id))?;
         ignore_missing(fs::remove_dir_all(session.join("tracks")))?;
         for object_id in staged {
