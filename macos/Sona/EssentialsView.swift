@@ -2,10 +2,6 @@ import SwiftUI
 
 /// The decisions a person makes once: the shortcuts, the microphone, the
 /// language, whether Sona makes a noise, and whether it starts with the Mac.
-///
-/// One surface, no headings — the tab above already names the page, and a
-/// list this short reads at once. The meeting rows belong to another slice
-/// and arrive through `meetingRows`, which is the last thing on the page.
 struct EssentialsView<MeetingRows: View>: View {
     let store: SettingsStore
     let activeInput: String?
@@ -15,36 +11,42 @@ struct EssentialsView<MeetingRows: View>: View {
         Page {
             PageTitle("Essentials", subtitle: "")
             ErrorNote(store.error)
-            Card {
-                ShortcutCaptureRow(store: store, id: "transcribe")
-                ToggleRow(
-                    title: "Push to talk",
-                    detail: BindingCopy.pushToTalkDetail(store.settings.pushToTalk),
-                    isOn: Binding(
-                        get: { store.settings.pushToTalk },
-                        set: { value in Task { await store.setPushToTalk(value) } }
+            PageSection("Recording controls") {
+                Card {
+                    ShortcutCaptureRow(store: store, id: "transcribe")
+                    ToggleRow(
+                        title: "Push to talk",
+                        detail: BindingCopy.pushToTalkDetail(store.settings.pushToTalk),
+                        isOn: Binding(
+                            get: { store.settings.pushToTalk },
+                            set: { value in Task { await store.setPushToTalk(value) } }
+                        )
                     )
-                )
-                ChoiceRow(
-                    title: "Mouse shortcut",
-                    detail: "The selected button is reserved for dictation. Requires Accessibility.",
-                    choices: MouseDictationButton.allCases,
-                    label: \.label,
-                    selection: Binding(
-                        get: { store.settings.mouseDictationButton },
-                        set: { value in Task { await store.setMouseDictationButton(value) } }
+                    ChoiceRow(
+                        title: "Mouse shortcut",
+                        detail: "The selected button is reserved for dictation. Requires Accessibility.",
+                        choices: MouseDictationButton.allCases,
+                        label: \.label,
+                        selection: Binding(
+                            get: { store.settings.mouseDictationButton },
+                            set: { value in Task { await store.setMouseDictationButton(value) } }
+                        )
                     )
-                )
-                .disabled(store.isBusy("mouse_dictation_button"))
-                MicrophoneRow(store: store, activeInput: activeInput)
-                /// The spoken language, beside the microphone that hears it.
-                /// The list narrows to what the loaded model can recognize,
-                /// so a one-language model offers one language rather than a
-                /// hundred it would ignore.
-                LanguageRow(store: store)
-                SoundsRow(store: store)
-                LoginItemRow(store: store)
-                meetingRows()
+                    .disabled(store.isBusy("mouse_dictation_button"))
+                }
+            }
+            PageSection("Audio & language") {
+                Card {
+                    MicrophoneRow(store: store, activeInput: activeInput)
+                    LanguageRow(store: store)
+                    SoundsRow(store: store)
+                }
+            }
+            PageSection("Startup & detection") {
+                Card {
+                    LoginItemRow(store: store)
+                    meetingRows()
+                }
             }
         }
     }

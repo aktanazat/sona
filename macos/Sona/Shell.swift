@@ -919,7 +919,7 @@ private struct FavoriteFolderRow: View {
 /// How far the floating sidebar sits inside the window's edges.
 private let sidebarInset: CGFloat = 6
 
-private extension View {
+extension View {
     /// The sidebar is navigation, the layer Liquid Glass is for: with the
     /// glass material it floats as a glass pane inset from the window's
     /// edges, its corners concentric with the window's, over the page's own
