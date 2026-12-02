@@ -1,24 +1,26 @@
 use super::{payloads, types::*, webhook};
 use reqwest::{Client, Method};
 use serde_json::{json, Value};
-use std::{collections::BTreeSet, time::Duration};
+use std::{collections::BTreeSet, sync::LazyLock, time::Duration};
 
-fn client() -> Result<Client, String> {
-    Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(25))
-        .build()
-        .map_err(|_| "Could not prepare a secure connection.".into())
+fn client() -> Result<&'static Client, String> {
+    static CLIENT: LazyLock<Result<Client, &'static str>> = LazyLock::new(|| {
+        Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .timeout(Duration::from_secs(25))
+            .build()
+            .map_err(|_| "Could not prepare a secure connection.")
+    });
+    CLIENT.as_ref().map_err(|error| (*error).into())
 }
 
 async fn api(
-    client: &Client,
     credential: &Credential,
     method: Method,
     url: &str,
     body: Option<&impl serde::Serialize>,
 ) -> Result<Value, String> {
-    let mut request = client.request(method, url).bearer_auth(&credential.token);
+    let mut request = client()?.request(method, url).bearer_auth(&credential.token);
     if url.starts_with("https://api.notion.com/") {
         request = request.header("Notion-Version", "2022-06-28");
     }
@@ -119,10 +121,8 @@ pub(crate) async fn send(
         .await?;
         return Ok(None);
     }
-    let client = client()?;
     match connection.kind {
         SlackBot => post_slack_with(
-            &client,
             connection,
             credential,
             &format!("*{}*\n\n{}", document.title, document.notes),
@@ -133,7 +133,6 @@ pub(crate) async fn send(
             let database = connection.kind == NotionDatabase;
             let property = if database {
                 let data = api(
-                    &client,
                     credential,
                     Method::GET,
                     &format!("https://api.notion.com/v1/databases/{}", connection.target),
@@ -154,7 +153,6 @@ pub(crate) async fn send(
             };
             let payload = payloads::notion(document, &connection.target, database, &property)?;
             let data = api(
-                &client,
                 credential,
                 Method::POST,
                 "https://api.notion.com/v1/pages",
@@ -172,7 +170,7 @@ pub(crate) async fn send(
                 if document.attendee_emails.is_empty() {
                     return Err("This meeting has no attendee email addresses to match in HubSpot. Choose a contact ID in Connections.".into());
                 }
-                let data = api(&client,credential,Method::POST,"https://api.hubapi.com/crm/v3/objects/contacts/search",Some(&json!({
+                let data = api(credential,Method::POST,"https://api.hubapi.com/crm/v3/objects/contacts/search",Some(&json!({
                     "filterGroups":[{"filters":[{"propertyName":"email","operator":"IN","values":document.attendee_emails}]}],
                     "properties":["email"],"limit":100}))).await?;
                 let mut contacts = Vec::new();
@@ -198,7 +196,6 @@ pub(crate) async fn send(
                 return Err("No existing HubSpot contacts match this meeting's attendees. No note was created.".into());
             }
             let data = api(
-                &client,
                 credential,
                 Method::POST,
                 "https://api.hubapi.com/crm/v3/objects/notes",
@@ -216,7 +213,8 @@ pub(crate) async fn send(
                 "companies"
             };
             let target = if connection.target.is_empty() {
-                let mut records = BTreeSet::new();
+                const AMBIGUOUS: &str = "Choose one Attio record ID in Connections. The attendees did not match exactly one existing record. No note was created.";
+                let mut match_id = None;
                 let values: BTreeSet<&str> = document
                     .attendee_emails
                     .iter()
@@ -228,6 +226,7 @@ pub(crate) async fn send(
                         }
                     })
                     .collect();
+                let url = format!("https://api.attio.com/v2/objects/{object}/records/query");
                 for value in values {
                     let filter = if object == "people" {
                         json!({"email_addresses":{"email_address":{"$eq":value}}})
@@ -235,10 +234,9 @@ pub(crate) async fn send(
                         json!({"domains":{"domain":{"$eq":value}}})
                     };
                     let data = api(
-                        &client,
                         credential,
                         Method::POST,
-                        &format!("https://api.attio.com/v2/objects/{object}/records/query"),
+                        &url,
                         Some(&json!({"filter":filter,"limit":2})),
                     )
                     .await?;
@@ -246,21 +244,19 @@ pub(crate) async fn send(
                         .as_array()
                         .ok_or("Attio returned an unreadable record list.")?
                     {
-                        records.insert(string_id(record, "/id/record_id")?);
+                        let id = string_id(record, "/id/record_id")?;
+                        match &match_id {
+                            Some(previous) if previous != &id => return Err(AMBIGUOUS.into()),
+                            Some(_) => {}
+                            None => match_id = Some(id),
+                        }
                     }
                 }
-                if records.len() != 1 {
-                    return Err("Choose one Attio record ID in Connections. The attendees did not match exactly one existing record. No note was created.".into());
-                }
-                records
-                    .into_iter()
-                    .next()
-                    .ok_or("No matching Attio record was found.")?
+                match_id.ok_or(AMBIGUOUS)?
             } else {
                 connection.target.clone()
             };
             let data = api(
-                &client,
                 credential,
                 Method::POST,
                 "https://api.attio.com/v2/notes",
@@ -280,8 +276,7 @@ pub(crate) async fn send(
                     url.query_pairs_mut()
                         .append_pair("term", email)
                         .append_pair("page_size", "100");
-                    let data =
-                        api(&client, credential, Method::GET, url.as_str(), None::<&()>).await?;
+                    let data = api(credential, Method::GET, url.as_str(), None::<&()>).await?;
                     for person in data["persons"]
                         .as_array()
                         .ok_or("Affinity returned an unreadable person list.")?
@@ -310,7 +305,6 @@ pub(crate) async fn send(
                 return Err("No existing Affinity people match this meeting's attendees. No note was created.".into());
             }
             let data = api(
-                &client,
                 credential,
                 Method::POST,
                 "https://api.affinity.co/notes",
@@ -326,14 +320,12 @@ pub(crate) async fn send(
 }
 
 async fn post_slack_with(
-    client: &Client,
     connection: &Connection,
     credential: &Credential,
     text: &str,
 ) -> Result<RemoteUndo, String> {
     let payload = payloads::slack(text, Some(&connection.target))?;
     let data = api(
-        client,
         credential,
         Method::POST,
         "https://slack.com/api/chat.postMessage",
@@ -353,9 +345,7 @@ pub(crate) async fn post_slack(
     delivery: &str,
 ) -> Result<Option<RemoteUndo>, String> {
     match connection.kind {
-        ConnectionKind::SlackBot => post_slack_with(&client()?, connection, credential, text)
-            .await
-            .map(Some),
+        ConnectionKind::SlackBot => post_slack_with(connection, credential, text).await.map(Some),
         ConnectionKind::SlackWebhook => {
             let body = serde_json::to_vec(&payloads::slack(text, None)?)
                 .map_err(|_| "Could not prepare this message.")?;
@@ -371,7 +361,6 @@ pub(crate) async fn test(
     credential: &Credential,
 ) -> Result<String, String> {
     use ConnectionKind::*;
-    let client = client()?;
     match connection.kind {
         SlackWebhook => {
             post_slack(
@@ -388,7 +377,6 @@ pub(crate) async fn test(
         }
         SlackBot => {
             api(
-                &client,
                 credential,
                 Method::POST,
                 "https://slack.com/api/auth.test",
@@ -396,7 +384,6 @@ pub(crate) async fn test(
             )
             .await?;
             api(
-                &client,
                 credential,
                 Method::GET,
                 &format!(
@@ -414,7 +401,6 @@ pub(crate) async fn test(
                 "databases"
             };
             api(
-                &client,
                 credential,
                 Method::GET,
                 &format!("https://api.notion.com/v1/{kind}/{}", connection.target),
@@ -424,7 +410,6 @@ pub(crate) async fn test(
         }
         Hubspot => {
             api(
-                &client,
                 credential,
                 Method::GET,
                 "https://api.hubapi.com/crm/v3/objects/contacts?limit=1",
@@ -434,7 +419,6 @@ pub(crate) async fn test(
         }
         AttioPerson | AttioCompany => {
             api(
-                &client,
                 credential,
                 Method::GET,
                 "https://api.attio.com/v2/objects",
@@ -444,7 +428,6 @@ pub(crate) async fn test(
         }
         Affinity => {
             api(
-                &client,
                 credential,
                 Method::GET,
                 "https://api.affinity.co/auth/whoami",
@@ -457,11 +440,9 @@ pub(crate) async fn test(
 }
 
 pub(crate) async fn undo(credential: &Credential, receipt: &RemoteUndo) -> Result<(), String> {
-    let client = client()?;
     match receipt {
         RemoteUndo::Slack { channel, timestamp } => {
             api(
-                &client,
                 credential,
                 Method::POST,
                 "https://slack.com/api/chat.delete",
@@ -471,7 +452,6 @@ pub(crate) async fn undo(credential: &Credential, receipt: &RemoteUndo) -> Resul
         }
         RemoteUndo::Notion { page_id } => {
             api(
-                &client,
                 credential,
                 Method::PATCH,
                 &format!("https://api.notion.com/v1/pages/{page_id}"),
@@ -481,7 +461,6 @@ pub(crate) async fn undo(credential: &Credential, receipt: &RemoteUndo) -> Resul
         }
         RemoteUndo::Hubspot { note_id } => {
             api(
-                &client,
                 credential,
                 Method::DELETE,
                 &format!("https://api.hubapi.com/crm/v3/objects/notes/{note_id}"),
@@ -491,7 +470,6 @@ pub(crate) async fn undo(credential: &Credential, receipt: &RemoteUndo) -> Resul
         }
         RemoteUndo::Attio { note_id } => {
             api(
-                &client,
                 credential,
                 Method::DELETE,
                 &format!("https://api.attio.com/v2/notes/{note_id}"),
@@ -501,7 +479,6 @@ pub(crate) async fn undo(credential: &Credential, receipt: &RemoteUndo) -> Resul
         }
         RemoteUndo::Affinity { note_id } => {
             api(
-                &client,
                 credential,
                 Method::DELETE,
                 &format!("https://api.affinity.co/notes/{note_id}"),
