@@ -249,14 +249,27 @@ final class MeetingLiveStore {
     // MARK: Capture, while it runs
 
     private(set) var live: MeetingReviewSnapshot? {
-        didSet { anchorClocks(read: live?.session) }
+        didSet {
+            anchorClocks(read: live?.session)
+            if live?.session.sessionId != oldValue?.session.sessionId
+                || (oldValue?.session.phase.isActive == true && live?.session.phase.isActive != true) {
+                resetProvisional()
+            }
+        }
     }
     /// The words recognized so far by the pass that runs during capture.
     /// Separate from `live.transcript`, which is the stored reading and is
     /// empty until the meeting stops.
-    private(set) var provisional: [MeetingProvisionalSegment] = [] {
-        didSet { scheduleRecall() }
+    var provisional: [MeetingProvisionalSegment] { transcriptReading.segments }
+
+    private let transcriptReading = MeetingProvisionalReading()
+
+    func provisionalAnchor(_ segment: MeetingProvisionalSegment) -> String {
+        "live-\(transcriptReading.cursor?.streamId.uuidString ?? "")-\(segment.segmentId)"
     }
+    @ObservationIgnored private var provisionalTask: Task<Void, Never>?
+    @ObservationIgnored private var provisionalDirty = false
+    @ObservationIgnored private var liveReadGeneration = 0
     /// The clock of each capture a surface shows, by session: the live
     /// screen's, the panel's, and a ritual card's, which are one session
     /// unless two captures overlap. Only `anchorClocks` writes it, on every
@@ -355,6 +368,8 @@ final class MeetingLiveStore {
     let places: PlaceReadings
     @ObservationIgnored private var suggestionTask: Task<Void, Never>?
     @ObservationIgnored private var liveTask: Task<Void, Never>?
+    @ObservationIgnored private var refreshWatched = false
+    @ObservationIgnored private var refreshRecovery = false
     @ObservationIgnored private var expiryTask: Task<Void, Never>?
 
     init(core: Core) {
@@ -386,8 +401,7 @@ final class MeetingLiveStore {
             guard let self, let retracted: RitualRetractedEvent = try? Core.payload(line) else { return }
             if self.ritual?.ritualId == retracted.ritualId { self.clearRitual() }
         }
-        // A phase, a source's health or a word of transcript changed. The
-        // screen a person is looking at is the session, so re-read it.
+        // Capture status and durable words can change independently.
         for name in [
             CoreEvent.meetingSessionChanged,
             CoreEvent.meetingTranscriptChanged,
@@ -396,6 +410,11 @@ final class MeetingLiveStore {
             core.observe(name) { [weak self] line in
                 self?.sessionChanged(line)
             }
+        }
+        core.observe(CoreEvent.meetingLiveTranscriptChanged) { [weak self] line in
+            guard let payload: MeetingEventPayload = try? Core.payload(line),
+                  let sessionId = payload.sessionId else { return }
+            self?.queueProvisional(sessionId)
         }
         core.observe(CoreEvent.meetingRemoved) { [weak self] line in
             guard let self else { return }
@@ -436,12 +455,17 @@ final class MeetingLiveStore {
     /// left unfinished, whether anything here can write notes, and the panel's
     /// own recording if one is running.
     func start() async {
+        // AppModel calls this again once a new socket is ready. Neither an
+        // old cursor nor an in-flight read can belong to the new core.
+        resetProvisional()
+        liveReadGeneration += 1
+        await refreshSession()
+        await loadActive()
         loadSettings()
         await loadDetection()
         await loadSuggestions()
         await loadRecovery()
         await loadEngine()
-        await loadActive()
     }
 
     // MARK: - Reading the core
@@ -579,13 +603,22 @@ final class MeetingLiveStore {
         let touched = payload?.sessionId
         let watching = live?.session.sessionId ?? gate?.sessionId
         let watched = touched == nil || touched == watching
-        liveTask?.cancel()
+        refreshWatched = refreshWatched || watched
+        refreshRecovery = refreshRecovery || !watched
+        guard liveTask == nil else { return }
         liveTask = Task { [weak self] in
             try? await Task.sleep(for: MeetingLiveStore.eventSettle)
-            guard !Task.isCancelled, let self else { return }
-            if watched { await self.refreshSession() }
-            await self.loadActive()
-            if !watched { await self.loadRecovery() }
+            guard let self else { return }
+            repeat {
+                let watched = self.refreshWatched
+                let recovery = self.refreshRecovery
+                self.refreshWatched = false
+                self.refreshRecovery = false
+                if watched { await self.refreshSession() }
+                await self.loadActive()
+                if recovery { await self.loadRecovery() }
+            } while self.refreshWatched || self.refreshRecovery
+            self.liveTask = nil
         }
     }
 
@@ -595,48 +628,67 @@ final class MeetingLiveStore {
             await adoptLive(sessionId, whileShown: true)
             return
         }
-        guard let sessionId = gate?.sessionId, let snapshot = await read(sessionId) else { return }
+        guard let sessionId = gate?.sessionId, let snapshot = await read(sessionId),
+              gate?.sessionId == sessionId else { return }
         gate = snapshot.session
     }
 
-    /// The live screen's one read: the session, and the words its running
-    /// capture has recognized. A read that fails leaves the last snapshot
-    /// standing — the recording is still running, and a screen with no Stop
-    /// on it would be the worse answer — and says so in the error line.
-    /// A refresh reads `whileShown`: a stop or a discard that closed the
-    /// screen while the read was out must not have it reopened by the read.
+    /// Status is independent of provisional words. A failed read leaves the
+    /// last snapshot standing so a running capture still has a Stop button.
     private func adoptLive(_ sessionId: MeetingSessionId, whileShown: Bool = false) async {
-        guard let snapshot = await read(sessionId) else { return }
+        let generation = liveReadGeneration
+        guard let snapshot = await read(sessionId, closingIfMissing: true),
+              generation == liveReadGeneration else { return }
+        if let current = live?.session, current.sessionId == sessionId,
+           current.revision > snapshot.session.revision { return }
         if whileShown, live?.session.sessionId != sessionId { return }
         live = snapshot
-        if snapshot.session.phase.isActive {
-            let words = await readProvisional(sessionId)
-            guard live?.session.sessionId == sessionId, live?.session.phase.isActive == true else { return }
-            provisional = words
-        } else {
-            provisional = []
-        }
+        if transcriptReading.cursor == nil { queueProvisional(sessionId) }
         if notesSessionId != sessionId {
             await loadLiveNotes(sessionId)
         }
     }
 
-    private func read(_ sessionId: MeetingSessionId) async -> MeetingReviewSnapshot? {
+    private func read(_ sessionId: MeetingSessionId, closingIfMissing: Bool = false) async -> MeetingReviewSnapshot? {
+        let generation = liveReadGeneration
         do {
             return try await core.request("meeting_get", MeetingRequest.session(sessionId))
         } catch {
+            if closingIfMissing, generation == liveReadGeneration, live?.session.sessionId == sessionId,
+               (error as? CoreError)?.remote(as: MeetingCommandError.self) == .notFound {
+                closeLive()
+            }
             self.error = reason(error)
             return nil
         }
     }
 
-    private func readProvisional(_ sessionId: MeetingSessionId) async -> [MeetingProvisionalSegment] {
-        let transcript: MeetingProvisionalTranscript? = try? await core.request(
-            "meeting_live_transcript", MeetingRequest.session(sessionId))
-        guard let transcript, transcript.sessionId == sessionId,
-              live?.session.sessionId == sessionId,
-              transcript.segments.count >= provisional.count else { return provisional }
-        return transcript.segments
+    private func resetProvisional() {
+        provisionalTask?.cancel()
+        provisionalTask = nil
+        provisionalDirty = false
+        transcriptReading.apply(.ended)
+    }
+
+    /// One read at a time, including a catch-up read when an event arrives
+    /// while the reply is already on its way. No status or list RPC here.
+    private func queueProvisional(_ sessionId: MeetingSessionId) {
+        guard live?.session.sessionId == sessionId, live?.session.phase.isActive == true else { return }
+        provisionalDirty = true
+        guard provisionalTask == nil else { return }
+        provisionalTask = Task { [weak self] in
+            guard let self else { return }
+            while self.provisionalDirty && !Task.isCancelled {
+                self.provisionalDirty = false
+                let reading: MeetingProvisionalTranscript? = try? await self.core.request(
+                    "meeting_live_transcript",
+                    MeetingProvisionalRequest(sessionId: sessionId, after: self.transcriptReading.cursor))
+                guard !Task.isCancelled else { return }
+                guard let reading, reading.sessionId == sessionId else { continue }
+                if self.transcriptReading.apply(reading.update) { self.scheduleRecall() }
+            }
+            if !Task.isCancelled { self.provisionalTask = nil }
+        }
     }
 
     /// The gate, for a preflight the core created on this screen's behalf.
@@ -956,12 +1008,13 @@ final class MeetingLiveStore {
                 return
             }
             gate = nil
-            provisional = []
+            let generation = liveReadGeneration
             await adoptLive(session.sessionId)
-            if live == nil {
+            if generation == liveReadGeneration, live == nil {
                 // The capture is running either way. The screen stands on the
                 // session the start returned until the next read lands.
                 live = MeetingReviewSnapshot(session: result.snapshot)
+                queueProvisional(session.sessionId)
             }
         } catch {
             self.error = reason(error)
@@ -1078,16 +1131,21 @@ final class MeetingLiveStore {
 
     func open(_ snapshot: MeetingReviewSnapshot) {
         live = snapshot
-        provisional = []
-        Task { await adoptLive(snapshot.session.sessionId) }
+        open(snapshot.session.sessionId)
     }
 
     /// The live screen, read from the session the core says is capturing.
     func open(_ sessionId: MeetingSessionId) {
-        Task { await adoptLive(sessionId) }
+        liveReadGeneration += 1
+        let generation = liveReadGeneration
+        Task {
+            guard generation == liveReadGeneration else { return }
+            await adoptLive(sessionId)
+        }
     }
 
     func closeLive() {
+        liveReadGeneration += 1
         notesTask?.cancel()
         notesTask = nil
         notesSessionId = nil
@@ -1102,7 +1160,6 @@ final class MeetingLiveStore {
         recallTask?.cancel()
         recallTask = nil
         live = nil
-        provisional = []
         noteBody = ""
     }
 
@@ -1414,11 +1471,7 @@ final class MeetingLiveStore {
                     "meeting_live_help",
                     MeetingLiveRequest.help(sessionId, kind: kind, question: question))
                 guard live?.session.sessionId == sessionId, helpGeneration == generation else { return }
-                if live?.session.phase.isActive == true {
-                    let words = await readProvisional(sessionId)
-                    guard live?.session.sessionId == sessionId, helpGeneration == generation else { return }
-                    provisional = words
-                }
+                queueProvisional(sessionId)
                 liveHelp = result
                 helpLoading = false
                 if kind == .ask, result.state == .nothingFound, let question {

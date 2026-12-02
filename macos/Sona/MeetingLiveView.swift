@@ -253,7 +253,7 @@ struct MeetingLiveView: View {
         if store.showsProvisional {
             guard let segment = store.provisional.first(where: { $0.startOffsetNs == offset })
                 ?? store.provisional.last(where: { $0.startOffsetNs <= offset }) else { return }
-            anchor = "live-\(segment.segmentId)"
+            anchor = store.provisionalAnchor(segment)
         } else {
             guard let segment = store.lines.first(where: { $0.base.startOffsetNs == offset })
                 ?? store.lines.last(where: { $0.base.startOffsetNs <= offset }) else { return }
@@ -580,7 +580,7 @@ private struct LiveTranscript: View {
                     ForEach(store.provisional, id: \.segmentId) { segment in
                         line(
                             at: segment.startOffsetNs, segment.text,
-                            speaker: segment.speakerLabel, ink: ink(segment), anchor: "live-\(segment.segmentId)")
+                            speaker: segment.speakerLabel, ink: ink(segment), anchor: store.provisionalAnchor(segment))
                     }
                 }
             } else if store.lines.isEmpty {

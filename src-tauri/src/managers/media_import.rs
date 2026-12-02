@@ -340,7 +340,7 @@ impl ImportRuntime for AppImportRuntime {
                 completed_at_ms: current_time_ms(),
                 duration_ms: record.duration_ms,
                 word_count: record.word_count,
-                source_kind: HistorySourceKind::File,
+                source_kind: Some(HistorySourceKind::File),
                 has_audio: false,
                 capture_status: None,
                 application_identifier: None,

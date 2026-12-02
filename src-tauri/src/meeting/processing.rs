@@ -17,8 +17,8 @@ use progress::{RunProgress, TrackSpan};
 use super::analytics::{
     merge_turns, talk_metrics, tracker_results, AnalyticsSegment, KeywordTracker, MeetingAnalytics,
     MeetingCatchUp, MeetingCatchUpState, MeetingLiveHelp, MeetingLiveHelpItem, MeetingLiveHelpKind,
-    MeetingLiveHelpState, MeetingProvisionalSegment, MeetingProvisionalTranscript,
-    CATCH_UP_MAX_BULLETS,
+    MeetingLiveHelpState, MeetingProvisionalCursor, MeetingProvisionalSegment,
+    MeetingProvisionalTranscript, MeetingProvisionalUpdate, CATCH_UP_MAX_BULLETS,
 };
 use super::diarization::{
     cosine_similarity as voice_similarity, model_manifest, wespeaker_embedding_model_key,
@@ -3817,6 +3817,27 @@ impl MeetingProcessingService {
         live: &LiveTranscript,
         now: bool,
     ) -> Result<(), ProcessingFailure> {
+        let mut appended = 0;
+        let result = self.recognize_live_pass(store, session_id, live, now, &mut appended);
+        // Even a pass that fails after recognizing some words has new turns.
+        if appended != 0 {
+            self.emit(
+                "meeting:live-transcript-changed",
+                session_id,
+                live.next_ordinal(),
+            );
+        }
+        result
+    }
+
+    fn recognize_live_pass(
+        &self,
+        store: &MeetingStore,
+        session_id: MeetingSessionId,
+        live: &LiveTranscript,
+        now: bool,
+        appended: &mut usize,
+    ) -> Result<(), ProcessingFailure> {
         let engine = self
             .transcript_engine
             .lock()
@@ -3849,7 +3870,6 @@ impl MeetingProcessingService {
             .source_tracks(session_id)
             .map_err(|_| ProcessingFailure::EngineFailure)?;
         let mut cursors = live.cursors();
-        let mut appended = 0_usize;
         for track in &tracks {
             let cursor = match cursors.entry(track.track_id) {
                 Entry::Occupied(entry) => entry.into_mut(),
@@ -3925,7 +3945,7 @@ impl MeetingProcessingService {
                         .min(chunk.end_offset_ns),
                         text,
                     });
-                    appended += 1;
+                    *appended += 1;
                 }
             }
         }
@@ -3935,13 +3955,6 @@ impl MeetingProcessingService {
                 .flat_map(|cursor| cursor.speakers.voices())
                 .collect(),
         );
-        // The live screen shows these words, and it learns of them the way it
-        // learns of every other transcript: one event, then a read. Told only
-        // when a pass found something, so a silent room is not a refresh
-        // every twenty seconds.
-        if appended > 0 {
-            self.emit_current(store, "meeting:transcript-changed", session_id);
-        }
         Ok(())
     }
 
@@ -4141,6 +4154,7 @@ impl LiveTrackCursor {
 /// question reads instead of nothing, and it dies with the capture that filled
 /// it.
 pub(crate) struct LiveTranscript {
+    stream_id: uuid::Uuid,
     segments: Mutex<Vec<LiveSegment>>,
     /// The pass lock. Whoever holds these cursors is the pass, so the
     /// scheduled pass and a pass a catch-up runs for itself can never read the
@@ -4165,6 +4179,7 @@ pub(crate) struct LiveTranscript {
 impl LiveTranscript {
     fn new() -> Self {
         Self {
+            stream_id: uuid::Uuid::new_v4(),
             segments: Mutex::new(Vec::new()),
             cursors: Mutex::new(HashMap::new()),
             recall: Mutex::new(RecallMemory::default()),
@@ -4199,38 +4214,81 @@ impl LiveTranscript {
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = voices;
     }
 
-    /// What has been recognized so far, as the live screen shows it: every
-    /// segment, in start order across tracks, with nothing cut. The transcript
-    /// of a meeting is what a person reads while it runs, and a reader that
-    /// was handed a budgeted tail would be missing the beginning.
-    pub(crate) fn snapshot(&self, session_id: MeetingSessionId) -> MeetingProvisionalTranscript {
+    fn next_ordinal(&self) -> u64 {
+        let count = self
+            .segments
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len();
+        u64::try_from(count).unwrap_or(u64::MAX)
+    }
+
+    /// A matching cursor only copies new turns. A missing, replaced or
+    /// impossible cursor gets the whole transcript, never just its tail.
+    pub(crate) fn read_turns(
+        &self,
+        session_id: MeetingSessionId,
+        after: Option<MeetingProvisionalCursor>,
+    ) -> MeetingProvisionalTranscript {
         let segments = self
             .segments
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let mut ordered: Vec<usize> = (0..segments.len()).collect();
-        ordered.sort_by_key(|ordinal| {
-            let segment = &segments[*ordinal];
-            (segment.start_offset_ns, segment.end_offset_ns)
-        });
-        MeetingProvisionalTranscript {
-            session_id,
-            segments: ordered
-                .into_iter()
-                .map(|ordinal| {
-                    let segment = &segments[ordinal];
-                    MeetingProvisionalSegment {
-                        segment_id: u64::try_from(ordinal).unwrap_or(u64::MAX),
-                        track_id: segment.track_id,
-                        source_kind: segment.source_kind,
-                        speaker: segment.speaker,
-                        start_offset_ns: segment.start_offset_ns,
-                        end_offset_ns: segment.end_offset_ns,
-                        text: segment.text.clone(),
-                    }
-                })
-                .collect(),
+        let cursor = MeetingProvisionalCursor {
+            stream_id: self.stream_id,
+            next_ordinal: u64::try_from(segments.len()).unwrap_or(u64::MAX),
+        };
+        let start = after
+            .filter(|previous| previous.stream_id == cursor.stream_id)
+            .and_then(|previous| usize::try_from(previous.next_ordinal).ok())
+            .filter(|start| *start <= segments.len());
+        let update = match start {
+            Some(start) => MeetingProvisionalUpdate::Append {
+                cursor,
+                segments: segments[start..]
+                    .iter()
+                    .enumerate()
+                    .map(|(ordinal, segment)| Self::segment_view(start + ordinal, segment))
+                    .collect(),
+            },
+            _ => MeetingProvisionalUpdate::Snapshot {
+                cursor,
+                segments: Self::ordered(&segments),
+            },
+        };
+        MeetingProvisionalTranscript { session_id, update }
+    }
+
+    fn segment_view(ordinal: usize, segment: &LiveSegment) -> MeetingProvisionalSegment {
+        MeetingProvisionalSegment {
+            segment_id: u64::try_from(ordinal).unwrap_or(u64::MAX),
+            track_id: segment.track_id,
+            source_kind: segment.source_kind,
+            speaker: segment.speaker,
+            start_offset_ns: segment.start_offset_ns,
+            end_offset_ns: segment.end_offset_ns,
+            text: segment.text.clone(),
         }
+    }
+
+    fn ordered(segments: &[LiveSegment]) -> Vec<MeetingProvisionalSegment> {
+        let mut ordered: Vec<_> = segments.iter().enumerate().collect();
+        ordered.sort_unstable_by_key(|(ordinal, segment)| {
+            (segment.start_offset_ns, segment.end_offset_ns, *ordinal)
+        });
+        ordered
+            .into_iter()
+            .map(|(ordinal, segment)| Self::segment_view(ordinal, segment))
+            .collect()
+    }
+
+    pub(super) fn snapshot(&self) -> Vec<MeetingProvisionalSegment> {
+        Self::ordered(
+            &self
+                .segments
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner()),
+        )
     }
 
     /// What has been recognized so far, as evidence a prompt can quote.
@@ -7474,6 +7532,106 @@ pub(crate) mod tests {
     use std::thread;
 
     const SECOND_NS: u64 = 1_000_000_000;
+
+    #[test]
+    fn live_transcript_replay_copies_only_new_turns_and_resyncs_all_in_time_order() {
+        let session_id = MeetingSessionId::new();
+        let mic = SourceTrackId::new();
+        let system = SourceTrackId::new();
+        let live = LiveTranscript::new();
+        let MeetingProvisionalUpdate::Snapshot { cursor, segments } =
+            live.read_turns(session_id, None).update
+        else {
+            panic!("first read must be a snapshot");
+        };
+        assert!(segments.is_empty());
+        let mut after = cursor;
+        let mut serialized = 0;
+        for pass in 0..30 {
+            for turn in 0..20 {
+                let ordinal = pass * 20 + turn;
+                let (track_id, source_kind, start_offset_ns) = if turn == 0 {
+                    (mic, SourceKind::Microphone, pass * 20)
+                } else {
+                    (system, SourceKind::SystemAudio, ordinal + 20)
+                };
+                live.append(LiveSegment {
+                    track_id,
+                    source_kind,
+                    speaker: super::super::analytics::MeetingProvisionalSpeaker::Unknown,
+                    start_offset_ns,
+                    end_offset_ns: start_offset_ns + 1,
+                    text: format!("turn {ordinal}"),
+                });
+            }
+            let update = live.read_turns(session_id, Some(after));
+            assert_eq!(
+                update,
+                live.read_turns(session_id, Some(after)),
+                "lost replies replay"
+            );
+            let MeetingProvisionalUpdate::Append { cursor, segments } = update.update else {
+                panic!("retained cursor must produce an append");
+            };
+            assert_eq!(segments.first().map(|row| row.segment_id), Some(pass * 20));
+            assert_eq!(
+                segments.last().map(|row| row.segment_id),
+                Some((pass + 1) * 20 - 1)
+            );
+            serialized += segments.len();
+            after = cursor;
+        }
+        assert_eq!(
+            serialized, 600,
+            "thirty full replies would have returned 9,300 turns"
+        );
+        let MeetingProvisionalUpdate::Snapshot { cursor, segments } =
+            live.read_turns(session_id, None).update
+        else {
+            panic!("reconnect must get every turn");
+        };
+        assert_eq!(cursor.next_ordinal, 600);
+        assert_eq!(segments.len(), 600);
+        assert_eq!(
+            segments[1].text, "turn 20",
+            "late mic words precede the prior pass's system words"
+        );
+        assert_eq!(segments[2].text, "turn 1");
+        assert_eq!(
+            live.read_turns(session_id, Some(cursor)).update,
+            MeetingProvisionalUpdate::Append {
+                cursor,
+                segments: Vec::new()
+            }
+        );
+    }
+
+    #[test]
+    fn live_transcript_replay_replaces_an_obsolete_or_impossible_cursor() {
+        let session_id = MeetingSessionId::new();
+        let live = LiveTranscript::new();
+        let MeetingProvisionalUpdate::Snapshot { cursor, .. } =
+            live.read_turns(session_id, None).update
+        else {
+            panic!("first read must be a snapshot");
+        };
+        let replacement = LiveTranscript::new();
+        let MeetingProvisionalUpdate::Snapshot {
+            cursor: replaced, ..
+        } = replacement.read_turns(session_id, Some(cursor)).update
+        else {
+            panic!("a replacement must not append");
+        };
+        assert_ne!(replaced.stream_id, cursor.stream_id);
+        let impossible = MeetingProvisionalCursor {
+            next_ordinal: 1,
+            ..replaced
+        };
+        assert_eq!(
+            replacement.read_turns(session_id, Some(impossible)),
+            replacement.read_turns(session_id, None)
+        );
+    }
 
     #[test]
     fn the_microphone_hearing_the_far_end_is_not_the_operator_talking() {

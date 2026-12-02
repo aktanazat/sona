@@ -365,16 +365,10 @@ impl SharedMeeting {
                     edited: promise.edited,
                 })
                 .collect(),
-            lines: joined(
-                self.live
-                    .snapshot(self.session_id)
-                    .segments
-                    .into_iter()
-                    .filter(|segment| {
-                        segment.source_kind != SourceKind::Microphone
-                            || live_doc::voice_ask(&segment.text).is_none()
-                    }),
-            ),
+            lines: joined(self.live.snapshot().into_iter().filter(|segment| {
+                segment.source_kind != SourceKind::Microphone
+                    || live_doc::voice_ask(&segment.text).is_none()
+            })),
             changes: self.live.live_changes(),
         };
         loop {

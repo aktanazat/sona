@@ -83,6 +83,19 @@ final class LibraryTests: XCTestCase {
         XCTAssertEqual(LibraryClock.latency(try XCTUnwrap(delivery.observationMs)), "17 ms")
     }
 
+    func testSavedTranscriptOffersOnlyModesWithCleanup() throws {
+        let payload = """
+        {"active_mode_id":"raw","modes":[
+          {"id":"raw","name":"Raw","llm":{"enabled":false}},
+          {"id":"none","name":"No cleanup","llm":{"enabled":true,"cleanup_level":"none"}},
+          {"id":"legacy","name":"Original preset","llm":{"enabled":true}},
+          {"id":"light","name":"Light cleanup","llm":{"enabled":true,"cleanup_level":"light"}}
+        ]}
+        """
+        let result = try Core.decoder.decode(ReprocessModeList.self, from: Data(payload.utf8))
+        XCTAssertEqual(result.modes.filter(\.offersCleanup).map(\.id), ["legacy", "light"])
+    }
+
     private func storage(encrypted: Bool, reason: String?) throws -> StorageStatus {
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase

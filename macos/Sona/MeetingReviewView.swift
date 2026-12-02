@@ -561,8 +561,8 @@ struct MeetingReviewTabs: View {
 }
 
 /// "Search this meeting", small enough to share the row with the tabs. ⌘F
-/// or the magnifier puts the cursor in it, escape empties it, and while a
-/// query is typed it counts what the core found.
+/// or the magnifier focuses the field. The arrows and standard Find Next /
+/// Find Previous shortcuts navigate the lines in reading order.
 private struct TranscriptSearchField: View {
     let store: MeetingsStore
     @FocusState private var focused: Bool
@@ -585,17 +585,27 @@ private struct TranscriptSearchField: View {
             .font(TypeScale.body(13))
             .foregroundStyle(Theme.ink)
             .focused($focused)
+            .onSubmit { store.moveTranscriptMatch(forward: true) }
             .onExitCommand {
                 if store.transcriptQuery.isEmpty { focused = false } else { store.searchTranscript("") }
             }
             if !store.transcriptQuery.isEmpty {
-                if let hits = store.searchHits {
-                    Text("\(hits.count)")
-                        .font(TypeScale.body(12))
-                        .monospacedDigit()
-                        .foregroundStyle(Theme.inkTertiary)
-                        .accessibilityLabel(hits.count == 1 ? "1 match" : "\(hits.count) matches")
-                }
+                let matches = store.transcriptMatches
+                let count = matches.ids.count
+                let position = matches.index.map { $0 + 1 }
+                Text(position.map { "\($0) of \(count)" } ?? "\(count)")
+                    .font(TypeScale.body(12))
+                    .monospacedDigit()
+                    .foregroundStyle(Theme.inkSecondary)
+                    .fixedSize()
+                    .accessibilityLabel(position.map { "Match \($0) of \(count)" }
+                        ?? (count == 1 ? "1 match" : "\(count) matches"))
+                matchButton("Previous match", icon: "chevron.up", forward: false)
+                    .keyboardShortcut("g", modifiers: [.command, .shift])
+                    .disabled(count == 0)
+                matchButton("Next match", icon: "chevron.down", forward: true)
+                    .keyboardShortcut("g", modifiers: .command)
+                    .disabled(count == 0)
                 Button { store.searchTranscript("") } label: {
                     Image(systemName: "xmark.circle.fill")
                         .font(.system(size: 12))
@@ -606,9 +616,21 @@ private struct TranscriptSearchField: View {
             }
         }
         .padding(.horizontal, 10)
-        .frame(width: 216, height: Theme.controlHeight)
+        .frame(width: 280, height: Theme.controlHeight)
         .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.radiusControl))
         .overlay(RoundedRectangle(cornerRadius: Theme.radiusControl).strokeBorder(focused ? Theme.accent : Theme.border, lineWidth: 1))
+    }
+
+    private func matchButton(_ title: String, icon: String, forward: Bool) -> some View {
+        Button { store.moveTranscriptMatch(forward: forward) } label: {
+            Image(systemName: icon)
+                .font(.system(size: 10, weight: .semibold))
+                .frame(width: 18, height: Theme.controlHeight)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .accessibilityLabel(title)
+        .help(title)
     }
 
     private var query: Binding<String> {
@@ -675,15 +697,17 @@ struct TranscriptPane: View {
 
     private var turns: some View {
         ScrollViewReader { proxy in
-            let turns = store.turns
-            LazyVStack(alignment: .leading, spacing: 16) {
-                if turns.isEmpty {
+            let rows = store.transcriptRows
+            let selectedMatch = store.transcriptMatches.selected
+            LazyVStack(alignment: .leading, spacing: 4) {
+                if rows.isEmpty {
                     Text(emptyLine).bodyText(14, Theme.inkSecondary)
                 } else {
-                    ForEach(turns) { turn in
-                        TranscriptTurnRow(
+                    ForEach(rows) { row in
+                        TranscriptLineRow(
                             store: store,
-                            turn: turn,
+                            row: row,
+                            selectedMatch: selectedMatch == row.id,
                             speakers: snapshot.speakers,
                             editing: $editingSegment,
                             rename: { speaker in
@@ -691,18 +715,16 @@ struct TranscriptPane: View {
                                 renaming = speaker
                             }
                         )
-                        .id(turn.id)
+                        .padding(.top, row.startsTurn ? 12 : 0)
+                        .id(row.id)
                     }
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)
             .onChange(of: store.jump, initial: true) { _, jump in
-                guard let jump, store.canJumpTo(jump.segmentId),
-                      let turn = turns.first(where: { row in
-                          row.segments.contains { $0.base.segmentId == jump.segmentId }
-                      }) else { return }
+                guard let jump, rows.contains(where: { $0.id == jump.segmentId }) else { return }
                 withAnimation(reduceMotion ? nil : .default) {
-                    proxy.scrollTo(turn.id, anchor: .center)
+                    proxy.scrollTo(jump.segmentId, anchor: .center)
                 }
                 store.clearJump()
             }
@@ -750,12 +772,11 @@ struct TranscriptPane: View {
     }
 }
 
-/// One voice, one stretch: the name in the voice's color with the clock
-/// across from it, then the words. The name opens what can be done about the
-/// voice; a press on a line opens it for correction.
-struct TranscriptTurnRow: View {
+/// Each line is a lazy scroll target, including lines within one speaker's turn.
+private struct TranscriptLineRow: View {
     let store: MeetingsStore
-    let turn: TranscriptTurn
+    let row: TranscriptReaderRow
+    let selectedMatch: Bool
     let speakers: [MeetingSpeaker]
     @Binding var editing: TranscriptSegmentId?
     let rename: (MeetingSpeaker) -> Void
@@ -764,24 +785,24 @@ struct TranscriptTurnRow: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            HStack(alignment: .firstTextBaseline, spacing: 12) {
-                voice
-                Spacer(minLength: 12)
-                if let segment = turn.segments.first, store.canPlay(segment.base.segmentId) {
-                    Button { store.playContribution(segment.base.segmentId) } label: {
-                        Label(turn.time, systemImage: "play.fill")
-                            .font(TypeScale.body(12)).monospacedDigit()
+            if row.startsTurn {
+                HStack(alignment: .firstTextBaseline, spacing: 12) {
+                    voice
+                    Spacer(minLength: 12)
+                    if store.canPlay(row.id) {
+                        Button { store.playContribution(row.id) } label: {
+                            Label(row.time, systemImage: "play.fill")
+                                .font(TypeScale.body(12)).monospacedDigit()
+                        }
+                        .buttonStyle(QuietButton(color: Theme.accent, compact: true))
+                        .accessibilityLabel("Listen from \(row.time)")
+                    } else {
+                        Text(row.time).font(TypeScale.body(12)).monospacedDigit()
+                            .foregroundStyle(Theme.inkTertiary)
                     }
-                    .buttonStyle(QuietButton(color: Theme.accent, compact: true))
-                    .accessibilityLabel("Listen from \(turn.time)")
-                } else {
-                    Text(turn.time).font(TypeScale.body(12)).monospacedDigit()
-                        .foregroundStyle(Theme.inkTertiary)
                 }
             }
-            ForEach(turn.segments) { segment in
-                line(segment)
-            }
+            line(row.segment)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .sheet(item: $savingPassage) { segment in
@@ -796,10 +817,10 @@ struct TranscriptTurnRow: View {
     /// name, or the same person as another voice.
     @ViewBuilder
     private var voice: some View {
-        let label = Text(store.speakerName(turn.speakerId))
+        let label = Text(store.speakerName(row.speakerId))
             .font(.system(size: 13, weight: .semibold))
-            .foregroundStyle(SpeakerInk.color(at: speakers.firstIndex { $0.speakerId == turn.speakerId }))
-        if let speaker = speakers.first(where: { $0.speakerId == turn.speakerId }) {
+            .foregroundStyle(SpeakerInk.color(at: speakers.firstIndex { $0.speakerId == row.speakerId }))
+        if let speaker = speakers.first(where: { $0.speakerId == row.speakerId }) {
             Menu {
                 if store.editable {
                     Button("Rename…") { rename(speaker) }
@@ -831,7 +852,6 @@ struct TranscriptTurnRow: View {
         }
         if editing == segment.base.segmentId {
             SegmentEditor(store: store, segment: segment) { editing = nil }
-                .id(segment.base.segmentId)
         } else {
             Button {
                 editing = segment.base.segmentId
@@ -844,15 +864,20 @@ struct TranscriptTurnRow: View {
                         Text("corrected").font(TypeScale.body(11)).foregroundStyle(Theme.inkTertiary)
                     }
                 }
+                .background {
+                    if selectedMatch {
+                        RoundedRectangle(cornerRadius: Theme.radiusRow).fill(Theme.accentSoft)
+                    }
+                }
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .disabled(!store.editable)
             .accessibilityHint(store.editable ? "Correct these words" : "")
-            .id(segment.base.segmentId)
+            .accessibilityAddTraits(selectedMatch ? .isSelected : [])
             .modifier(QuoteDrag(quote: !segment.removed && !store.transcriptDeleted && store.canExport
                 ? QuotedSelection(
-                    text: "\(store.speakerName(turn.speakerId)): \(store.displayedText(segment))",
+                    text: "\(store.speakerName(row.speakerId)): \(store.displayedText(segment))",
                     link: source(segment)).draft
                 : nil))
             .contextMenu {

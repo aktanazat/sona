@@ -1,4 +1,5 @@
 import Foundation
+import Observation
 
 /// The meeting wire types, mirrored from `src/bindings.ts` (which is generated
 /// from `src-tauri/src/meeting/types.rs` and its siblings). Field names are the
@@ -40,6 +41,7 @@ typealias TranscriptRevisionId = String
 extension CoreEvent {
     static let meetingSessionChanged = "meeting:session-changed"
     static let meetingTranscriptChanged = "meeting:transcript-changed"
+    static let meetingLiveTranscriptChanged = "meeting:live-transcript-changed"
     static let meetingNoteChanged = "meeting:note-changed"
     static let meetingArtifactChanged = "meeting:artifact-changed"
     static let meetingRemoteJobChanged = "meeting:remote-job-changed"
@@ -447,11 +449,112 @@ struct MeetingProvisionalSegment: Decodable, Identifiable, Equatable {
     var id: UInt64 { segmentId }
 }
 
-/// `meeting_live_transcript`: what the running capture has recognized so far,
-/// in start order. Empty for any meeting that is not capturing now.
+struct MeetingProvisionalCursor: Codable, Sendable {
+    let streamId: UUID
+    let nextOrdinal: UInt64
+
+    private enum WireKey: String, CodingKey {
+        case streamId = "stream_id"
+        case nextOrdinal = "next_ordinal"
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var values = encoder.container(keyedBy: WireKey.self)
+        try values.encode(streamId, forKey: .streamId)
+        try values.encode(nextOrdinal, forKey: .nextOrdinal)
+    }
+}
+
+struct MeetingProvisionalRequest: Encodable, Sendable {
+    let sessionId: MeetingSessionId
+    let after: MeetingProvisionalCursor?
+}
+
 struct MeetingProvisionalTranscript: Decodable {
     let sessionId: MeetingSessionId
-    let segments: [MeetingProvisionalSegment]
+    let update: Update
+
+    enum Update: Decodable {
+        case snapshot(MeetingProvisionalCursor, [MeetingProvisionalSegment])
+        case append(MeetingProvisionalCursor, [MeetingProvisionalSegment])
+        case ended
+
+        private enum Key: String, CodingKey { case kind, cursor, segments }
+        private enum Kind: String, Decodable { case snapshot, append, ended }
+
+        init(from decoder: Decoder) throws {
+            let values = try decoder.container(keyedBy: Key.self)
+            switch try values.decode(Kind.self, forKey: .kind) {
+            case .ended:
+                self = .ended
+            case .snapshot:
+                self = .snapshot(try values.decode(MeetingProvisionalCursor.self, forKey: .cursor),
+                                 try values.decode([MeetingProvisionalSegment].self, forKey: .segments))
+            case .append:
+                self = .append(try values.decode(MeetingProvisionalCursor.self, forKey: .cursor),
+                               try values.decode([MeetingProvisionalSegment].self, forKey: .segments))
+            }
+        }
+    }
+}
+
+@Observable
+final class MeetingProvisionalReading {
+    @ObservationIgnored private(set) var cursor: MeetingProvisionalCursor?
+    private(set) var segments: [MeetingProvisionalSegment] = []
+
+    /// True when the visible words changed. A quiet replay only carries a
+    /// cursor and does not republish the array.
+    @discardableResult
+    func apply(_ update: MeetingProvisionalTranscript.Update) -> Bool {
+        switch update {
+        case let .snapshot(cursor, segments):
+            self.cursor = cursor
+            guard !segments.isEmpty || !self.segments.isEmpty else { return false }
+            self.segments = segments
+            return true
+        case let .append(cursor, segments):
+            guard let prior = self.cursor, prior.streamId == cursor.streamId,
+                  cursor.nextOrdinal > prior.nextOrdinal else { return false }
+            // One read is in flight; a reply is the exact suffix of its
+            // requested cursor.
+            self.cursor = cursor
+            Self.merge(segments, into: &self.segments)
+            return true
+        case .ended:
+            self.cursor = nil
+            guard !segments.isEmpty else { return false }
+            segments = []
+            return true
+        }
+    }
+
+    private static func merge(_ incoming: [MeetingProvisionalSegment], into segments: inout [MeetingProvisionalSegment]) {
+        func precedes(_ lhs: MeetingProvisionalSegment, _ rhs: MeetingProvisionalSegment) -> Bool {
+            (lhs.startOffsetNs, lhs.endOffsetNs, lhs.id) < (rhs.startOffsetNs, rhs.endOffsetNs, rhs.id)
+        }
+
+        // Most reads arrive in clock order. Reuse the payload's buffer in that
+        // case; only sort new lines when tracks arrive out of order.
+        let ordered = zip(incoming.dropFirst(), incoming).contains { precedes($0.0, $0.1) }
+            ? incoming.sorted(by: precedes) : incoming
+        var old = segments.count
+        segments.append(contentsOf: ordered)
+        guard old > 0, let first = ordered.first, precedes(first, segments[old - 1]) else { return }
+
+        // Merge backwards into the grown array, leaving the unchanged prefix
+        // where it is. A late turn doesn't allocate another transcript.
+        var new = ordered.count
+        while new > 0 {
+            if old > 0, precedes(ordered[new - 1], segments[old - 1]) {
+                segments[old + new - 1] = segments[old - 1]
+                old -= 1
+            } else {
+                segments[old + new - 1] = ordered[new - 1]
+                new -= 1
+            }
+        }
+    }
 }
 
 struct MeetingTrackSnapshot: Decodable {

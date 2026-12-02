@@ -41,14 +41,38 @@ struct MeetingAttention {
     let urgent: Bool
 }
 
-/// Consecutive segments from one voice, read as one paragraph.
-struct TranscriptTurn: Identifiable {
-    let id: TranscriptSegmentId
-    let speakerId: SpeakerId
-    let segments: [TranscriptEffectiveSegment]
+struct TranscriptReaderRow: Identifiable {
+    let segment: TranscriptEffectiveSegment
+    let startsTurn: Bool
 
-    /// The clock reading in the row's gutter: where the turn starts.
-    var time: String { segments[0].base.startOffsetNs.meetingOffsetClock }
+    var id: TranscriptSegmentId { segment.base.segmentId }
+    var speakerId: SpeakerId { segment.assignedSpeakerId }
+    var time: String { segment.base.startOffsetNs.meetingOffsetClock }
+}
+
+struct TranscriptMatchNavigation {
+    private(set) var ids: [TranscriptSegmentId] = []
+    private(set) var index: Int?
+
+    var selected: TranscriptSegmentId? { index.map { ids[$0] } }
+
+    mutating func replace(with ids: [TranscriptSegmentId]) {
+        let selected = selected
+        self.ids = ids
+        index = selected.flatMap { ids.firstIndex(of: $0) }
+    }
+
+    mutating func move(forward: Bool) -> TranscriptSegmentId? {
+        guard !ids.isEmpty else { return nil }
+        if let index {
+            self.index = forward
+                ? (index + 1) % ids.count
+                : (index == 0 ? ids.count - 1 : index - 1)
+        } else {
+            index = forward ? 0 : ids.count - 1
+        }
+        return selected
+    }
 }
 
 /// A citation press: which segment to land on, and a count so pressing the
@@ -300,7 +324,13 @@ final class MeetingsStore {
 
     private(set) var openSessionId: MeetingSessionId?
     private(set) var snapshot: MeetingReviewSnapshot? {
-        didSet { playable = snapshot.map { Self.playable($0.transcript, tracks: $0.tracks) } ?? [] }
+        didSet {
+            playable = snapshot.map { Self.playable($0.transcript, tracks: $0.tracks) } ?? []
+            if snapshot?.session.sessionId != oldValue?.session.sessionId
+                || snapshot?.session.revision != oldValue?.session.revision {
+                refreshTranscriptReader()
+            }
+        }
     }
     /// The open meeting's lines with audio to play, so each row asks once.
     private var playable: Set<TranscriptSegmentId> = []
@@ -309,7 +339,9 @@ final class MeetingsStore {
     /// own words, kept apart from `error` so the page can offer another read
     /// instead of the sentence for a meeting that was deleted.
     private(set) var reviewFailure: String?
-    private(set) var tab: MeetingReviewTab = .transcript
+    private(set) var tab: MeetingReviewTab = .transcript {
+        didSet { if tab != oldValue { refreshTranscriptReader() } }
+    }
     private(set) var chosenTab: MeetingReviewTab?
     /// The part of the ledger's outcome bar picked, which narrows its threads.
     private(set) var ledgerOutcome: LedgerOutcome?
@@ -340,6 +372,8 @@ final class MeetingsStore {
     /// The one voice the transcript is narrowed to, picked on the talk bar.
     private(set) var transcriptSpeaker: SpeakerId?
     private(set) var searchHits: [MeetingSearchHit]?
+    private(set) var transcriptRows: [TranscriptReaderRow] = []
+    private(set) var transcriptMatches = TranscriptMatchNavigation()
     private(set) var jump: SegmentJump?
     private(set) var focusedNoteId: MeetingNoteId?
     private(set) var originalWording = false
@@ -1011,6 +1045,7 @@ final class MeetingsStore {
         transcriptQuery = ""
         transcriptSpeaker = nil
         searchHits = nil
+        transcriptMatches = TranscriptMatchNavigation()
         jump = nil
         originalWording = false
         userNotes = nil
@@ -1079,6 +1114,7 @@ final class MeetingsStore {
             let next: MeetingReviewSnapshot = try await core.request(
                 "meeting_get", MeetingRequest.session(sessionId))
             guard isOpen(sessionId) else { return }
+            if snapshot == nil { settleTab(next) }
             snapshot = next
             if next.session.transcriptDeleted {
                 audio.stop()
@@ -1176,41 +1212,40 @@ final class MeetingsStore {
         return names.isEmpty ? nil : ListFormatter.localizedString(byJoining: names)
     }
 
-    /// The words, filtered by whatever is in the search box: a hit from the
-    /// core counts, and so does a plain match on the text a person can see.
-    var turns: [TranscriptTurn] {
-        guard let snapshot else { return [] }
+    /// The visible lines and their search order are one projection. Never
+    /// run the scan for notes/ledger or on a match-navigation keystroke.
+    private func refreshTranscriptReader() {
+        guard tab == .transcript, let snapshot, !snapshot.session.transcriptDeleted else {
+            if !transcriptRows.isEmpty { transcriptRows = [] }
+            if !transcriptMatches.ids.isEmpty { transcriptMatches.replace(with: []) }
+            return
+        }
         let needle = transcriptQuery.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let hits = Set((searchHits ?? []).filter { $0.kind == .transcript }.map(\.entityId))
-        var turns: [TranscriptTurn] = []
-        var openSpeaker: SpeakerId?
-        var openSegments: [TranscriptEffectiveSegment] = []
-        func close() {
-            if let openSpeaker, let first = openSegments.first {
-                turns.append(TranscriptTurn(id: first.base.segmentId, speakerId: openSpeaker, segments: openSegments))
-            }
-            openSpeaker = nil
-            openSegments = []
-        }
+        var rows: [TranscriptReaderRow] = []
+        var matches: [TranscriptSegmentId] = []
+        var previousSpeaker: SpeakerId?
         for segment in snapshot.transcript {
             let keep = (transcriptSpeaker == nil || segment.assignedSpeakerId == transcriptSpeaker)
                 && (needle.isEmpty
                     || hits.contains(segment.base.segmentId)
                     || displayedText(segment).lowercased().contains(needle))
             guard keep else {
-                close()
+                previousSpeaker = nil
                 continue
             }
-            if openSpeaker == segment.assignedSpeakerId {
-                openSegments.append(segment)
-                continue
-            }
-            close()
-            openSpeaker = segment.assignedSpeakerId
-            openSegments = [segment]
+            let row = TranscriptReaderRow(segment: segment, startsTurn: previousSpeaker != segment.assignedSpeakerId)
+            rows.append(row)
+            if !needle.isEmpty { matches.append(row.id) }
+            previousSpeaker = segment.assignedSpeakerId
         }
-        close()
-        return turns
+        transcriptRows = rows
+        transcriptMatches.replace(with: matches)
+    }
+
+    func moveTranscriptMatch(forward: Bool) {
+        guard tab == .transcript, let segmentId = transcriptMatches.move(forward: forward) else { return }
+        requestJump(segmentId)
     }
 
     /// Hits that are not in the transcript: a note, or the title.
@@ -1278,6 +1313,8 @@ final class MeetingsStore {
         transcriptQuery = text
         searchHits = nil
         transcriptTask?.cancel()
+        transcriptMatches = TranscriptMatchNavigation()
+        refreshTranscriptReader()
         let needle = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !transcriptDeleted, !needle.isEmpty, let sessionId = openSessionId else { return }
         transcriptTask = Task { [weak self] in
@@ -1290,7 +1327,9 @@ final class MeetingsStore {
                 )
                 guard !Task.isCancelled else { return }
                 self.searchHits = result.entries
+                self.refreshTranscriptReader()
             } catch {
+                guard !Task.isCancelled else { return }
                 self.error = self.reason(error)
             }
         }
@@ -1300,11 +1339,17 @@ final class MeetingsStore {
     /// segment scrolled to.
     func jumpTo(_ segmentId: TranscriptSegmentId) {
         guard canJumpTo(segmentId) else { return }
-        chosenTab = .transcript
-        tab = .transcript
+        transcriptTask?.cancel()
         transcriptQuery = ""
         transcriptSpeaker = nil
         searchHits = nil
+        transcriptMatches = TranscriptMatchNavigation()
+        chosenTab = .transcript
+        if tab == .transcript { refreshTranscriptReader() } else { tab = .transcript }
+        requestJump(segmentId)
+    }
+
+    private func requestJump(_ segmentId: TranscriptSegmentId) {
         jumpNonce += 1
         jump = SegmentJump(segmentId: segmentId, nonce: jumpNonce)
     }
@@ -1323,9 +1368,14 @@ final class MeetingsStore {
     /// Narrows the transcript to one voice and shows it, or lets it go.
     func showOnly(speaker: SpeakerId?) {
         transcriptSpeaker = speaker
-        guard speaker != nil else { return }
-        chosenTab = .transcript
-        tab = .transcript
+        if speaker != nil {
+            chosenTab = .transcript
+        }
+        if tab == .transcript {
+            refreshTranscriptReader()
+        } else if speaker != nil {
+            tab = .transcript
+        }
     }
 
     func citationAction(_ segmentId: TranscriptSegmentId) -> (() -> Void)? {
@@ -1335,6 +1385,7 @@ final class MeetingsStore {
 
     func chooseOriginalWording(_ original: Bool) {
         originalWording = original
+        refreshTranscriptReader()
     }
 
     func displayedText(_ segment: TranscriptEffectiveSegment) -> String {

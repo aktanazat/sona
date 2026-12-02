@@ -248,10 +248,8 @@ const HISTORY_OFF: &str = "Saved history is off, so the new version has nowhere 
 /// Runs a stored recording through an already-frozen plan and saves the result
 /// as a new history row linked back to `source`.
 ///
-/// Retry and reprocess differ only in which plan they freeze, so the replay
-/// itself lives here once. Neither ever delivers the text: the recording is
-/// historical, and pasting it into whatever happens to be focused now would be
-/// a side effect the user did not ask for.
+/// Retry and audio reprocess differ only in which plan they freeze. Neither
+/// ever delivers the text to whatever app happens to be focused.
 async fn replay_stored_recording(
     app: &AppHandle,
     history_manager: &Arc<HistoryManager>,
@@ -285,27 +283,93 @@ async fn replay_stored_recording(
     .map_err(|error| format!("Transcription task panicked: {error}"))?
     .map_err(|error| error.to_string())?;
     let transcription = replay_transcript(&decode)?.to_owned();
+    save_reprocess_result(
+        app,
+        history_manager,
+        source.id,
+        transcription,
+        run,
+        ReprocessMedia::Recording {
+            file_name: source.file_name,
+            duration_ms,
+            realtime_factor: decode.realtime_factor,
+        },
+    )
+    .await
+}
 
+enum ReprocessMedia {
+    Recording {
+        file_name: String,
+        duration_ms: Option<u64>,
+        realtime_factor: Option<f32>,
+    },
+    Transcript,
+}
+
+async fn save_reprocess_result(
+    app: &AppHandle,
+    history_manager: &HistoryManager,
+    parent_id: i64,
+    transcription: String,
+    run: crate::modes::RunPlan,
+    media: ReprocessMedia,
+) -> Result<(), String> {
     let processed = process_transcription_output(app, &transcription, &run).await;
+    if matches!(&media, ReprocessMedia::Transcript) {
+        use crate::modes::RewriteOutcome;
+
+        match processed.rewrite {
+            RewriteOutcome::Applied => {}
+            RewriteOutcome::NoCredential => {
+                return Err("Add the cleanup provider’s key in Settings.".into());
+            }
+            RewriteOutcome::TooLong => {
+                return Err("The transcript is too long for this cleanup mode.".into());
+            }
+            RewriteOutcome::Failed => {
+                return Err("Cleanup failed. Try again or choose another mode.".into());
+            }
+            RewriteOutcome::NotRequested | RewriteOutcome::Unavailable => {
+                return Err("Choose a mode with cleanup available.".into());
+            }
+        }
+    }
+    let (file_name, duration_ms, source_kind, receipt) = match media {
+        ReprocessMedia::Recording {
+            file_name,
+            duration_ms,
+            realtime_factor,
+        } => (
+            file_name,
+            duration_ms,
+            Some(HistorySourceKind::Microphone),
+            run.mode_receipt().with_realtime_factor(realtime_factor),
+        ),
+        ReprocessMedia::Transcript => (
+            String::new(),
+            None,
+            None,
+            run.mode_receipt_with_engine(None, false),
+        ),
+    };
     let word_count = u64::try_from(processed.final_text.split_whitespace().count()).ok();
     let saved = history_manager
         .save_derived_entry_with_receipt(
-            source.id,
-            source.file_name,
+            parent_id,
+            file_name,
             transcription,
             run.post_process_requested(),
             processed.post_processed_text,
             NewRunReceipt {
-                run: run
-                    .mode_receipt()
-                    .with_realtime_factor(decode.realtime_factor),
+                run: receipt.with_rewrite(processed.rewrite),
                 context: run.context().receipt().clone(),
                 started_at_ms: run.run_started_at_ms,
                 completed_at_ms: current_time_ms(),
                 duration_ms,
                 word_count,
-                source_kind: HistorySourceKind::Microphone,
-                has_audio: true,
+                source_kind,
+                has_audio: source_kind.is_some(),
                 capture_status: None,
                 application_identifier: None,
             },
@@ -352,9 +416,15 @@ pub async fn retry_history_entry_transcription(
     replay_stored_recording(&app, &history_manager, &transcription_manager, entry, run).await
 }
 
-/// Runs a stored recording through a different mode than the one that produced
-/// it. The original entry is never mutated; the result is a new entry whose
-/// `parent_id` points back at it.
+#[derive(Clone, Copy, Debug, serde::Deserialize, specta::Type)]
+#[serde(rename_all = "snake_case")]
+pub enum HistoryReprocessInput {
+    Recording,
+    Transcript,
+}
+
+/// Creates a child of an existing entry, from its recording or by
+/// cleaning up its saved transcript without loading or running an ASR model.
 #[tauri::command]
 #[specta::specta]
 pub async fn reprocess_history_entry(
@@ -363,11 +433,38 @@ pub async fn reprocess_history_entry(
     transcription_manager: State<'_, Arc<TranscriptionManager>>,
     id: i64,
     mode_id: String,
+    input: Option<HistoryReprocessInput>,
 ) -> Result<(), String> {
     let entry = history_entry_or_error(&history_manager, id).await?;
-    let run = crate::modes::RunPlan::for_reprocess(&crate::settings::get_settings(&app), &mode_id)
+    let settings = crate::settings::get_settings(&app);
+    let run = crate::modes::RunPlan::for_reprocess(&settings, &mode_id)
         .map_err(|error| error.to_string())?;
-    replay_stored_recording(&app, &history_manager, &transcription_manager, entry, run).await
+    match input.unwrap_or(HistoryReprocessInput::Recording) {
+        HistoryReprocessInput::Recording => {
+            replay_stored_recording(&app, &history_manager, &transcription_manager, entry, run)
+                .await
+        }
+        HistoryReprocessInput::Transcript => {
+            if settings.history_limit == 0 {
+                return Err(HISTORY_OFF.into());
+            }
+            if entry.transcription_text.trim().is_empty() {
+                return Err("This entry has no saved transcript.".into());
+            }
+            if !run.post_process_requested() {
+                return Err("Choose a mode with cleanup available.".into());
+            }
+            save_reprocess_result(
+                &app,
+                &history_manager,
+                entry.id,
+                entry.transcription_text,
+                run,
+                ReprocessMedia::Transcript,
+            )
+            .await
+        }
+    }
 }
 
 fn current_time_ms() -> u64 {

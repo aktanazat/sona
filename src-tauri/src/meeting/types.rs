@@ -1572,6 +1572,10 @@ meeting_event!(
     "meeting:source-health-changed"
 );
 meeting_event!(MeetingTranscriptChangedEvent, "meeting:transcript-changed");
+meeting_event!(
+    MeetingLiveTranscriptChangedEvent,
+    "meeting:live-transcript-changed"
+);
 meeting_event!(MeetingNoteChangedEvent, "meeting:note-changed");
 meeting_event!(MeetingArtifactChangedEvent, "meeting:artifact-changed");
 meeting_event!(MeetingRemoteJobChangedEvent, "meeting:remote-job-changed");

@@ -868,7 +868,7 @@ pub struct NewRunReceipt {
     pub completed_at_ms: u64,
     pub duration_ms: Option<u64>,
     pub word_count: Option<u64>,
-    pub source_kind: HistorySourceKind,
+    pub source_kind: Option<HistorySourceKind>,
     pub has_audio: bool,
     pub capture_status: Option<CaptureStatus>,
     /// The bundle identifier of the application the words were delivered
@@ -1741,7 +1741,7 @@ impl HistoryManager {
             completed_at_ms: u64::try_from(Utc::now().timestamp_millis()).unwrap_or_default(),
             duration_ms: Some(duration_ms),
             word_count: Some(0),
-            source_kind: HistorySourceKind::Microphone,
+            source_kind: Some(HistorySourceKind::Microphone),
             has_audio: true,
             capture_status: Some(reason.capture_status()),
             application_identifier: None,
@@ -2024,16 +2024,23 @@ impl HistoryManager {
         receipt: Option<&NewRunReceipt>,
     ) -> Result<i64> {
         let transaction = conn.transaction()?;
-        let derived_from_run_id = derived_from_history_id
-            .map(|history_id| Self::latest_run_id(&transaction, history_id))
-            .transpose()?
-            .flatten();
+        let derived_from_run_id = if let Some(history_id) = derived_from_history_id {
+            let exists = transaction.query_row(
+                "SELECT EXISTS (SELECT 1 FROM transcription_history WHERE id = ?1)",
+                [history_id],
+                |row| row.get::<_, bool>(0),
+            )?;
+            anyhow::ensure!(exists, "The original entry is no longer in the Library.");
+            Self::latest_run_id(&transaction, history_id)?
+        } else {
+            None
+        };
         let (duration_ms, word_count, source_kind, has_audio, application_identifier) =
             match receipt {
                 Some(receipt) => (
                     receipt.duration_ms.map(as_sql_i64).transpose()?,
                     receipt.word_count.map(as_sql_i64).transpose()?,
-                    Some(receipt.source_kind.as_str()),
+                    receipt.source_kind.map(HistorySourceKind::as_str),
                     receipt.has_audio,
                     receipt.application_identifier.as_deref(),
                 ),
@@ -2354,6 +2361,9 @@ impl HistoryManager {
     }
 
     fn remove_recording_file(recordings_dir: &Path, file_name: &str) -> Result<()> {
+        if file_name.is_empty() {
+            return Ok(());
+        }
         // A stored name that is not a bare file name references nothing this
         // app owns, so there is no file to delete and nothing outside the
         // recordings directory may be touched. The history row still goes.
@@ -4074,7 +4084,7 @@ mod tests {
             completed_at_ms: 20,
             duration_ms: Some(1_000),
             word_count: Some(2),
-            source_kind: HistorySourceKind::Microphone,
+            source_kind: Some(HistorySourceKind::Microphone),
             has_audio: true,
             capture_status: Some(CaptureStatus::Complete),
             application_identifier: Some("com.apple.mail".to_string()),
@@ -4938,7 +4948,7 @@ mod tests {
             completed_at_ms: retry.run_started_at_ms,
             duration_ms: Some(100),
             word_count: Some(2),
-            source_kind: HistorySourceKind::Microphone,
+            source_kind: Some(HistorySourceKind::Microphone),
             has_audio: true,
             capture_status: None,
             application_identifier: None,
@@ -4971,7 +4981,7 @@ mod tests {
             completed_at_ms: reprocess.run_started_at_ms,
             duration_ms: Some(100),
             word_count: Some(2),
-            source_kind: HistorySourceKind::Microphone,
+            source_kind: Some(HistorySourceKind::Microphone),
             has_audio: true,
             capture_status: None,
             application_identifier: None,

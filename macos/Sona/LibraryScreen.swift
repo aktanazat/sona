@@ -716,7 +716,8 @@ private struct HistoryRowDetail: View {
                 }
                 .disabled(busy)
                 Button("Process again") { processAgain(row) }
-                    .disabled(busy || store.replayRefusal != nil)
+                    .disabled(busy || store.replayRefusal != nil
+                        || (row.spokenText.isEmpty && store.latestReceipt(for: row.id)?.hasAudio == false))
                 Button("Report a Problem…") { model.reportProblem(row.id) }
                 Divider()
                 Button("Delete", role: .destructive) { confirmingDelete = true }
@@ -922,7 +923,7 @@ private struct ReceiptCard: View {
             ReceiptPair(id: "mode", label: "Mode", value: receipt.mode.modeId),
             ReceiptPair(id: "revision", label: "Settings version", value: "\(receipt.mode.settingsRevision)"),
         ]
-        if let engine = receipt.mode.engineRequested {
+        if let engine = receipt.mode.engineUsed {
             list.append(ReceiptPair(id: "engine", label: "Engine", value: engine.label))
         }
         if let kind = receipt.sourceKind {
@@ -1176,37 +1177,57 @@ struct CorrectionSheet: View {
     }
 }
 
-/// Run this recording through another mode. The original entry is kept and the
-/// result is saved as a new one.
+/// Choose explicitly between cleaning up the saved words and hearing the
+/// recording again under another mode.
 struct ReprocessSheet: View {
     let store: LibraryStore
     let row: HistoryRow
 
     @Environment(\.dismiss) private var dismiss
     @State private var modes: [ReprocessMode] = []
+    @State private var activeModeId: String?
+    @State private var input: ReprocessInput = .recording
     @State private var selected: String?
     @State private var busy = false
     @State private var failure: String?
 
+    private var canReplayRecording: Bool { store.latestReceipt(for: row.id)?.hasAudio != false }
+    private var canUseTranscript: Bool { !row.spokenText.isEmpty }
+    private var inputAvailable: Bool { input == .recording ? canReplayRecording : canUseTranscript }
+
+    private var offeredModes: [ReprocessMode] {
+        input == .transcript ? modes.filter(\.offersCleanup) : modes
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
-            VStack(alignment: .leading, spacing: 6) {
-                Text("Process again").headlineText()
-                Text("Run this recording through another mode. The original entry is kept and the result is saved as a new one.")
-                    .metaText()
+            Text("Process again").headlineText()
+            Picker("Input", selection: $input) {
+                if canReplayRecording {
+                    Text("Transcribe audio again").tag(ReprocessInput.recording)
+                }
+                if canUseTranscript {
+                    Text("Use saved transcript").tag(ReprocessInput.transcript)
+                }
             }
+            .pickerStyle(.radioGroup)
+            .disabled(busy)
+            Text("Saves a new entry.").metaText()
             VStack(alignment: .leading, spacing: 6) {
                 Text("Mode").metaText(Theme.inkSecondary)
                 Picker("", selection: $selected) {
                     Text("Choose a mode").tag(String?.none)
-                    ForEach(modes) { mode in
+                    ForEach(offeredModes) { mode in
                         Text(mode.name).tag(String?.some(mode.id))
                     }
                 }
                 .labelsHidden()
                 .pickerStyle(.menu)
                 .controlSize(.large)
-                .disabled(busy || modes.isEmpty)
+                .disabled(busy || offeredModes.isEmpty)
+                if !modes.isEmpty, offeredModes.isEmpty {
+                    Text("No modes have cleanup enabled.").metaText()
+                }
             }
             if let failure {
                 Text(failure)
@@ -1221,30 +1242,42 @@ struct ReprocessSheet: View {
                     .disabled(busy)
                 Button("Process") { run() }
                     .buttonStyle(.primary)
-                    .disabled(busy || selected == nil)
+                    .disabled(busy || !inputAvailable || !offeredModes.contains(where: { $0.id == selected })
+                        || store.replayRefusal != nil)
             }
         }
         .padding(24)
         .frame(width: 440)
         .background(Theme.page)
+        .onChange(of: input) { selectAvailableMode() }
+        .onChange(of: canReplayRecording, initial: true) { _, retained in
+            if !retained { input = .transcript }
+        }
         .task {
             do {
                 let list = try await store.reprocessModes()
                 modes = list.modes
-                if selected == nil { selected = list.activeModeId }
+                activeModeId = list.activeModeId
+                selectAvailableMode()
             } catch {
                 failure = error.localizedDescription
             }
         }
     }
 
+    private func selectAvailableMode() {
+        guard !offeredModes.contains(where: { $0.id == selected }) else { return }
+        selected = offeredModes.first(where: { $0.id == activeModeId })?.id ?? offeredModes.first?.id
+    }
+
     private func run() {
-        guard let selected, !busy else { return }
+        guard let selected, inputAvailable, !busy else { return }
         busy = true
         failure = nil
+        let input = input
         Task {
             do {
-                try await store.reprocess(row.id, modeId: selected)
+                try await store.reprocess(row.id, modeId: selected, input: input)
                 dismiss()
             } catch {
                 failure = error.localizedDescription
