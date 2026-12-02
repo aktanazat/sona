@@ -147,6 +147,12 @@ struct PhoneMeeting: Codable, Equatable, Identifiable {
         var isRemoved: Bool { edit?.removed == true }
         var isEdited: Bool { edit != nil }
         var timestamp: String { PhoneMeeting.timestamp(segment.start_offset_ns) }
+
+        func matches(_ query: String, includeRemoved: Bool) -> Bool {
+            guard !query.isEmpty, includeRemoved || !isRemoved else { return false }
+            return correctedText.localizedStandardContains(query) || originalText.localizedStandardContains(query)
+                || speakerName.localizedStandardContains(query)
+        }
     }
     var format_version: Int
     var session: Session

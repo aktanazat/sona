@@ -237,9 +237,7 @@ struct CaptureScreen: View {
     private func add(_ items: [PhotosPickerItem]) async {
         kept = false
         for item in items {
-            guard let captured = await AppModel.prepare(item) else { continue }
-            let thumbnail = UIImage(contentsOfFile: captured.url.path)?
-                .preparingThumbnail(of: CGSize(width: 176, height: 176))
+            guard let (captured, thumbnail) = await AppModel.prepare(item) else { continue }
             picked.append(PickedImage(captured: captured, thumbnail: thumbnail))
         }
     }

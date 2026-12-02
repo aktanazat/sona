@@ -96,6 +96,17 @@ final class PhoneParityTests {
         #expect(meeting.notes == "Ship on Friday.")
         #expect(meeting.transcript == "01:05  Ada: Corrected.")
         #expect(meeting.user_notes?.body == "Ask about launch.")
+        func hits(_ query: String, original: Bool = false) -> [String] {
+            meeting.turns.compactMap { $0.matches(query, includeRemoved: original) ? $0.id : nil }
+        }
+        #expect(hits("óRIGINAL") == ["keep"])
+        #expect(hits("CORRECTED") == ["keep"])
+        #expect(hits("Ada") == ["keep"])
+        #expect(hits("PRIVATE").isEmpty)
+        #expect(hits("Private", original: true) == ["remove"])
+        #expect(hits("Out of date", original: true).isEmpty)
+        meeting.transcript_purged_at_utc_ms = 10
+        #expect(hits("Original", original: true).isEmpty)
         meeting.artifact_revisions = []
         meeting.transcript_segments = []
         #expect(meeting.notes == "")
