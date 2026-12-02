@@ -88,6 +88,10 @@ struct ProjectsView: View {
         .task(id: store.selectedProjectId) {
             if let id = store.selectedProjectId { await store.loadDetail(id) }
         }
+        .task(id: peeking && layout == .list && store.selectedProjectId == nil ? cursor : nil) {
+            await store.peek(peeking && layout == .list && store.selectedProjectId == nil ? cursor : nil)
+        }
+        .onDisappear { Task { await store.peek(nil) } }
         .onChange(of: store.selectedProjectId) { _, id in
             ownerFilter = nil
             pageTab = id.flatMap { model.workFocus.projectViews[$0] } == nil ? .overview : .tasks
@@ -150,10 +154,10 @@ struct ProjectsView: View {
         let cutoff = filter.updateBefore?.cutoffMs(now: .now)
         let kept = (store.projects ?? []).filter { summary in
             if let status = filter.status, summary.project.status != status { return false }
-            if filter.overdueOnly, (store.details[summary.id]?.overdueTaskCount(at: now) ?? 0) == 0 { return false }
-            if filter.mineOnly, store.details[summary.id]?.hasMyOpenWork != true { return false }
+            if filter.overdueOnly, !summary.hasOverdueTask(at: now) { return false }
+            if filter.mineOnly, summary.openOwners?.contains(.myself) != true { return false }
             if let cutoff, let latest = summary.latestUpdateAtMs, latest >= cutoff { return false }
-            if let health = filter.health, store.listHealth(of: summary.id, at: now) != health { return false }
+            if let health = filter.health, summary.listHealth(at: now) != health { return false }
             if let label = filter.label, !(summary.project.labelIds ?? []).contains(label) { return false }
             if let link = filter.link, !link.keeps(summary.id, store.dependencies) { return false }
             if let initiative = filter.initiative, !initiative.keeps(store.initiative(of: summary.id)?.id) { return false }
@@ -565,7 +569,7 @@ struct ProjectsView: View {
         case .health:
             let now = now
             return ProjectListHealth.allCases.compactMap { health in
-                let members = visible.filter { store.listHealth(of: $0.id, at: now) == health }
+                let members = visible.filter { $0.listHealth(at: now) == health }
                 return members.isEmpty ? nil
                     : (ProjectListGroup(id: "health:\(health.rawValue)", title: health.label,
                                         mark: .symbol("waveform.path.ecg")), members)
@@ -835,9 +839,7 @@ struct ProjectsView: View {
 
     private func projectRow(_ summary: PlanningProjectSummary, now: Int64) -> some View {
         let total = summary.openTaskCount + summary.completedTaskCount
-        let detail = store.details[summary.id]
-        let percent = detail?.progress?.percent
-            ?? (total > 0 ? Int(summary.completedTaskCount * 100 / total) : 0)
+        let percent = total > 0 ? Int(summary.completedTaskCount * 100 / total) : 0
         let priority = TaskPriority(summary.project.priority ?? 0)
         let labels = model.workLabels
         let tags = (summary.project.labelIds ?? []).compactMap { labels[$0] }
@@ -871,9 +873,9 @@ struct ProjectsView: View {
                 }
                 .layoutPriority(-1)
             }
-            AvatarStack(faces: detail.map(owners) ?? [], size: 18, revision: photoRevision)
+            AvatarStack(faces: owners(summary), size: 18, revision: photoRevision)
                 .frame(width: 62, alignment: .trailing)
-            ProjectHealthPill(health: detail?.latestUpdate?.health, compact: true)
+            ProjectHealthPill(health: summary.latestUpdateHealth, compact: true)
                 .frame(width: 84, alignment: .leading)
             HStack(spacing: 6) {
                 ProgressRing(fraction: Double(percent) / 100, size: 14, lineWidth: 2.25)
@@ -915,20 +917,14 @@ struct ProjectsView: View {
         }
     }
 
-    private func owners(_ detail: PlanningProjectDetail) -> [AvatarFace] {
-        var faces: [AvatarFace] = []
-        var seen = Set<String>()
-        for task in detail.tasks where task.status.isOpen {
-            let face: AvatarFace? = if task.ownerIsSelf {
-                AvatarFace(kind: .me, name: "Me")
-            } else if let id = task.ownerPersonId, task.ownerAvailable {
-                AvatarFace(kind: .person(id), name: people.first { $0.id == id }?.name ?? "Someone")
-            } else {
-                nil
+    private func owners(_ summary: PlanningProjectSummary) -> [AvatarFace] {
+        (summary.openOwners ?? []).compactMap { owner in
+            switch owner {
+            case .myself: AvatarFace(kind: .me, name: "Me")
+            case let .person(id): AvatarFace(kind: .person(id), name: people.first { $0.id == id }?.name ?? "Someone")
+            case .nobody: nil
             }
-            if let face, seen.insert(face.id).inserted { faces.append(face) }
         }
-        return faces
     }
 
     // MARK: Board
@@ -942,7 +938,7 @@ struct ProjectsView: View {
                 BoardColumn(status: status, count: members.count) {
                     ForEach(members) { summary in
                         BoardCard(summary: summary, statusHue: store.statusName(of: summary.project)?.hue,
-                                  faces: store.details[summary.id].map(owners) ?? [],
+                                  faces: owners(summary),
                                   revision: photoRevision, now: now) { store.open(summary.id) }
                             .contextMenu { moveMenu(summary.project) }
                     }

@@ -382,7 +382,7 @@ pub fn planning_quiet_review_set(
         transaction.commit()?;
         Ok(state)
     }).map_err(failure)?;
-    super::changed(&app, project_id);
+    super::changed_in(&app, project_id, &[super::PlanningDomain::QuietReview]);
     Ok(state)
 }
 
@@ -487,6 +487,6 @@ pub async fn planning_quiet_review_run(
         })?;
         Ok::<_, anyhow::Error>(state)
     }).await.map_err(|_| QuietError("failed").to_string())?.map_err(failure)?;
-    super::changed(&app, state.project_id.clone());
+    super::changed_in(&app, state.project_id.clone(), &[super::PlanningDomain::QuietReview, super::PlanningDomain::Suggestions]);
     Ok(state)
 }

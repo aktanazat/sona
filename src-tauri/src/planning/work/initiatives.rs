@@ -918,16 +918,19 @@ fn write<T: DeserializeOwned + Serialize>(
     change: impl FnOnce(&Connection, i64) -> Result<T>,
 ) -> std::result::Result<T, String> {
     let now = now_ms();
-    let value = run_history(app, |history| {
+    use super::WorkDomain::*;
+    run_history(app, |history| {
         store::mutate(history, operation_id, command, request, now, |tx| {
             Ok(Done {
-                effects: Effects::default(),
+                effects: if command == "initiative_delete" {
+                    Effects::only(&[Initiatives, Comments, Inbox, Follows])
+                } else {
+                    Effects::only(&[Initiatives, Inbox])
+                },
                 value: change(tx, now)?,
             })
         })
-    })?;
-    super::super::changed_everywhere(app);
-    Ok(value)
+    })
 }
 
 pub(crate) fn save_written(

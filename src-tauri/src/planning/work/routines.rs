@@ -1041,7 +1041,7 @@ pub(crate) fn subject_reminder_set_as(
             |tx| {
                 Ok(Done {
                     value: set_subject_reminder(tx, kind, id, at_ms, actor, agent, now)?,
-                    effects: Effects::default(),
+                    effects: Effects::only(&[super::WorkDomain::Inbox]),
                 })
             },
         )
@@ -1067,7 +1067,7 @@ pub(crate) fn template_save_as(
             |tx| {
                 Ok(Done {
                     value: save_template(tx, id, name, fields, at_ms)?,
-                    effects: Effects::default(),
+                    effects: Effects::only(&[]),
                 })
             },
         )
@@ -1092,7 +1092,7 @@ pub(crate) fn template_delete_as(
             |tx| {
                 Ok(Done {
                     value: delete_template(tx, id)?,
-                    effects: Effects::default(),
+                    effects: Effects::only(&[]),
                 })
             },
         )
@@ -1174,7 +1174,7 @@ pub(crate) fn reminder_set_as(
                     value,
                     effects: Effects {
                         items: vec![item_id.to_owned()],
-                        ..Effects::default()
+                        ..Effects::only(&[super::WorkDomain::Board, super::WorkDomain::Inbox, super::WorkDomain::Details])
                     },
                 })
             },
@@ -1202,7 +1202,7 @@ pub(crate) fn reminders_notified(
                 Ok(Done {
                     effects: Effects {
                         items: value.clone(),
-                        ..Effects::default()
+                        ..Effects::only(&[super::WorkDomain::Inbox])
                     },
                     value,
                 })
@@ -1254,7 +1254,7 @@ pub(crate) fn label_group_as(
                     effects: Effects {
                         items: settled.tasks,
                         projects: settled.projects,
-                        ..Effects::default()
+                        ..Effects::only(&[super::WorkDomain::Board, super::WorkDomain::Details, super::WorkDomain::Initiatives])
                     },
                 })
             },
@@ -1291,13 +1291,14 @@ pub(crate) fn label_merge_as(
                     value: (label, items.clone()),
                     effects: Effects {
                         items,
-                        ..Effects::default()
+                        planning: Some(vec![crate::planning::PlanningDomain::Projects, crate::planning::PlanningDomain::Details,
+                            crate::planning::PlanningDomain::Initiatives, crate::planning::PlanningDomain::Trashed]),
+                        ..Effects::only(&[super::WorkDomain::Board, super::WorkDomain::Details, super::WorkDomain::Archive])
                     },
                 })
             },
         )
     })
-    .inspect(|_| crate::planning::changed_everywhere(app))
 }
 
 /// Retires a label or restores it. The app's `work_label_retire`.
@@ -1318,7 +1319,7 @@ pub(crate) fn label_retire_as(
             |tx| {
                 Ok(Done {
                     value: retire_label(tx, id, retired, now)?,
-                    effects: Effects::default(),
+                    effects: Effects::only(&[super::WorkDomain::Board]),
                 })
             },
         )
@@ -1343,7 +1344,7 @@ pub(crate) fn label_scope_as(
             |tx| {
                 Ok(Done {
                     value: scope_label(tx, id, scope, now)?,
-                    effects: Effects::default(),
+                    effects: Effects::only(&[super::WorkDomain::Board]),
                 })
             },
         )

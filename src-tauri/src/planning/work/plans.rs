@@ -11,6 +11,7 @@ use super::super::updates;
 use super::comments::Author;
 use super::types::{nullable, WorkActor, WorkOwner};
 use super::{now_ms, run_history, store, Done, Effects};
+use crate::planning::PlanningDomain;
 use crate::managers::history::HistoryManager;
 use crate::meeting::session::MeetingSessionManager;
 use crate::query::KeptLocal;
@@ -35,6 +36,7 @@ fn project_change<T: serde::de::DeserializeOwned + Serialize>(
     operation_id: &str,
     command: &str,
     request: &impl Serialize,
+    domains: &[PlanningDomain],
     change: impl FnOnce(&Connection, i64) -> Result<(String, T)>,
 ) -> Result<T, String> {
     let now = now_ms();
@@ -45,6 +47,7 @@ fn project_change<T: serde::de::DeserializeOwned + Serialize>(
                 value,
                 effects: Effects {
                     projects: vec![project_id],
+                    planning: Some(domains.to_vec()),
                     ..Effects::default()
                 },
             })
@@ -68,6 +71,7 @@ pub(crate) fn update_add_as(
         operation_id,
         "planning_project_update_add",
         &(project_id, health, body, author.actor, author.agent),
+        &[PlanningDomain::Projects, PlanningDomain::Details, PlanningDomain::Updates, PlanningDomain::Inbox],
         |tx, now| {
             let drafted;
             let (body, quoted) = match body {
@@ -96,6 +100,7 @@ pub(crate) fn update_edit_as(
         operation_id,
         "planning_project_update_edit",
         &(id, health, body, author.actor, author.agent),
+        &[PlanningDomain::Projects, PlanningDomain::Details, PlanningDomain::Updates, PlanningDomain::Inbox],
         |tx, now| {
             let update = updates::edit(tx, author, id, health, body, now)?;
             Ok((update.project_id.clone(), update))
@@ -114,6 +119,7 @@ pub(crate) fn update_delete_as(
         operation_id,
         "planning_project_update_delete",
         &(id, author.actor, author.agent),
+        &[PlanningDomain::Projects, PlanningDomain::Details, PlanningDomain::Updates, PlanningDomain::Comments, PlanningDomain::Inbox],
         |tx, now| {
             let update = updates::delete(tx, author, id, now)?;
             Ok((update.project_id.clone(), update))
@@ -132,6 +138,7 @@ pub(crate) fn milestone_reorder(
         operation_id,
         "planning_milestone_reorder",
         &(project_id, order),
+        &[PlanningDomain::Projects, PlanningDomain::Details],
         |tx, now| {
             let milestones = catalog::reorder_milestones(tx, project_id, order, now)?;
             Ok((store::uuid(project_id)?, milestones))
@@ -150,6 +157,7 @@ pub(crate) fn project_move(
         operation_id,
         "planning_project_move",
         &(project_id, before),
+        &[PlanningDomain::Projects],
         |tx, _now| {
             catalog::move_project(tx, project_id, before)?;
             Ok((store::uuid(project_id)?, store::projects(tx, false)?))

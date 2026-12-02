@@ -177,7 +177,8 @@ fn set_trashed(
         change.at_ms,
         |tx| {
             purge(tx, change.at_ms)?;
-            let mut effects = Effects::default();
+            use super::WorkDomain::*;
+            let mut effects = Effects::only(&[Archive, Bin, Favorites, Subscriptions, Sessions, SessionDetails]);
             let mut value = Vec::new();
             for id in super::unique(ids)? {
                 let changed = if trashed {

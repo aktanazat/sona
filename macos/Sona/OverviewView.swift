@@ -367,7 +367,6 @@ struct OverviewWidgets: View {
     private func overdue(_ now: Date) -> some View {
         let projects = model.projects
         let late = projects.overdueTasks(at: Int64(now.timeIntervalSince1970 * 1000))
-            .sorted { ($0.dueAtMs ?? .max) < ($1.dueAtMs ?? .max) }
         let open = projects.activeOpenTaskCount
         let known = projects.projects != nil
         return WidgetTile("Overdue", icon: "exclamationmark.circle", value: known ? "\(late.count)" : "–",

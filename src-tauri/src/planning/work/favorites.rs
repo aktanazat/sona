@@ -520,7 +520,7 @@ fn setting(
         |tx| {
             Ok(Done {
                 value: set(tx, meetings, kind, id, on, change.at_ms)?,
-                effects: Effects::default(),
+                effects: Effects::only(&[super::WorkDomain::Favorites]),
             })
         },
     )
@@ -558,7 +558,7 @@ pub(crate) fn save_folder_as(
             |tx| {
                 Ok(Done {
                     value: save_folder(tx, save, change.at_ms)?,
-                    effects: Effects::default(),
+                    effects: Effects::only(&[super::WorkDomain::Favorites]),
                 })
             },
         )
@@ -583,7 +583,7 @@ pub(crate) fn delete_folder_as(
                 delete_folder(tx, id)?;
                 Ok(Done {
                     value: (),
-                    effects: Effects::default(),
+                    effects: Effects::only(&[super::WorkDomain::Favorites]),
                 })
             },
         )
@@ -608,7 +608,7 @@ pub(crate) fn move_as(
             |tx| {
                 Ok(Done {
                     value: move_entry(tx, &moving.entry, moving.into.as_deref(), moving.index)?,
-                    effects: Effects::default(),
+                    effects: Effects::only(&[super::WorkDomain::Favorites]),
                 })
             },
         )

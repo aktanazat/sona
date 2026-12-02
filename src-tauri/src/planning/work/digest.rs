@@ -376,7 +376,7 @@ pub(crate) fn post_as(
             |tx| {
                 Ok(Done {
                     value: inbox::digest_posted(tx, digest, None, change.at_ms)?,
-                    effects: Effects::default(),
+                    effects: Effects::only(&[super::WorkDomain::Inbox]),
                 })
             },
         )

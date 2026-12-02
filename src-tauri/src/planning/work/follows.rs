@@ -357,7 +357,7 @@ fn following_change(
         |tx| {
             Ok(Done {
                 value: follow(tx, kind, id, on, change.at_ms)?,
-                effects: Effects::default(),
+                effects: Effects::only(&[super::WorkDomain::Follows]),
             })
         },
     )

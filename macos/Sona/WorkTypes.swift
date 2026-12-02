@@ -725,10 +725,10 @@ struct WorkSortVerdict: Decodable, Equatable {
     var reason: String
 }
 
-/// The `work-changed` event: the items one committed change touched, or
-/// none when only labels or views changed.
+/// The task IDs and projections a committed change touched.
 struct WorkChange: Decodable {
     var ids: [String]
+    var domains: Set<WorkDomain>?
 }
 
 /// `work_parse`: a typed title read for its fields. `title` is what is left

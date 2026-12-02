@@ -2485,7 +2485,7 @@ impl MeetingProcessingService {
         if let Err(error) = store.apply_confirmed_voice_names(session_id, operator.as_deref()) {
             log::warn!("Confirmed voices could not be named: {error:?}");
         }
-        self.emit_current(store, "meeting:transcript-changed", session_id);
+        self.emit_transcript_attributions(store, session_id);
     }
 
     fn diarize_lane(
@@ -4003,6 +4003,20 @@ impl MeetingProcessingService {
         if let Ok(snapshot) = store.session_snapshot(session_id) {
             self.emit(event, session_id, snapshot.revision);
         }
+    }
+
+    fn emit_transcript_attributions(&self, store: &MeetingStore, session_id: MeetingSessionId) {
+        let Some(app) = &self.app else { return };
+        let Ok(snapshot) = store.session_snapshot(session_id) else { return };
+        let _ = app.emit(
+            "meeting:transcript-changed",
+            serde_json::json!({
+                "event_schema_version": 1,
+                "session_id": session_id,
+                "revision": snapshot.revision,
+                "person_ids": store.linked_person_ids(session_id).ok(),
+            }),
+        );
     }
 
     fn emit(&self, event: &str, session_id: MeetingSessionId, revision: u64) {

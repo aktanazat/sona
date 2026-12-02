@@ -10,6 +10,13 @@ enum PeopleRoute: Equatable {
     case person(String)
     case organization(String)
 }
+struct PeopleArtifactChange: Decodable {
+    let sessionId: String?
+    let revision: UInt64
+    let personIds: Set<String>?
+    let workChoicesChanged: Bool?
+}
+
 
 /// Something the shell itself refused, in the one sentence a reader can act on.
 /// Used where there is no remote error to quote: a label that committed while
@@ -73,20 +80,22 @@ final class PeopleStore {
     /// Reads are stamped: an answer for a person the screen has left is
     /// dropped rather than drawn over the one it moved to.
     @ObservationIgnored private var generation: UInt64 = 0
+    @ObservationIgnored private var refreshTask: Task<Void, Never>?
+    @ObservationIgnored private var listDirty = false
+    @ObservationIgnored private var companiesDirty = false
+    @ObservationIgnored private var routeDirty = false
+    @ObservationIgnored private var routeReading = false
+    @ObservationIgnored private var detailRevisionFloor: UInt64 = 0
 
     init(core: Core, photos: PersonPhotoStore) {
         self.core = core
         self.photos = photos
-        // A meeting's ledger is what a person's loops are read out of, and a
-        // deleted meeting takes its links with it, so both re-read whatever is
-        // on screen.
-        core.observe(CoreEvent.peopleArtifactChanged) { [weak self] _ in self?.reload() }
-        core.observe(CoreEvent.peopleMeetingRemoved) { [weak self] _ in self?.reload() }
+        core.observe(CoreEvent.peopleArtifactChanged) { [weak self] line in self?.artifactChanged(line) }
+        core.observe(CoreEvent.peopleMeetingRemoved) { [weak self] line in
+            self?.meetingChanged(line, updatesList: true)
+        }
         for event in [CoreEvent.meetingTranscriptChanged, CoreEvent.meetingSessionChanged] {
-            core.observe(event) { [weak self] _ in
-                guard let self, case .person = self.route else { return }
-                self.reload()
-            }
+            core.observe(event) { [weak self] line in self?.meetingChanged(line, updatesList: false) }
         }
     }
 
@@ -101,7 +110,7 @@ final class PeopleStore {
         guard route != .person(personId) else { return }
         route = .person(personId)
         clearPerson()
-        reload()
+        navigate()
     }
 
     func openOrganization(_ name: String) {
@@ -109,43 +118,107 @@ final class PeopleStore {
         route = .organization(name)
         organization = nil
         organizationFailed = false
-        reload()
+        navigate()
     }
 
-    /// Back to the list, and re-read it: what a page's writes changed is what
-    /// the list now says about that person.
+    /// The loaded lists stay visible when returning from a detail route.
     func toList() {
         route = .list
         clearPerson()
         organization = nil
         organizationFailed = false
-        reload()
+        navigate()
     }
 
-    /// Re-reads whatever the current route needs, plus the two lists under the
-    /// list screen.
     func reload() {
-        Task { await reread() }
+        invalidate(list: true, companies: true, page: true)
     }
 
-    /// One read of everything on screen. The requests go out together and
-    /// their answers land as they arrive.
     private func reread() async {
+        reload()
+        await refreshTask?.value
+    }
+
+    private func navigate() {
         generation += 1
-        let stamp = generation
+        detailRevisionFloor = 0
+        invalidate(list: entries == nil || listFailed, companies: companies == nil || companiesFailed,
+                   page: route != .list)
+    }
+
+    private func artifactChanged(_ line: Data) {
+        guard let event: PeopleArtifactChange = try? Core.payload(line) else { reload(); return }
+        if let ids = event.personIds {
+            let page: Bool
+            switch route {
+            case .list: page = false
+            case let .person(id):
+                page = ids.contains(id)
+                if !page {
+                    detailRevisionFloor = max(detailRevisionFloor, event.revision)
+                    if !routeDirty, !routeReading, detail != nil {
+                        detailRevision = max(detailRevision, detailRevisionFloor)
+                    }
+                }
+            case .organization: page = organization == nil || organization?.people.contains { ids.contains($0.id) } == true
+            }
+            invalidate(list: true, companies: true, page: page)
+        } else if event.sessionId != nil {
+            meetingChanged(line, updatesList: true)
+        } else {
+            reload()
+        }
+    }
+
+    private func meetingChanged(_ line: Data, updatesList: Bool) {
+        let event: PeopleArtifactChange? = try? Core.payload(line)
+        guard let id = event?.sessionId else { reload(); return }
+        let page: Bool
         switch route {
-        case .list:
-            async let list: Void = loadList(stamp)
-            async let companies: Void = loadCompanies(stamp)
-            _ = await (list, companies)
+        case .list: page = false
         case let .person(personId):
-            async let detail: Void = loadDetail(personId, stamp)
-            async let list: Void = loadList(stamp)
-            _ = await (detail, list)
-        case let .organization(name):
-            async let organization: Void = loadOrganization(name, stamp)
-            async let list: Void = loadList(stamp)
-            _ = await (organization, list)
+            page = detail?.links.contains { $0.id == id } != false || event?.personIds?.contains(personId) == true
+        case .organization:
+            page = organization?.recentMeetings.contains { $0.id == id } != false
+                || organization?.openLoops.contains { $0.meetingId == id } == true
+                || organization?.people.contains { event?.personIds?.contains($0.id) == true } == true
+        }
+        let membershipChanged = event?.personIds?.isEmpty == false
+        invalidate(list: updatesList || membershipChanged || (page && entries?.contains { $0.lastMeeting?.sessionId == id } == true),
+                   companies: updatesList || membershipChanged, page: page)
+    }
+
+    private func invalidate(list: Bool, companies: Bool, page: Bool) {
+        listDirty = listDirty || list
+        companiesDirty = companiesDirty || companies
+        routeDirty = routeDirty || page
+        guard refreshTask == nil, listDirty || (companiesDirty && route == .list) || routeDirty else { return }
+        refreshTask = Task { [weak self] in
+            guard let self else { return }
+            await self.readChanges()
+        }
+    }
+
+    private func readChanges() async {
+        defer { refreshTask = nil }
+        while listDirty || (companiesDirty && route == .list) || routeDirty {
+            let stamp = generation
+            let list = listDirty
+            let companies = companiesDirty && route == .list
+            let page = routeDirty ? route : .list
+            listDirty = false
+            if companies { companiesDirty = false }
+            routeDirty = false
+            routeReading = page != .list
+            async let listed: Void = list ? loadList() : ()
+            async let companiesRead: Void = companies ? loadCompanies() : ()
+            switch page {
+            case .list: break
+            case let .person(id): await loadDetail(id, stamp)
+            case let .organization(name): await loadOrganization(name, stamp)
+            }
+            _ = await (listed, companiesRead)
+            routeReading = false
         }
     }
 
@@ -158,15 +231,27 @@ final class PeopleStore {
 
     // MARK: - Reads
 
-    private func loadList(_ stamp: UInt64) async {
+    private func loadList() async {
         do {
             let result: PeopleListResult = try await core.request("people_list")
-            guard stamp == generation else { return }
+            let before = entries
             entries = result.entries
             revision = result.revision
             listFailed = false
+            if case .organization = route, let organization {
+                let name = organization.name.lowercased()
+                let previous = Set((before ?? []).filter { $0.person.organization?.lowercased() == name }.map(\.id))
+                let current = Set(result.entries.filter { $0.person.organization?.lowercased() == name }.map(\.id))
+                if previous != current { routeDirty = true }
+            } else if case let .person(id) = route, let detail, !routeReading {
+                let entry = result.entries.first { $0.id == id }
+                let old = before?.first { $0.id == id }
+                if entry?.meetingsCount != old?.meetingsCount || entry?.suggestedCount != old?.suggestedCount
+                    || entry?.confirmedCount != old?.confirmedCount || (entry == nil && old != nil && detail.person.id == id) {
+                    routeDirty = true
+                }
+            }
         } catch {
-            guard stamp == generation else { return }
             listFailed = true
         }
     }
@@ -176,7 +261,7 @@ final class PeopleStore {
             let result: PersonDetailResult = try await core.request("person_detail", ["personId": personId])
             guard stamp == generation else { return }
             detail = result.detail
-            detailRevision = result.revision
+            detailRevision = routeDirty ? result.revision : max(result.revision, detailRevisionFloor)
             detailFailed = false
         } catch {
             guard stamp == generation else { return }
@@ -199,14 +284,12 @@ final class PeopleStore {
         }
     }
 
-    private func loadCompanies(_ stamp: UInt64) async {
+    private func loadCompanies() async {
         do {
             let result: CompaniesListResult = try await core.request("companies_list")
-            guard stamp == generation else { return }
             companies = result.companies
             companiesFailed = false
         } catch {
-            guard stamp == generation else { return }
             companiesFailed = true
         }
     }
@@ -578,6 +661,7 @@ final class PeopleStore {
         route = .person(personId)
         clearPerson()
         reload()
+        navigate()
     }
 
     /// Runs one action: clears the error it started with on success, and on

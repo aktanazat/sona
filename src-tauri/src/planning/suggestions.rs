@@ -886,8 +886,7 @@ pub async fn planning_accept_suggestion(
         })
         .await?
     };
-    if let Some(project_id) = &decision.project_id {
-        super::changed(&app, project_id.clone());
-    }
+    use super::PlanningDomain::*;
+    super::changed_in(&app, decision.project_id.clone().unwrap_or_default(), &[Details, Suggestions]);
     Ok(decision)
 }

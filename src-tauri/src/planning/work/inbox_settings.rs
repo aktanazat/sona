@@ -284,7 +284,7 @@ pub(crate) fn save_as(
             |tx| {
                 Ok(Done {
                     value: save(tx, change)?,
-                    effects: Effects::default(),
+                    effects: Effects::only(&[super::WorkDomain::InboxSettings]),
                 })
             },
         )

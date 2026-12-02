@@ -1,7 +1,7 @@
 use super::types::{
     EvidenceLink, EvidenceSourceKind, EvidenceTargetKind, Milestone, MilestonePulse,
     PlanningCalendarItem, PlanningCalendarKind, PlanningTask, Project, ProjectDetail, ProjectLink,
-    ProjectOwnerCount, ProjectPulse, ProjectStatus, ProjectSummary, TaskStatus,
+    ProjectDatedTask, ProjectOwnerCount, ProjectPulse, ProjectStatus, ProjectSummary, TaskStatus,
 };
 use super::work::items::{self as work_items, NewItem};
 use super::work::types::{WorkActor, WorkOwner, WorkStatus};
@@ -313,7 +313,17 @@ pub(crate) fn project(conn: &Connection, id: &str) -> Result<Project> {
         )
         .optional()?
         .ok_or(Refusal::NotFound)?;
-    attach_members(conn, &mut [&mut project])?;
+    project.member_person_ids = conn.prepare_cached(
+        "SELECT person_id FROM planning_project_members WHERE project_id = ?1 ORDER BY person_id",
+    )?.query_map([id], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?;
+    project.label_ids = conn.prepare_cached(
+        "SELECT pl.label_id FROM planning_project_labels pl JOIN planning_labels l ON l.id = pl.label_id
+         WHERE pl.project_id = ?1 ORDER BY lower(l.name), l.id",
+    )?.query_map([id], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?;
+    project.links = conn.prepare_cached(
+        "SELECT id, title, url FROM planning_project_links WHERE project_id = ?1 ORDER BY position, id",
+    )?.query_map([id], |row| Ok(ProjectLink { id: row.get(0)?, title: row.get(1)?, url: row.get(2)? }))?
+        .collect::<rusqlite::Result<_>>()?;
     Ok(project)
 }
 
@@ -349,20 +359,21 @@ pub(crate) fn projects(conn: &Connection, trashed: bool) -> Result<Vec<ProjectSu
         "p.archived_at_ms IS NULL AND p.trashed_at_ms IS NULL ORDER BY p.updated_at_ms DESC, p.id"
     };
     let mut statement = conn.prepare(&format!(
-        "SELECT {PROJECT_COLUMNS},
-            (SELECT count(*) FROM planning_tasks t WHERE t.project_id = p.id AND t.archived_at_ms IS NULL
-                AND t.status IN ('backlog', 'not_started', 'in_progress')),
-            (SELECT count(*) FROM planning_tasks t WHERE t.project_id = p.id AND t.archived_at_ms IS NULL
-                AND t.status = 'done'),
-            (SELECT min(due_at_ms) FROM (
-                SELECT due_at_ms FROM planning_tasks WHERE project_id = p.id AND archived_at_ms IS NULL
-                    AND status IN ('backlog', 'not_started', 'in_progress')
+        "WITH task_counts AS (
+            SELECT project_id, count(*) FILTER (WHERE status IN ('backlog', 'not_started', 'in_progress')) AS open,
+                count(*) FILTER (WHERE status = 'done') AS done,
+                min(due_at_ms) FILTER (WHERE status IN ('backlog', 'not_started', 'in_progress')) AS due
+            FROM planning_tasks WHERE project_id IS NOT NULL AND archived_at_ms IS NULL GROUP BY project_id
+         )
+         SELECT {PROJECT_COLUMNS}, coalesce(t.open, 0), coalesce(t.done, 0),
+            (SELECT min(due) FROM (
+                SELECT t.due AS due
                 UNION ALL
                 SELECT due_at_ms FROM planning_milestones WHERE project_id = p.id AND status IN ('not_started', 'in_progress')
             )),
             (SELECT max(u.created_at_ms) FROM planning_project_updates u
                 WHERE u.project_id = p.id AND u.deleted_at_ms IS NULL)
-         FROM planning_projects p WHERE {shelf}"
+         FROM planning_projects p LEFT JOIN task_counts t ON t.project_id = p.id WHERE {shelf}"
     ))?;
     let rows = statement.query_map([], |row| {
         Ok(ProjectSummary {
@@ -371,6 +382,10 @@ pub(crate) fn projects(conn: &Connection, trashed: bool) -> Result<Vec<ProjectSu
             completed_task_count: row.get(PROJECT_COLUMN_COUNT + 1)?,
             next_due_at_ms: row.get(PROJECT_COLUMN_COUNT + 2)?,
             latest_update_at_ms: row.get(PROJECT_COLUMN_COUNT + 3)?,
+            latest_update_health: None,
+            open_owners: Vec::new(),
+            dated_open_tasks: Vec::new(),
+            milestones: Vec::new(),
         })
     })?;
     let mut summaries = rows.collect::<rusqlite::Result<Vec<_>>>()?;
@@ -382,6 +397,55 @@ pub(crate) fn projects(conn: &Connection, trashed: bool) -> Result<Vec<ProjectSu
             .collect::<Vec<_>>(),
     )?;
     Ok(summaries)
+}
+
+/// Fields used by the list, board, timeline and Home without reading project
+/// histories, evidence, or task descriptions until the user opens a project.
+pub(crate) fn navigation(conn: &Connection) -> Result<Vec<ProjectSummary>> {
+    let mut projects = projects(conn, false)?;
+    let mut by_id: HashMap<String, &mut ProjectSummary> = projects
+        .iter_mut().map(|summary| (summary.project.id.clone(), summary)).collect();
+    let mut updates = conn.prepare_cached(
+        "SELECT u.project_id, u.health FROM planning_project_updates u
+         JOIN planning_projects p ON p.id = u.project_id
+         WHERE p.archived_at_ms IS NULL AND p.trashed_at_ms IS NULL AND u.id = (
+           SELECT id FROM planning_project_updates WHERE project_id = p.id AND deleted_at_ms IS NULL
+           ORDER BY created_at_ms DESC, id DESC LIMIT 1)",
+    )?;
+    for row in updates.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get(1)?)))? {
+        let (id, health) = row?;
+        if let Some(summary) = by_id.get_mut(&id) { summary.latest_update_health = Some(health); }
+    }
+    let mut tasks = conn.prepare_cached(
+        "SELECT t.project_id, t.owner_is_self, t.owner_person_id, t.due_at_ms,
+                CASE WHEN t.due_at_ms IS NOT NULL THEN t.title END
+         FROM planning_tasks t JOIN planning_projects p ON p.id = t.project_id
+         WHERE p.archived_at_ms IS NULL AND p.trashed_at_ms IS NULL AND t.archived_at_ms IS NULL
+           AND t.status IN ('triage', 'backlog', 'not_started', 'in_progress')
+           AND (t.owner_is_self OR t.owner_person_id IS NOT NULL OR t.due_at_ms IS NOT NULL)
+         ORDER BY t.due_at_ms IS NULL, t.due_at_ms, t.created_at_ms, t.id",
+    )?;
+    let mut rows = tasks.query([])?;
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(0)?;
+        let Some(summary) = by_id.get_mut(&id) else { continue };
+        let person: Option<String> = row.get(2)?;
+        let owner = WorkOwner::of(row.get(1)?, person.as_deref());
+        if owner != WorkOwner::Nobody && !summary.open_owners.contains(&owner) { summary.open_owners.push(owner); }
+        if let Some(due_at_ms) = row.get(3)? {
+            summary.dated_open_tasks.push(ProjectDatedTask { title: row.get(4)?, due_at_ms });
+        }
+    }
+    let mut milestones = conn.prepare(&format!(
+        "SELECT {MILESTONE_COLUMNS} FROM planning_milestones
+         WHERE project_id IN (SELECT id FROM planning_projects WHERE archived_at_ms IS NULL AND trashed_at_ms IS NULL)
+         ORDER BY {MILESTONE_ORDER}",
+    ))?;
+    for row in milestones.query_map([], read_milestone)? {
+        let milestone = row?;
+        if let Some(summary) = by_id.get_mut(&milestone.project_id) { summary.milestones.push(milestone); }
+    }
+    Ok(projects)
 }
 
 /// Every project, put away, in the bin or not, for the command line.
@@ -1072,6 +1136,37 @@ mod tests {
                 milestones: Vec::new(),
             }
         );
+        Ok(())
+    }
+
+    #[test]
+    fn navigation_keeps_dated_open_work_without_reloading_project_details() -> Result<()> {
+        let conn = Connection::open_in_memory()?;
+        super::super::schema::apply_all(&conn)?;
+        let project = insert_project(&conn, "Launch", None, 1)?;
+        let task = |title, due, owner_is_self| {
+            insert_task(
+                &conn,
+                &TaskDraft {
+                    project_id: &project.id, milestone_id: None, title, details: Some("Full task description"),
+                    due_at_ms: Some(due), owner_person_id: None, owner_is_self,
+                },
+                1,
+                |id| Ok(id.to_owned()),
+            )
+        };
+        task("Future", 9, true)?;
+        task("Late", 3, true)?;
+        let archived = task("Archived", 2, false)?;
+        conn.execute("UPDATE planning_tasks SET archived_at_ms = 4 WHERE id = ?1", [&archived.id])?;
+        let [summary]: [ProjectSummary; 1] = navigation(&conn)?.try_into().map_err(|_| anyhow::anyhow!("expected one project"))?;
+        assert_eq!(summary.dated_open_tasks, vec![
+            ProjectDatedTask { title: "Late".to_owned(), due_at_ms: 3 },
+            ProjectDatedTask { title: "Future".to_owned(), due_at_ms: 9 },
+        ]);
+        assert_eq!(summary.open_owners, vec![WorkOwner::Myself]);
+        assert_eq!(summary.open_task_count, 2);
+        assert_eq!(summary.next_due_at_ms, Some(3));
         Ok(())
     }
 

@@ -8,8 +8,31 @@ use crate::meeting::people_types::{
 use crate::meeting::session::MeetingSessionManager;
 use crate::meeting::store::PersonProfileEdit;
 use crate::meeting::types::{MeetingCommandError, MeetingSessionId};
+use crate::meeting::session::MEETING_EVENT_SCHEMA_VERSION;
+use tauri::Emitter;
 
 impl MeetingSessionManager {
+    pub(in crate::meeting) fn emit_people_changed(
+        &self,
+        ids: &[PersonId],
+        session_id: Option<MeetingSessionId>,
+        revision: u64,
+        work_choices_changed: bool,
+    ) {
+        if let Some(app) = self.app_handle() {
+            let _ = app.emit(
+                "meeting:artifact-changed",
+                serde_json::json!({
+                    "event_schema_version": MEETING_EVENT_SCHEMA_VERSION,
+                    "session_id": session_id,
+                    "revision": revision,
+                    "person_ids": ids,
+                    "work_choices_changed": work_choices_changed,
+                }),
+            );
+        }
+    }
+
     pub(crate) async fn person_profile_create(
         &self,
         display_name: String,
@@ -21,8 +44,8 @@ impl MeetingSessionManager {
             .map_err(map_store_error)?;
         if let Some(person) = &result.person {
             self.record_person_saved(store, None, person);
+            self.emit_people_changed(&[person.id], None, result.revision, true);
         }
-        self.emit_artifact_changed(None, result.revision);
         Ok(result)
     }
 
@@ -39,7 +62,7 @@ impl MeetingSessionManager {
         if let Some(person) = &result.person {
             self.record_person_saved(store, before.as_ref(), person);
         }
-        self.emit_artifact_changed(None, result.revision);
+        self.emit_people_changed(&[person_id], None, result.revision, true);
         Ok(result)
     }
 
@@ -110,7 +133,7 @@ impl MeetingSessionManager {
         if let Some(person) = &result.person {
             self.record_person_saved(store, was.as_ref(), person);
         }
-        self.emit_artifact_changed(None, result.revision);
+        self.emit_people_changed(&[request.person_id], None, result.revision, true);
         Ok(result)
     }
 
@@ -143,7 +166,7 @@ impl MeetingSessionManager {
         if let Some(person) = &result.person {
             self.record_person_saved(store, was.as_ref(), person);
         }
-        self.emit_artifact_changed(None, result.revision);
+        self.emit_people_changed(&[request.source_person_id, request.target_person_id], None, result.revision, true);
         Ok(result)
     }
     pub async fn person_split(
@@ -154,6 +177,7 @@ impl MeetingSessionManager {
         let before = store
             .transcript_correction_people_snapshot(&[request.source_person_id])
             .map_err(map_store_error)?;
+        let source = request.source_person_id;
         let result = store
             .split_person(request, now_utc_ms())
             .map_err(map_store_error)?;
@@ -162,7 +186,8 @@ impl MeetingSessionManager {
                 .transcript_correction_projection_changes(before)
                 .map_err(map_store_error)?,
         );
-        self.emit_artifact_changed(None, result.revision);
+        let ids = result.person.as_ref().map_or_else(|| vec![source], |person| vec![source, person.id]);
+        self.emit_people_changed(&ids, None, result.revision, true);
         Ok(result)
     }
 
@@ -182,7 +207,7 @@ impl MeetingSessionManager {
                 .transcript_correction_projection_changes(before)
                 .map_err(map_store_error)?,
         );
-        self.emit_artifact_changed(None, result.revision);
+        self.emit_people_changed(&[request.person_id], None, result.revision, true);
         Ok(result)
     }
 
@@ -232,7 +257,7 @@ impl MeetingSessionManager {
             ),
         }
         .map_err(map_store_error)?;
-        self.emit_artifact_changed(Some(request.meeting_id), result.revision);
+        self.emit_people_changed(&[request.person_id], Some(request.meeting_id), result.revision, false);
         Ok(result)
     }
 

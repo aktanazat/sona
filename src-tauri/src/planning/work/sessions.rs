@@ -790,7 +790,8 @@ fn change(
         let id = store::mutate(conn, operation_id, command, request, at_ms, |tx| {
             write(tx, at_ms)
         })?;
-        let mut effects = Effects::default();
+        use super::WorkDomain::*;
+        let mut effects = Effects::only(&[Sessions, SessionDetails, Inbox]);
         effects.items.push(task_of(conn, &id)?);
         Ok(Done { value: id, effects })
     })?;
@@ -920,7 +921,8 @@ pub(crate) fn watch_as(
             at_ms,
             |tx| watch(tx, task_id, agent, watched, at_ms),
         )?;
-        let mut effects = Effects::default();
+        use super::WorkDomain::*;
+        let mut effects = Effects::only(&[Sessions, SessionDetails, Inbox]);
         effects.items.push(task_of(conn, &id)?);
         Ok(Done { value: (), effects })
     })
@@ -1034,7 +1036,8 @@ pub(super) fn replied(
             reply(tx, session_id, by, body, value, change.at_ms)
         },
     )?;
-    let mut effects = Effects::default();
+    use super::WorkDomain::*;
+    let mut effects = Effects::only(&[Sessions, SessionDetails, Inbox]);
     effects.items.push(task_of(conn, &id)?);
     Ok(Done { value: id, effects })
 }
