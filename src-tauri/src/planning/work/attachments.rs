@@ -557,10 +557,13 @@ pub(crate) fn list(conn: &Connection, root: &Path, task_id: &str) -> Result<Vec<
 }
 
 /// How many attachments each task has, by the task's id.
-pub(crate) fn counts(conn: &Connection) -> Result<HashMap<String, u32>> {
-    let mut statement =
-        conn.prepare("SELECT task_id, count(*) FROM planning_task_attachments GROUP BY task_id")?;
-    let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+pub(super) fn counts(conn: &Connection, keys: &super::RowKeys) -> Result<HashMap<String, u32>> {
+    let mut statement = keys.prepare(
+        conn,
+        "SELECT task_id, count(*) FROM planning_task_attachments WHERE TRUE /*scope*/ GROUP BY task_id",
+        "AND task_id IN (SELECT value FROM json_each(?1))",
+    )?;
+    let rows = statement.query_map(keys.params(), |row| Ok((row.get(0)?, row.get(1)?)))?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 

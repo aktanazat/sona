@@ -53,7 +53,7 @@ pub(crate) mod watch;
 pub(crate) mod words;
 
 use self::follow::FollowUps;
-use self::items::{Changed, DueSpan, NewItem};
+use self::items::{Changed, NewItem};
 use self::sync::{MeetingReader, People};
 pub use self::types::WorkChanged;
 use self::types::{
@@ -323,6 +323,49 @@ fn in_meeting_snapshot<T>(
     })
 }
 
+fn read_work_snapshot<T>(
+    history: &HistoryManager,
+    store: Option<&MeetingStore>,
+    read: impl FnOnce(&Connection, Option<&Connection>) -> StorageResult<T>,
+) -> Result<T, String> {
+    let Some(store) = store else {
+        return super::history(history, |conn| {
+            let snapshot = conn.transaction()?;
+            read(&snapshot, None)
+        });
+    };
+    let mut failed = None;
+    let result = store.with_planning_read_snapshot(|meetings, fence| {
+        history
+            .with_connection(|conn| {
+                let snapshot = fence.pin_history(conn)?;
+                // Keep history's existing serialization: its plaintext file
+                // may be replaced on unlock. A simultaneous two-store write
+                // can still wait for history while holding the meeting writer.
+                read(&snapshot, Some(meetings))
+            })
+            .map_err(|error| {
+                failed = Some(error);
+                StoreError::Unavailable
+            })
+    });
+    result.map_err(|_| {
+        failed.map_or_else(
+            || "Conversations could not be read.".to_string(),
+            super::failure,
+        )
+    })
+}
+
+pub(crate) async fn with_read_meetings<T: Send>(
+    history: &HistoryManager,
+    meetings: &MeetingSessionManager,
+    read: impl FnOnce(&Connection, Option<&Connection>) -> StorageResult<T> + Send,
+) -> Result<T, String> {
+    let store = meetings.store().await.ok();
+    read_work_snapshot(history, store.as_deref(), read)
+}
+
 async fn read_work<T: Send + 'static>(
     history: Arc<HistoryManager>,
     meetings: &MeetingSessionManager,
@@ -330,9 +373,7 @@ async fn read_work<T: Send + 'static>(
 ) -> Result<T, String> {
     let store = meetings.store().await.ok();
     tauri::async_runtime::spawn_blocking(move || {
-        in_meeting_snapshot(&history, store.as_deref(), |history, meetings| {
-            read(history, meetings)
-        })
+        read_work_snapshot(&history, store.as_deref(), read)
     })
     .await
     .map_err(|error| super::failure(error.into()))?
@@ -817,9 +858,36 @@ fn project_choices(history: &Connection) -> StorageResult<Vec<WorkProjectChoice>
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
+#[derive(Default)]
+struct RowKeys(Option<String>);
+
+impl RowKeys {
+    fn selected<'a>(keys: impl Iterator<Item = &'a str>) -> StorageResult<Self> {
+        let keys: HashSet<_> = keys.collect();
+        Ok(Self(Some(serde_json::to_string(&keys)?)))
+    }
+
+    fn prepare<'a>(
+        &self,
+        conn: &'a Connection,
+        sql: &str,
+        scope: &str,
+    ) -> rusqlite::Result<rusqlite::CachedStatement<'a>> {
+        if self.0.is_some() {
+            conn.prepare_cached(&sql.replace("/*scope*/", scope))
+        } else {
+            conn.prepare_cached(sql)
+        }
+    }
+
+    fn params(&self) -> impl rusqlite::Params + '_ {
+        rusqlite::params_from_iter(self.0.iter())
+    }
+}
+
 /// What a row shows beside its item, read once per request.
-struct RowContext {
-    people: People,
+struct RowContext<'a> {
+    people: &'a People,
     project_titles: HashMap<String, String>,
     blockers: HashMap<String, u32>,
     raised: HashMap<String, u32>,
@@ -834,29 +902,60 @@ struct RowContext {
     attachments: HashMap<String, u32>,
 }
 
-impl RowContext {
+impl<'a> RowContext<'a> {
     fn read(
         history: &Connection,
         meetings: Option<&Connection>,
-        projects: &[WorkProjectChoice],
+        people: &'a People,
+        projects: Option<&[WorkProjectChoice]>,
+        scope: Option<&[WorkItem]>,
+        now: i64,
     ) -> StorageResult<Self> {
-        Ok(Self {
-            people: meetings.map(People::read).transpose()?.unwrap_or_default(),
-            project_titles: projects
+        let (keys, roots) = match scope {
+            Some(items) => (
+                RowKeys::selected(items.iter().map(|item| item.id.as_str()))?,
+                RowKeys::selected(
+                    items
+                        .iter()
+                        .map(|item| item.duplicate_of_id.as_deref().unwrap_or(&item.id)),
+                )?,
+            ),
+            None => (RowKeys::default(), RowKeys::default()),
+        };
+        let project_titles = if let Some(projects) = projects {
+            projects
                 .iter()
                 .map(|project| (project.id.clone(), project.title.clone()))
-                .collect(),
-            blockers: items::open_blockers(history)?,
-            raised: items::meetings_raised(history)?,
-            sources: follow::item_sources(history)?,
-            follow_ups: FollowUps::read(history)?,
-            doers: agents::doers(history)?,
-            heard: live::heard(history, meetings)?,
-            risks: blocks::risks(history)?,
-            blocks: blocks::booked(history)?,
-            repeats: recur::repeats(history, now_ms())?,
-            progress: items::sub_task_progress(history)?,
-            attachments: attachments::counts(history)?,
+                .collect()
+        } else {
+            let scope = scope
+                .map(|items| {
+                    RowKeys::selected(items.iter().filter_map(|item| item.project_id.as_deref()))
+                })
+                .transpose()?
+                .unwrap_or_default();
+            let mut titles = scope.prepare(
+                history,
+                "SELECT id, title FROM planning_projects WHERE TRUE /*scope*/",
+                "AND id IN (SELECT value FROM json_each(?1))",
+            )?;
+            let pairs = titles.query_map(scope.params(), |row| Ok((row.get(0)?, row.get(1)?)))?;
+            pairs.collect::<rusqlite::Result<_>>()?
+        };
+        Ok(Self {
+            people,
+            project_titles,
+            blockers: items::open_blockers(history, &keys)?,
+            raised: items::meetings_raised(history, &roots)?,
+            sources: follow::item_sources(history, &keys)?,
+            follow_ups: FollowUps::read(history, &keys)?,
+            doers: agents::doers(history, &keys)?,
+            heard: live::heard(history, meetings, &keys)?,
+            risks: blocks::risks(history, &keys)?,
+            blocks: blocks::booked(history, &keys)?,
+            repeats: recur::repeats(history, now, &keys)?,
+            progress: items::sub_task_progress(history, &keys)?,
+            attachments: attachments::counts(history, &keys)?,
         })
     }
 
@@ -931,45 +1030,6 @@ fn from_meeting(history: &Connection, meeting_id: &str) -> StorageResult<HashSet
     )?;
     let ids = statement.query_map([meeting_id], |row| row.get(0))?;
     Ok(ids.collect::<rusqlite::Result<_>>()?)
-}
-
-fn any_of<T: PartialEq>(wanted: Option<&Vec<T>>, value: &T) -> bool {
-    wanted.is_none_or(|wanted| wanted.contains(value))
-}
-
-fn wanted(
-    item: &WorkItem,
-    query: &WorkQuery,
-    owners: Option<&HashSet<&str>>,
-    due: Option<&[DueSpan]>,
-    now_ms: i64,
-) -> bool {
-    any_of(query.statuses.as_ref(), &item.status)
-        && query
-            .direction
-            .is_none_or(|direction| direction == item.direction)
-        && owners.is_none_or(|owners| {
-            item.owner_person_id
-                .as_deref()
-                .is_some_and(|id| owners.contains(id))
-        })
-        && query
-            .project_ids
-            .as_ref()
-            .is_none_or(|ids| match &item.project_id {
-                Some(id) => ids.contains(id),
-                None => ids.iter().any(|id| id == "none"),
-            })
-        && query
-            .label_ids
-            .as_ref()
-            .is_none_or(|ids| item.label_ids.iter().any(|id| ids.contains(id)))
-        && any_of(query.priorities.as_ref(), &item.priority)
-        && query
-            .due_before_ms
-            .is_none_or(|before| item.due_at_ms.is_some_and(|due| due < before))
-        && due.is_none_or(|spans| spans.iter().any(|span| span.holds(item)))
-        && (query.include_snoozed || !items::snoozed(item, now_ms))
 }
 
 fn found(item: &WorkItem, search: &str, said: Option<&Vec<String>>) -> bool {
@@ -1131,14 +1191,10 @@ pub(crate) fn list_resolving<'q>(
     ) -> StorageResult<std::borrow::Cow<'q, WorkQuery>>,
 ) -> StorageResult<WorkList> {
     let projects = project_choices(history)?;
-    let context = RowContext::read(history, meetings, &projects)?;
+    let people = meetings.map(People::read).transpose()?.unwrap_or_default();
     let labels = items::labels(history)?;
-    let resolved = resolve(&projects, &context.people.choices, &labels)?;
+    let resolved = resolve(&projects, &people.choices, &labels)?;
     let query = resolved.as_ref();
-    let all = match (&query.project_ids, include_advice) {
-        (Some(ids), false) => items::in_projects(history, query.include_archived, ids)?,
-        _ => items::items(history, query.include_archived)?,
-    };
     let raised = query
         .source_meeting_id
         .as_deref()
@@ -1158,7 +1214,7 @@ pub(crate) fn list_resolving<'q>(
     let owners = query
         .owner_person_ids
         .as_deref()
-        .map(|ids| context.people.with_merged(ids));
+        .map(|ids| people.with_merged(ids));
     let due = query
         .due
         .as_deref()
@@ -1172,8 +1228,7 @@ pub(crate) fn list_resolving<'q>(
         history,
         &query.filters,
         |id| {
-            context
-                .people
+            people
                 .with_merged(&[id.to_owned()])
                 .into_iter()
                 .map(str::to_owned)
@@ -1181,37 +1236,67 @@ pub(crate) fn list_resolving<'q>(
         },
         now_ms,
     )?;
+    let candidates =
+        items::Candidates::for_query(query, owners.as_ref(), raised.as_ref(), cycle, now_ms)?
+            .read(history, None, None)?;
+    let scoped = query.project_ids.is_some()
+        || owners.is_some()
+        || raised.is_some()
+        || query.statuses.is_some()
+        || query.direction.is_some()
+        || query.label_ids.is_some()
+        || query.priorities.is_some()
+        || query.due_before_ms.is_some()
+        || cycle.is_some()
+        || due.is_some()
+        || search.is_some();
+    let candidates: Vec<_> = candidates
+        .into_iter()
+        .filter(|item| {
+            due.as_ref()
+                .is_none_or(|spans| spans.iter().any(|span| span.holds(item)))
+        })
+        .filter(|item| {
+            search
+                .as_deref()
+                .is_none_or(|search| found(item, search, said.get(&item.id)))
+        })
+        .collect();
+    let context = RowContext::read(
+        history,
+        meetings,
+        &people,
+        Some(&projects),
+        scoped.then_some(candidates.as_slice()),
+        now_ms,
+    )?;
     let mut reader = MeetingReader::for_projection(meetings, user_name);
     let mut rows = Vec::new();
     let mut suggestions = BTreeMap::new();
-    let open = include_advice.then(|| sync::OpenTitles::of(&all));
-    for item in &all {
-        if !wanted(item, query, owners.as_ref(), due.as_deref(), now_ms)
-            || raised.as_ref().is_some_and(|ids| !ids.contains(&item.id))
-            || cycle.is_some_and(|cycle| !cycle.holds(item))
-            || search
-                .as_deref()
-                .is_some_and(|search| !found(item, search, said.get(&item.id)))
-            || (!filters.is_empty()
-                && !filter::holds(
+    let open = include_advice
+        .then(|| sync::OpenTitles::for_candidates(history, &candidates))
+        .transpose()?;
+    for item in candidates {
+        if !filters.is_empty()
+            && !filter::holds(
                     &filters,
-                    item,
+                    &item,
                     context.doers.get(&item.id).map(|doer| doer.agent.as_str()),
                     context
                         .repeats
                         .get(&item.id)
                         .map(|repeat| repeat.every.as_str()),
-                ))
+                )
         {
             continue;
         }
         if let Some(open) = &open {
-            let suggested = sync::suggestions(history, &mut reader, open, item)?;
+            let suggested = sync::suggestions(history, &mut reader, open, &item)?;
             if !suggested.is_empty() {
                 suggestions.insert(item.id.clone(), suggested);
             }
         }
-        rows.push(context.row(&mut reader, item.clone())?);
+        rows.push(context.row(&mut reader, item)?);
     }
     let (proposals, auto_applied, document_proposals) = if include_advice {
         let listed: HashSet<&str> = rows.iter().map(|row| row.item.id.as_str()).collect();
@@ -1227,7 +1312,7 @@ pub(crate) fn list_resolving<'q>(
         items: rows,
         labels,
         projects,
-        people: context.people.choices,
+        people: people.choices,
         suggestions,
         proposals,
         conversations_available: meetings.is_some(),
@@ -1241,6 +1326,81 @@ pub(crate) fn list_resolving<'q>(
     })
 }
 
+#[derive(Serialize)]
+pub(crate) struct PersonRow {
+    owned: bool,
+    owed: bool,
+    item: WorkItemRow,
+}
+
+fn person_rows(
+    history: &Connection,
+    meetings: Option<&Connection>,
+    user_name: Option<&str>,
+    person_id: &str,
+    at: i64,
+) -> StorageResult<Vec<PersonRow>> {
+    // Keep every page in the same cut: these rows are grouped and counted
+    // together, even if a second process changes task membership mid-read.
+    const PAGE_SIZE: u16 = 128;
+    let people = meetings.map(People::read).transpose()?.unwrap_or_default();
+    let ids = [store::uuid(person_id)?];
+    let aliases = people.with_merged(&ids);
+    let mut items = Vec::new();
+    let mut after = None;
+    loop {
+        let mut page = items::Candidates::for_person(&aliases, at)?.read(
+            history,
+            after,
+            Some(i64::from(PAGE_SIZE)),
+        )?;
+        let more = page.len() == usize::from(PAGE_SIZE);
+        after = page.last().map(|item| item.number);
+        items.append(&mut page);
+        if !more {
+            break;
+        }
+    }
+    if items.is_empty() {
+        return Ok(Vec::new());
+    }
+    let context = RowContext::read(history, meetings, &people, None, Some(&items), at)?;
+    let mut reader = MeetingReader::for_projection(meetings, user_name);
+    items
+        .into_iter()
+        .map(|item| {
+            Ok(PersonRow {
+                owned: item
+                    .owner_person_id
+                    .as_deref()
+                    .is_some_and(|id| aliases.contains(id)),
+                owed: item
+                    .for_person_id
+                    .as_deref()
+                    .is_some_and(|id| aliases.contains(id)),
+                item: context.row(&mut reader, item)?,
+            })
+        })
+        .collect()
+}
+
+pub(crate) async fn work_person_rows(
+    history: State<'_, Arc<HistoryManager>>,
+    meetings: State<'_, Arc<MeetingSessionManager>>,
+    person_id: String,
+) -> Result<Vec<PersonRow>, String> {
+    let user_name = meetings.user_name();
+    let now = now_ms();
+    read_work(
+        Arc::clone(history.inner()),
+        &meetings,
+        move |history, meetings| {
+            person_rows(history, meetings, user_name.as_deref(), &person_id, now)
+        },
+    )
+    .await
+}
+
 fn detail(
     history: &Connection,
     meetings: Option<&Connection>,
@@ -1250,15 +1410,11 @@ fn detail(
 ) -> StorageResult<WorkItemDetail> {
     let id = store::uuid(id)?;
     let item = items::item(history, &id)?;
-    let all = if item.status == WorkStatus::Triage {
-        items::items(history, false)?
-    } else {
-        Vec::new()
-    };
-    let projects = project_choices(history)?;
-    let context = RowContext::read(history, meetings, &projects)?;
+    let scope = std::slice::from_ref(&item);
+    let people = meetings.map(People::read).transpose()?.unwrap_or_default();
+    let context = RowContext::read(history, meetings, &people, None, Some(scope), now_ms())?;
     let mut reader = MeetingReader::for_projection(meetings, user_name);
-    let open = sync::OpenTitles::of(&all);
+    let open = sync::OpenTitles::for_candidates(history, scope)?;
     let suggestions = sync::suggestions(history, &mut reader, &open, &item)?;
     let mut evidence = store::task_evidence(history, &id)?;
     for link in &mut evidence {
@@ -3432,7 +3588,10 @@ pub async fn work_csv(
 ) -> Result<String, String> {
     let user_name = meetings.user_name();
     let now = now_ms();
-    with_meetings(&history_state, &meetings, |history, meeting_conn| {
+    read_work(
+        Arc::clone(history_state.inner()),
+        &meetings,
+        move |history, meeting_conn| {
         let query = WorkQuery {
             include_archived: true,
             include_snoozed: true,
@@ -3449,7 +3608,8 @@ pub async fn work_csv(
             .filter_map(|id| by_id.remove(id.as_str()).cloned())
             .collect();
         Ok(export::csv(&rows, &listed.items, &listed.labels))
-    })
+    },
+    )
     .await
 }
 

@@ -6,7 +6,7 @@
 
 use super::store::Refusal;
 use super::types::{WorkItem, WorkQuery, WorkStatus};
-use super::{list, now_ms, with_meetings};
+use super::{list, now_ms, read_work};
 use crate::managers::history::HistoryManager;
 use crate::meeting::session::MeetingSessionManager;
 use rusqlite::Connection;
@@ -198,14 +198,18 @@ pub async fn work_insights(
 ) -> Result<WorkInsights, String> {
     let user_name = meetings.user_name();
     let now = now_ms();
-    with_meetings(&history_state, &meetings, |history, meeting_conn| {
+    read_work(
+        Arc::clone(history_state.inner()),
+        &meetings,
+        move |history, meeting_conn| {
         let items: Vec<WorkItem> = list(history, meeting_conn, user_name.as_deref(), &query, now)?
             .items
             .into_iter()
             .map(|row| row.item)
             .collect();
         measure(history, &items, days, now)
-    })
+    },
+    )
     .await
 }
 

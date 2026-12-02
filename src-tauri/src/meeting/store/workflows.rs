@@ -383,15 +383,7 @@ impl MeetingStore {
         &self,
         session_id: MeetingSessionId,
     ) -> Result<bool, StoreError> {
-        let connection = self.connection()?;
-        let found: Option<bool> = connection
-            .query_row(
-                "SELECT found_under_way FROM meeting_calendar_facts WHERE session_id = ?1",
-                [session_id.uuid().to_string()],
-                |row| row.get(0),
-            )
-            .optional()?;
-        Ok(found.unwrap_or(false))
+        calendar_event_found_under_way_in(&*self.connection()?, session_id)
     }
 
     pub(crate) fn meeting_calendar_facts(
@@ -401,6 +393,20 @@ impl MeetingStore {
         let connection = self.connection()?;
         calendar_facts_in(&connection, session_id)
     }
+}
+
+pub(super) fn calendar_event_found_under_way_in(
+    connection: &Connection,
+    session_id: MeetingSessionId,
+) -> Result<bool, StoreError> {
+    let found: Option<bool> = connection
+        .query_row(
+            "SELECT found_under_way FROM meeting_calendar_facts WHERE session_id = ?1",
+            [session_id.uuid().to_string()],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(found.unwrap_or(false))
 }
 
 pub(super) fn stored_event_in(

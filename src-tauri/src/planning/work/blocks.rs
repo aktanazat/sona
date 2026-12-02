@@ -231,28 +231,36 @@ pub(crate) fn assess(
     Ok(marked.symmetric_difference(&at_risk).cloned().collect())
 }
 
-pub(crate) fn risks(conn: &Connection) -> Result<BTreeSet<String>> {
-    conn.prepare("SELECT task_id FROM planning_task_risks")?
-        .query_map([], |row| row.get(0))?
-        .collect::<rusqlite::Result<_>>()
-        .map_err(Into::into)
+pub(super) fn risks(conn: &Connection, keys: &super::RowKeys) -> Result<BTreeSet<String>> {
+    Ok(keys
+        .prepare(
+            conn,
+            "SELECT task_id FROM planning_task_risks WHERE TRUE /*scope*/",
+            "AND task_id IN (SELECT value FROM json_each(?1))",
+        )?
+        .query_map(keys.params(), |row| row.get(0))?
+        .collect::<rusqlite::Result<_>>()?)
 }
 
-pub(crate) fn booked(
+pub(super) fn booked(
     conn: &Connection,
+    keys: &super::RowKeys,
 ) -> Result<std::collections::HashMap<String, WorkTimeBlock>> {
-    conn.prepare("SELECT task_id, starts_at_ms, ends_at_ms FROM planning_time_blocks")?
-        .query_map([], |row| {
-            Ok((
-                row.get(0)?,
-                WorkTimeBlock {
-                    starts_at_ms: row.get(1)?,
-                    ends_at_ms: row.get(2)?,
-                },
-            ))
-        })?
-        .collect::<rusqlite::Result<_>>()
-        .map_err(Into::into)
+    Ok(keys.prepare(
+        conn,
+        "SELECT task_id, starts_at_ms, ends_at_ms FROM planning_time_blocks WHERE TRUE /*scope*/",
+        "AND task_id IN (SELECT value FROM json_each(?1))",
+    )?
+    .query_map(keys.params(), |row| {
+        Ok((
+            row.get(0)?,
+            WorkTimeBlock {
+                starts_at_ms: row.get(1)?,
+                ends_at_ms: row.get(2)?,
+            },
+        ))
+    })?
+    .collect::<rusqlite::Result<_>>()?)
 }
 
 fn block_of(conn: &Connection, id: &str) -> Result<Option<(String, WorkTimeBlock)>> {

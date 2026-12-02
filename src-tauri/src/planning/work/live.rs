@@ -8,7 +8,7 @@ use super::types::{
     WorkActor, WorkItem, WorkList, WorkOwner, WorkQuery, WorkStatus, WorkSuggestionField,
     WorkSuggestionValue,
 };
-use super::{in_both, list, now_ms, tell, with_meetings, Effects};
+use super::{in_both, list, now_ms, tell, with_read_meetings, Effects};
 use crate::managers::history::HistoryManager;
 use crate::meeting::loop_types::MeetingLoopRow;
 use crate::meeting::processing::MeetingLivePromise;
@@ -221,17 +221,20 @@ pub(super) fn heard_live(history: &Connection, row: &MeetingLoopRow) -> Result<O
 pub(super) fn heard(
     history: &Connection,
     meetings: Option<&Connection>,
+    keys: &super::RowKeys,
 ) -> Result<HashMap<String, Heard>> {
-    let mut statement = history.prepare_cached(
+    let mut statement = keys.prepare(
+        history,
         "SELECT e.target_id, e.source_id, e.at_ms, e.caption
          FROM planning_evidence_links e
          JOIN planning_tasks t ON t.id = e.target_id
          WHERE e.target_kind = 'task' AND e.source_kind = 'meeting'
-           AND t.source_loop_id IS NULL
+           AND t.source_loop_id IS NULL /*scope*/
          ORDER BY e.caption IS NULL, e.created_at_ms, e.id",
+        "AND e.target_id IN (SELECT value FROM json_each(?1))",
     )?;
     let links = statement
-        .query_map([], |found| {
+        .query_map(keys.params(), |found| {
             Ok((
                 found.get::<_, String>(0)?,
                 found.get::<_, String>(1)?,
@@ -302,7 +305,7 @@ pub(crate) async fn meeting_follow_up(
 ) -> Result<WorkFollowUp, String> {
     let user_name = meetings.user_name();
     let now = now_ms();
-    with_meetings(history, meetings, |history, meeting_conn| {
+    with_read_meetings(history, meetings, |history, meeting_conn| {
         let title = match meeting_conn {
             Some(meetings) => meeting_title(meetings, &meeting_id)?,
             None => None,

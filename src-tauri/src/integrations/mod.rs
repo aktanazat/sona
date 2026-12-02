@@ -8,19 +8,72 @@ mod webhook;
 
 use crate::meeting::{
     session::MeetingSessionManager,
-    store::MeetingStore,
-    types::{MeetingArtifactState, MeetingFolderId, MeetingPhase, MeetingSessionId},
+    store::{MeetingStore, NotesSendClaim, NotesSendRead},
+    types::{MeetingFolderId, MeetingPhase, MeetingSessionId},
 };
 use crate::secrets::{SecretAccount, SecretManager};
 use std::collections::{btree_map::Entry, BTreeMap, BTreeSet};
 use std::future::Future;
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, Weak};
 use tauri::{AppHandle, Manager, State};
+use tokio::sync::{Mutex, RwLock};
 use types::*;
 use zeroize::Zeroizing;
 
-fn operation_gate() -> &'static tokio::sync::Mutex<()> {
-    static GATE: LazyLock<tokio::sync::Mutex<()>> = LazyLock::new(|| tokio::sync::Mutex::new(()));
+#[derive(Default)]
+struct DestinationGate {
+    queue: Mutex<()>,
+    access: RwLock<()>,
+}
+
+#[derive(Default)]
+struct OperationGate {
+    administration: RwLock<()>,
+    destinations: parking_lot::Mutex<BTreeMap<uuid::Uuid, Weak<DestinationGate>>>,
+}
+
+impl OperationGate {
+    fn destination(&self, id: &str) -> Result<Arc<DestinationGate>, String> {
+        let id = connection_uuid(id)?;
+        let mut destinations = self.destinations.lock();
+        if let Some(gate) = destinations.get(&id).and_then(Weak::upgrade) {
+            return Ok(gate);
+        }
+        destinations.retain(|_, gate| gate.strong_count() != 0);
+        let gate = Arc::new(DestinationGate::default());
+        destinations.insert(id, Arc::downgrade(&gate));
+        Ok(gate)
+    }
+
+    async fn provider<T>(
+        &self,
+        id: &str,
+        operation: impl Future<Output = Result<T, String>>,
+    ) -> Result<T, String> {
+        let gate = self.destination(id)?;
+        // Pending sends own neither read permit. A waiting writer fences them
+        // before they can read the connection, the grant or the meeting.
+        let _turn = gate.queue.lock().await;
+        let _access = gate.access.read().await;
+        let _admin = self.administration.read().await;
+        operation.await
+    }
+
+    async fn revoke<T>(
+        &self,
+        id: &str,
+        operation: impl Future<Output = Result<T, String>>,
+    ) -> Result<T, String> {
+        let gate = self.destination(id)?;
+        // Register the destination writer even when a wide admin edit is active.
+        let _access = gate.access.write().await;
+        let _admin = self.administration.read().await;
+        operation.await
+    }
+}
+
+fn operation_gate() -> &'static OperationGate {
+    static GATE: LazyLock<OperationGate> = LazyLock::new(OperationGate::default);
     &GATE
 }
 
@@ -28,10 +81,13 @@ fn store_error(_: crate::meeting::store::StoreError) -> String {
     "Could not read or save connections. Check that the meeting library is unlocked.".into()
 }
 
-fn uuid(value: &str) -> Result<(), String> {
+fn connection_uuid(value: &str) -> Result<uuid::Uuid, String> {
     uuid::Uuid::parse_str(value)
-        .map(|_| ())
         .map_err(|_| "This connection or request has an invalid identifier.".into())
+}
+
+fn uuid(value: &str) -> Result<(), String> {
+    connection_uuid(value).map(drop)
 }
 
 fn validate(connection: &Connection, credential: &Credential) -> Result<(), String> {
@@ -83,26 +139,28 @@ fn validate(connection: &Connection, credential: &Credential) -> Result<(), Stri
     Ok(())
 }
 
-async fn credential(app: &AppHandle, connection: &Connection) -> Result<Credential, String> {
-    let account = SecretAccount::connection(&connection.id)
+async fn resolve_credential(app: &AppHandle, id: &str) -> Result<Credential, String> {
+    let account = SecretAccount::connection(id)
         .map_err(|_| "The connection identifier is invalid.")?;
     let secret = app
         .state::<Arc<SecretManager>>()
         .resolve(account)
         .await
         .map_err(|_| "The credential is missing or Keychain is locked. Reconnect in Settings.")?;
-    let credential: Credential = serde_json::from_str(secret.expose())
-        .map_err(|_| "The saved credential could not be read. Reconnect in Settings.")?;
+    serde_json::from_str(secret.expose())
+        .map_err(|_| "The saved credential could not be read. Reconnect in Settings.".into())
+}
+
+async fn credential(app: &AppHandle, connection: &Connection) -> Result<Credential, String> {
+    let credential = resolve_credential(app, &connection.id).await?;
     validate(connection, &credential)?;
     Ok(credential)
 }
 
 fn selected(store: &MeetingStore, id: &str) -> Result<Connection, String> {
     let connection = store
-        .connections()
+        .connection_record(id)
         .map_err(store_error)?
-        .into_iter()
-        .find(|connection| connection.id == id)
         .ok_or("This connection has been disconnected.")?;
     if !connection.enabled {
         return Err("Enable this connection in Settings before sending anything.".into());
@@ -110,24 +168,34 @@ fn selected(store: &MeetingStore, id: &str) -> Result<Connection, String> {
     Ok(connection)
 }
 
-fn notes(store: &MeetingStore, session_id: MeetingSessionId) -> Result<NotesDocument, String> {
-    let review = store.review_snapshot(session_id).map_err(store_error)?;
-    if review.session.phase != MeetingPhase::ReviewReady || !review.can_export {
+fn notes(
+    read: &NotesSendRead<'_>,
+    session_id: MeetingSessionId,
+    destination: Option<&str>,
+) -> Result<NotesDocument, String> {
+    let (phase, started_at, title) = read.meeting(session_id).map_err(store_error)?;
+    if phase != MeetingPhase::ReviewReady {
         return Err("Finish this meeting and generate its notes before sending them.".into());
     }
-    let artifact = review
-        .artifacts
-        .iter()
-        .filter(|artifact| artifact.state == MeetingArtifactState::Current)
-        .max_by_key(|artifact| artifact.generated_at_utc_ms)
-        .and_then(|artifact| artifact.content.as_ref())
+    let started_at = started_at.ok_or("This meeting has no recorded start time.")?;
+    let chosen_event = if let Some(id) = destination {
+        let chosen_event = !read.found_under_way(session_id).map_err(store_error)?;
+        let rules = read.rules(Some(id)).map_err(store_error)?;
+        if !automatic_destinations(read, session_id, started_at, chosen_event, rules)?.contains(id)
+        {
+            return Err("Automatic sending was stopped before this delivery began.".into());
+        }
+        chosen_event
+    } else {
+        true
+    };
+    let artifact = read
+        .current_notes(session_id)
+        .map_err(store_error)?
         .ok_or("Generate notes for this meeting before sending them.")?;
     let mut text = String::new();
-    crate::meeting::export::render_generated_notes(&mut text, artifact);
-    let mut emails: Vec<String> = store
-        .meeting_calendar_facts(session_id)
-        .map_err(store_error)?
-        .into_iter()
+    crate::meeting::export::render_generated_notes(&mut text, &artifact);
+    let mut emails: Vec<String> = read.calendar(session_id).map_err(store_error)?.into_iter()
         .flat_map(|event| event.attendees)
         .filter(|attendee| !attendee.is_self)
         .filter_map(|attendee| attendee.email)
@@ -142,33 +210,19 @@ fn notes(store: &MeetingStore, session_id: MeetingSessionId) -> Result<NotesDocu
                 .into(),
         );
     }
+    // An event found under way names no automatic recipients: nobody chose it.
+    if !chosen_event {
+        emails.clear();
+    }
     Ok(NotesDocument {
         session_id: session_id.uuid().to_string(),
-        title: review.session.title,
+        title,
         notes: text,
-        started_at_utc_ms: review
-            .session
-            .started_at_utc_ms
-            .ok_or("This meeting has no recorded start time.")?,
+        started_at_utc_ms: started_at,
         attendee_emails: emails,
     })
 }
 
-/// The notes an automatic send delivers. An event found under way when a
-/// recording was started by hand names no recipients: nobody chose it.
-fn automatic_notes(
-    store: &MeetingStore,
-    session_id: MeetingSessionId,
-) -> Result<(NotesDocument, bool), String> {
-    let mut document = notes(store, session_id)?;
-    let chosen_event = !store
-        .calendar_event_found_under_way(session_id)
-        .map_err(store_error)?;
-    if !chosen_event {
-        document.attendee_emails.clear();
-    }
-    Ok((document, chosen_event))
-}
 
 pub(crate) fn valid_email(value: &str) -> bool {
     if value.len() > 254
@@ -201,63 +255,90 @@ pub(crate) async fn send_notes(
     request: &SendNotesRequest,
     dedup: Option<&str>,
 ) -> Result<SendReceipt, String> {
-    let _guard = operation_gate().lock().await;
-    uuid(&request.operation_id)?;
-    let connection = selected(store, &request.connection_id)?;
-    let document = if dedup.is_some() {
-        let (document, chosen_event) = automatic_notes(store, request.session_id)?;
-        let rules = store.connection_rules().map_err(store_error)?;
-        if !automatic_destinations(
-            store,
-            request.session_id,
-            document.started_at_utc_ms,
-            chosen_event,
-            rules.into_iter().filter(|rule| rule.connection_id == connection.id),
-        )?
-        .contains(&connection.id)
-        {
-            return Err("Automatic sending was stopped before this delivery began.".into());
-        }
-        document
-    } else {
-        notes(store, request.session_id)?
-    };
-    send_document(app, store, &connection, &document, &request.operation_id, dedup).await
-}
-
-async fn send_document(
-    app: &AppHandle,
-    store: &MeetingStore,
-    connection: &Connection,
-    document: &NotesDocument,
-    operation_id: &str,
-    dedup: Option<&str>,
-) -> Result<SendReceipt, String> {
-    let credential = credential(app, connection).await?;
-    deliver(
+    send_notes_via(
+        operation_gate(),
         store,
-        connection,
-        Some(document.session_id.clone()),
-        operation_id,
+        request,
         dedup,
-        || connectors::send(connection, &credential, document, operation_id),
+        resolve_credential(app, &request.connection_id),
+        |connection, credential, document| async move {
+            connectors::send(&connection, &credential, &document, &request.operation_id).await
+        },
     )
     .await
 }
 
-async fn deliver<F, Fut>(
+async fn send_notes_via<F, Fut>(
+    gate: &OperationGate,
     store: &MeetingStore,
-    connection: &Connection,
-    session_id: Option<String>,
-    operation_id: &str,
+    request: &SendNotesRequest,
     dedup: Option<&str>,
+    resolve: impl Future<Output = Result<Credential, String>>,
     effect: F,
 ) -> Result<SendReceipt, String>
 where
-    F: FnOnce() -> Fut,
+    F: FnOnce(Connection, Credential, NotesDocument) -> Fut,
     Fut: Future<Output = Result<Option<RemoteUndo>, String>>,
 {
-    let mut receipt = SendReceipt {
+    uuid(&request.operation_id)?;
+    gate.provider(&request.connection_id, async {
+        let connection = selected(store, &request.connection_id)?;
+        let mut receipt = sending_receipt(
+            &connection,
+            Some(request.session_id.uuid().to_string()),
+            &request.operation_id,
+        );
+        let credential = async {
+            let credential = resolve.await?;
+            validate(&connection, &credential)?;
+            Ok::<_, String>(credential)
+        }
+        .await;
+        let detail = match credential {
+            Ok(credential) => {
+                // Keychain can suspend. Check the current meeting and grant
+                // after it returns, in the same transaction that claims egress.
+                let claim = store
+                    .claim_notes_send(&receipt, dedup, |read| {
+                        notes(
+                            read,
+                            request.session_id,
+                            dedup.map(|_| connection.id.as_str()),
+                        )
+                    })
+                    .map_err(store_error)?;
+                match claim {
+                    NotesSendClaim::Existing(existing) => {
+                        return matching_receipt(&receipt, existing)
+                    }
+                    NotesSendClaim::Ready(document) => {
+                        return complete_delivery(store, receipt, || {
+                            effect(connection, credential, document)
+                        })
+                        .await;
+                    }
+                    NotesSendClaim::Rejected(detail) => detail,
+                }
+            }
+            Err(detail) => detail,
+        };
+        if dedup.is_some() {
+            // Do not overwrite an earlier (possibly ambiguous) receipt.
+            receipt.state = SendState::Failed;
+            receipt.detail = detail.clone();
+            let _ = store.claim_connection_send(&receipt, dedup);
+        }
+        Err(detail)
+    })
+    .await
+}
+
+fn sending_receipt(
+    connection: &Connection,
+    session_id: Option<String>,
+    operation_id: &str,
+) -> SendReceipt {
+    SendReceipt {
         id: operation_id.into(),
         connection_id: connection.id.clone(),
         connection_name: connection.name.clone(),
@@ -267,18 +348,45 @@ where
             .into(),
         created_at_utc_ms: chrono::Utc::now().timestamp_millis(),
         undo: None,
-    };
+    }
+}
+
+async fn deliver<F, Fut>(
+    store: &MeetingStore,
+    receipt: SendReceipt,
+    dedup: Option<&str>,
+    effect: F,
+) -> Result<SendReceipt, String>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<Option<RemoteUndo>, String>>,
+{
     if let Some(existing) = store
         .claim_connection_send(&receipt, dedup)
         .map_err(store_error)?
     {
-        if existing.connection_id != receipt.connection_id
-            || existing.session_id != receipt.session_id
-        {
-            return Err("This request was already used for another destination.".into());
-        }
-        return Ok(existing);
+        return matching_receipt(&receipt, existing);
     }
+    complete_delivery(store, receipt, effect).await
+}
+
+fn matching_receipt(request: &SendReceipt, existing: SendReceipt) -> Result<SendReceipt, String> {
+    if existing.connection_id != request.connection_id || existing.session_id != request.session_id
+    {
+        return Err("This request was already used for another destination.".into());
+    }
+    Ok(existing)
+}
+
+async fn complete_delivery<F, Fut>(
+    store: &MeetingStore,
+    mut receipt: SendReceipt,
+    effect: F,
+) -> Result<SendReceipt, String>
+where
+    F: FnOnce() -> Fut,
+    Fut: Future<Output = Result<Option<RemoteUndo>, String>>,
+{
     match effect().await {
         Ok(undo) => {
             receipt.state = SendState::Sent;
@@ -308,13 +416,19 @@ pub(crate) async fn send_slack(
     text: &str,
     operation_id: &str,
 ) -> Result<SendReceipt, String> {
-    let _guard = operation_gate().lock().await;
-    let connection = selected(store, connection_id)?;
-    let credential = credential(app, &connection).await?;
-    deliver(store, &connection, None, operation_id, None, || {
-        connectors::post_slack(&connection, &credential, text, operation_id)
+    operation_gate()
+        .provider(connection_id, async {
+            let connection = selected(store, connection_id)?;
+            let credential = credential(app, &connection).await?;
+            deliver(
+                store,
+                sending_receipt(&connection, None, operation_id),
+                None,
+                || connectors::post_slack(&connection, &credential, text, operation_id),
+            )
+            .await
     })
-    .await
+        .await
 }
 
 pub(crate) async fn undo_send(
@@ -322,25 +436,78 @@ pub(crate) async fn undo_send(
     store: &MeetingStore,
     id: &str,
 ) -> Result<(), String> {
-    let _guard = operation_gate().lock().await;
-    let mut receipt = store.connection_receipt(id).map_err(store_error)?;
-    if receipt.state == SendState::Undone {
-        return Ok(());
-    }
-    if receipt.state != SendState::Sent {
-        return Err("Only a confirmed send can be undone.".into());
-    }
-    let undo = receipt
-        .undo
-        .as_ref()
-        .ok_or("This destination cannot undo delivery.")?;
-    let connection = selected(store, &receipt.connection_id)?;
-    let credential = credential(app, &connection).await?;
-    connectors::undo(&credential, undo).await?;
-    receipt.state = SendState::Undone;
-    receipt.detail = "The sent copy was removed. People may already have read it.".into();
-    receipt.undo = None;
-    store.finish_connection_send(&receipt).map_err(store_error)
+    undo_via(
+        operation_gate(),
+        store,
+        id,
+        |connection| async move { credential(app, &connection).await },
+        |credential, undo| async move {
+            connectors::undo(&credential, &undo)
+                .await
+                .map_err(|failure| (failure, undo))
+        },
+    )
+    .await
+}
+
+async fn undo_via<Resolve, Loaded, Effect, Done>(
+    gate: &OperationGate,
+    store: &MeetingStore,
+    id: &str,
+    resolve: Resolve,
+    effect: Effect,
+) -> Result<(), String>
+where
+    Resolve: FnOnce(Connection) -> Loaded,
+    Loaded: Future<Output = Result<Credential, String>>,
+    Effect: FnOnce(Credential, RemoteUndo) -> Done,
+    Done: Future<Output = Result<(), (connectors::ProviderFailure, RemoteUndo)>>,
+{
+    let connection_id = store
+        .connection_receipt(id)
+        .map_err(store_error)?
+        .connection_id;
+    gate.provider(&connection_id, async {
+        // It may already have been undone while waiting for this destination.
+        let mut receipt = store.connection_receipt(id).map_err(store_error)?;
+        if receipt.state == SendState::Undone {
+            return Ok(());
+        }
+        if receipt.state != SendState::Sent {
+            return Err("Only a confirmed send can be undone.".into());
+        }
+        let undo = receipt
+            .undo
+            .take()
+            .ok_or("This send has no available Undo. Check the destination.")?;
+        let connection = selected(store, &receipt.connection_id)?;
+        let credential = resolve(connection).await?;
+        // A replay cannot safely issue a second delete after losing the reply.
+        let sent_detail = std::mem::replace(
+            &mut receipt.detail,
+            "Undo started. If this stays here, check the destination.".into(),
+        );
+        store
+            .finish_connection_send(&receipt)
+            .map_err(store_error)?;
+        if let Err((failure, undo)) = effect(credential, undo).await {
+            return match failure {
+                connectors::ProviderFailure::Rejected(detail) => {
+                    receipt.undo = Some(undo);
+                    receipt.detail = sent_detail;
+                    store
+                        .finish_connection_send(&receipt)
+                        .map_err(store_error)?;
+                    Err(detail)
+                }
+                connectors::ProviderFailure::Unconfirmed(detail) => Err(detail),
+            };
+        }
+        receipt.state = SendState::Undone;
+        receipt.detail = "The sent copy was removed. People may already have read it.".into();
+        store.finish_connection_send(&receipt).map_err(store_error)
+    })
+    .await
 }
 
 pub(crate) async fn chat_context(app: &AppHandle) -> Result<String, String> {
@@ -362,7 +529,7 @@ pub(crate) async fn chat_context(app: &AppHandle) -> Result<String, String> {
 }
 
 fn automatic_destinations(
-    store: &MeetingStore,
+    read: &NotesSendRead<'_>,
     session_id: MeetingSessionId,
     started_at: i64,
     chosen_event: bool,
@@ -384,12 +551,7 @@ fn automatic_destinations(
                     continue;
                 }
                 if series_key.is_none() {
-                    series_key = Some(
-                        store
-                            .series_preferences_for_session(session_id)
-                            .map_err(store_error)?
-                            .series_key,
-                    );
+                    series_key = Some(read.series_key(session_id).map_err(store_error)?);
                 }
                 series_key.as_ref().and_then(Option::as_deref) == Some(key.as_str())
             }
@@ -403,8 +565,7 @@ fn automatic_destinations(
                 let filed_at = match folder_times.entry(folder) {
                     Entry::Occupied(entry) => *entry.get(),
                     Entry::Vacant(entry) => *entry.insert(
-                        store
-                            .meeting_folder_added_at(session_id, MeetingFolderId::from_uuid(folder))
+                        read.folder_added_at(session_id, MeetingFolderId::from_uuid(folder))
                             .map_err(store_error)?,
                     ),
                 };
@@ -425,71 +586,37 @@ pub(crate) fn after_notes_ready(
     session_id: MeetingSessionId,
 ) {
     tauri::async_runtime::spawn(async move {
-        let guard = operation_gate().lock().await;
-        let Ok(rules) = store.connection_rules() else {
+        let Ok(Ok(destinations)) = store.read_connection_notes(|read| {
+            let rules = read.rules(None).map_err(store_error)?;
+            if !rules.iter().any(|rule| rule.enabled) {
+                return Ok(BTreeSet::new());
+            }
+            let (phase, started_at, _) = read.meeting(session_id).map_err(store_error)?;
+            let Some(started_at) = started_at.filter(|_| phase == MeetingPhase::ReviewReady) else {
+                return Ok(BTreeSet::new());
+            };
+            if !read.has_current_notes(session_id).map_err(store_error)? {
+                return Ok(BTreeSet::new());
+            }
+            let chosen_event = !read.found_under_way(session_id).map_err(store_error)?;
+            automatic_destinations(read, session_id, started_at, chosen_event, rules)
+        }) else {
             return;
         };
-        if !rules.iter().any(|rule| rule.enabled) {
-            return;
-        }
-        let Ok((document, chosen_event)) = automatic_notes(&store, session_id) else {
-            return;
-        };
-        let Ok(destinations) = automatic_destinations(
-            &store,
-            session_id,
-            document.started_at_utc_ms,
-            chosen_event,
-            rules,
-        ) else {
-            return;
-        };
-        let session = document.session_id.clone();
-        // Discovery and the first dispatch share a gate; later sends must
-        // re-read the document and consent after each provider await.
-        let mut first = Some((guard, document));
-        for connection_id in destinations {
+        let session = session_id.uuid().to_string();
+        futures_util::future::join_all(destinations.into_iter().map(|connection_id| {
             let dedup = format!("automatic:{session}:{connection_id}");
             let request = SendNotesRequest {
                 connection_id,
                 session_id,
                 operation_id: uuid::Uuid::new_v4().to_string(),
             };
-            // Persist failed prerequisites too, without retrying on later events.
-            let result = if let Some((_guard, document)) = first.take() {
-                match selected(&store, &request.connection_id) {
-                    Ok(connection) => {
-                        send_document(
-                            &app,
-                            &store,
-                            &connection,
-                            &document,
-                            &request.operation_id,
-                            Some(&dedup),
-                        )
-                        .await
-                    }
-                    Err(error) => Err(error),
-                }
-            } else {
-                send_notes(&app, &store, &request, Some(&dedup)).await
-            };
-            if let Err(detail) = result {
-                if let Ok(connection) = selected(&store, &request.connection_id) {
-                    let receipt = SendReceipt {
-                        id: request.operation_id,
-                        connection_id: connection.id,
-                        connection_name: connection.name,
-                        session_id: Some(session.clone()),
-                        state: SendState::Failed,
-                        detail,
-                        created_at_utc_ms: chrono::Utc::now().timestamp_millis(),
-                        undo: None,
-                    };
-                    let _ = store.claim_connection_send(&receipt, Some(&dedup));
-                }
+            let (app, store) = (&app, &store);
+            async move {
+                let _ = send_notes(app, store, &request, Some(&dedup)).await;
             }
-        }
+        }))
+        .await;
     });
 }
 
@@ -534,7 +661,7 @@ pub async fn connections_save(
     manager: State<'_, Arc<MeetingSessionManager>>,
     request: ConnectionSave,
 ) -> Result<(), String> {
-    let _guard = operation_gate().lock().await;
+    let _guard = operation_gate().administration.write().await;
     let store = manager
         .store()
         .await
@@ -602,26 +729,33 @@ pub async fn connections_disconnect(
     manager: State<'_, Arc<MeetingSessionManager>>,
     connection_id: String,
 ) -> Result<(), String> {
-    let _guard = operation_gate().lock().await;
     let store = manager
         .store()
         .await
         .map_err(|_| "The meeting library is unavailable.")?;
-    // Stop future sends before removing the secret, even if Keychain refuses deletion.
-    if let Some(mut connection) = store
-        .connections()
-        .map_err(store_error)?
-        .into_iter()
-        .find(|c| c.id == connection_id)
-    {
-        connection.enabled = false;
-        store.save_connection(&connection).map_err(store_error)?;
-    }
-    app.state::<Arc<SecretManager>>().remove(SecretAccount::connection(&connection_id).map_err(|_| "Invalid connection.")?).await
-        .map_err(|_| "The connection is off, but Keychain could not remove its credential. Unlock Keychain and disconnect again.")?;
-    store
-        .disconnect_connection(&connection_id)
-        .map_err(store_error)
+    disconnect_via(operation_gate(), &store, &connection_id, async {
+        app.state::<Arc<SecretManager>>().remove(SecretAccount::connection(&connection_id).map_err(|_| "Invalid connection.")?).await
+            .map(drop)
+            .map_err(|_| "The connection is off, but Keychain could not remove its credential. Unlock Keychain and disconnect again.".into())
+    }).await
+}
+
+async fn disconnect_via(
+    gate: &OperationGate,
+    store: &MeetingStore,
+    id: &str,
+    remove_credential: impl Future<Output = Result<(), String>>,
+) -> Result<(), String> {
+    gate.revoke(id, async {
+        // Stop future sends even if Keychain refuses deletion.
+        if let Some(mut connection) = store.connection_record(id).map_err(store_error)? {
+            connection.enabled = false;
+            store.save_connection(&connection).map_err(store_error)?;
+        }
+        remove_credential.await?;
+        store.disconnect_connection(id).map_err(store_error)
+    })
+    .await
 }
 
 #[tauri::command]
@@ -631,13 +765,16 @@ pub async fn connections_test(
     manager: State<'_, Arc<MeetingSessionManager>>,
     connection_id: String,
 ) -> Result<String, String> {
-    let _guard = operation_gate().lock().await;
     let store = manager
         .store()
         .await
         .map_err(|_| "The meeting library is unavailable.")?;
-    let connection = selected(&store, &connection_id)?;
-    connectors::test(&connection, &credential(&app, &connection).await?).await
+    operation_gate()
+        .provider(&connection_id, async {
+            let connection = selected(&store, &connection_id)?;
+            connectors::test(&connection, &credential(&app, &connection).await?).await
+        })
+        .await
 }
 
 #[tauri::command]
@@ -664,7 +801,8 @@ pub async fn connections_rule_save(
     manager: State<'_, Arc<MeetingSessionManager>>,
     mut rule: AutoSendRule,
 ) -> Result<(), String> {
-    let _guard = operation_gate().lock().await;
+    // The rule ID can already belong to a different destination.
+    let _guard = operation_gate().administration.write().await;
     uuid(&rule.id)?;
     uuid(&rule.connection_id)?;
     let store = manager
@@ -706,12 +844,20 @@ pub async fn connections_rule_delete(
     manager: State<'_, Arc<MeetingSessionManager>>,
     rule_id: String,
 ) -> Result<(), String> {
-    let _guard = operation_gate().lock().await;
-    manager
+    let store = manager
         .store()
         .await
-        .map_err(|_| "The meeting library is unavailable.")?
-        .delete_connection_rule(&rule_id)
+        .map_err(|_| "The meeting library is unavailable.")?;
+    delete_rule(operation_gate(), &store, &rule_id).await
+}
+
+async fn delete_rule(
+    gate: &OperationGate,
+    store: &MeetingStore,
+    rule_id: &str,
+) -> Result<(), String> {
+    let _guard = gate.administration.write().await;
+    store.delete_connection_rule(rule_id)
         .map_err(store_error)
 }
 
@@ -764,7 +910,9 @@ pub async fn connections_preview_notes(
         .store()
         .await
         .map_err(|_| "The meeting library is unavailable.")?;
-    let document = notes(&store, session_id)?;
+    let document = store
+        .read_connection_notes(|read| notes(read, session_id, None))
+        .map_err(store_error)??;
     Ok(ConnectionNotesPreview {
         title: document.title,
         notes: document.notes,

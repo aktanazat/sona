@@ -7,10 +7,9 @@ enum WorkDomain: String, Decodable, CaseIterable {
     case details, sessionDetails, projectViews, initiatives, projectTemplates, comments, loops
 }
 
-/// The tracker. Every item, archived and snoozed ones too, is read in one
-/// list, so the screens filter, group and count without asking the core
-/// again. A change shows at once and goes to the core after every earlier
-/// one; a change the core refuses is put back and named in `mutationError`.
+/// The complete tracker is shared by search, pickers, navigation and undo.
+/// A scoped read does not replace it: the queue still needs offscreen rows
+/// and their current revisions, including archived and snoozed work.
 @MainActor
 @Observable
 final class WorkStore {
@@ -18,10 +17,50 @@ final class WorkStore {
         didSet {
             childrenIndex = nil
             itemIndex = nil
+            projectIndex = nil
+            cycleIndex = nil
         }
     }
     @ObservationIgnored private var childrenIndex: [String: [WorkItemRow]]?
     @ObservationIgnored private var itemIndex: [String: WorkItemRow]?
+    @ObservationIgnored private var projectIndex: [String: [Int]]?
+    @ObservationIgnored private var cycleIndex: [Int64: [Int]]?
+
+    func rows(inProject id: String) -> [WorkItemRow] {
+        guard let rows = items else { return [] }
+        if projectIndex == nil {
+            var grouped: [String: [Int]] = [:]
+            for (index, row) in rows.enumerated() {
+                if let project = row.projectId { grouped[project, default: []].append(index) }
+            }
+            projectIndex = grouped
+        }
+        return projectIndex?[id]?.map { rows[$0] } ?? []
+    }
+
+    func rows(inCycle number: Int64) -> [WorkItemRow] {
+        guard let rows = items else { return [] }
+        if cycleIndex == nil {
+            var grouped: [Int64: [Int]] = [:]
+            for (index, row) in rows.enumerated()
+            where row.archivedAtMs == nil && row.status != .triage && row.status != .duplicate {
+                if let cycle = row.cycle { grouped[cycle, default: []].append(index) }
+            }
+            cycleIndex = grouped
+        }
+        return cycleIndex?[number]?.map { rows[$0] } ?? []
+    }
+
+    static func personRows(core: Core, personId: String) async throws -> (owned: [WorkItemRow], owed: [WorkItemRow]) {
+        let rows: [PersonTaskRow] = try await core.request("work_person_rows", PersonRowsParams(personId: personId))
+        var owned: [WorkItemRow] = []
+        var owed: [WorkItemRow] = []
+        for row in rows {
+            if row.owned { owned.append(row.item) }
+            if row.owed { owed.append(row.item) }
+        }
+        return (owned, owed)
+    }
 
     func item(for id: String) -> WorkItemRow? {
         guard let rows = items else { return nil }
@@ -2207,6 +2246,12 @@ private extension WorkPatchValue {
 }
 
 private struct QueryParams: Encodable { let query: WorkQuery }
+private struct PersonRowsParams: Encodable { let personId: String }
+private struct PersonTaskRow: Decodable {
+    let owned: Bool
+    let owed: Bool
+    let item: WorkItemRow
+}
 private struct IdParams: Encodable { let id: String }
 private struct CycleParams: Encodable { let number: Int64 }
 private struct InsightsParams: Encodable { let query: WorkQuery; let days: Int }

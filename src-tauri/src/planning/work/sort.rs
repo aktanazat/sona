@@ -349,7 +349,7 @@ fn gather(conn: &Connection, people: &HashMap<String, String>) -> Result<Vec<Gat
         )?
         .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
         .collect::<rusqlite::Result<_>>()?;
-    let doers = agents::doers(conn)?;
+    let doers = agents::doers(conn, &super::RowKeys::default())?;
     let mut gathered = Vec::new();
     for item in items::items(conn, false)? {
         if !item.status.is_open() {

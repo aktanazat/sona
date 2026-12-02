@@ -4060,7 +4060,7 @@ impl Tracker<'_> {
         let user_name = self.meetings.user_name();
         let now = now_ms();
         let mut bad_filter = None;
-        let (board, mut rows) = work::with_meetings(self.history, self.meetings, |history, meetings| {
+        let (board, mut rows) = work::with_read_meetings(self.history, self.meetings, |history, meetings| {
             let hidden = fence.hidden_tasks(history)?;
             let mut board = Board { rows: Vec::new(), parents: HashMap::new(), labels: Vec::new(),
                 projects: Vec::new(), people: Vec::new(), suggestions: BTreeMap::new(),

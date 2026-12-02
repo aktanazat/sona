@@ -1411,9 +1411,10 @@ struct ProjectsView: View {
         let now = model.work.now
         let person = activeOwner(detail.pulse)
         let draft = model.workFocus.projectListing(id)
-        let rows = (model.work.items ?? []).filter { row in
-            row.projectId == id && (person.map { row.ownerPersonId == $0.id && row.status.isOpen } ?? true)
-        }
+        let projectRows = model.work.rows(inProject: id)
+        let rows = person.map { owner in
+            projectRows.filter { $0.ownerPersonId == owner.id && $0.status.isOpen }
+        } ?? projectRows
         let groups = model.listedGroups(rows, draft: draft, now: now)
         let shown = Set(groups.flatMap(\.rows).map(\.id)).count
         return VStack(alignment: .leading, spacing: 10) {

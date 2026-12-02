@@ -10,6 +10,7 @@ mod automations_run_tests;
 mod automations_tests;
 mod call_speakers;
 mod connections;
+pub(crate) use connections::{NotesSendClaim, NotesSendRead};
 mod context;
 mod context_suggestions;
 #[cfg(test)]
@@ -2387,6 +2388,42 @@ pub struct MeetingStore {
     /// store keeps no copy, so a rename counts from the next read. The
     /// session manager installs this; a store nobody told knows no name.
     user_name_source: OnceLock<Box<dyn Fn() -> Option<String> + Send + Sync>>,
+}
+
+/// The SQLite writer reservation that excludes a second process's planning
+/// commit while a reader pins snapshots of meetings and history.
+pub(crate) struct PlanningReadFence<'a>(MutexGuard<'a, Connection>);
+
+impl<'a> PlanningReadFence<'a> {
+    fn acquire(connection: MutexGuard<'a, Connection>) -> Result<Self, StoreError> {
+        connection.execute_batch("BEGIN IMMEDIATE")?;
+        Ok(Self(connection))
+    }
+
+    pub(crate) fn pin_history(self, conn: &mut Connection) -> rusqlite::Result<Transaction<'_>> {
+        let snapshot = pin_planning_read(conn)?;
+        self.0.execute_batch("ROLLBACK")?;
+        Ok(snapshot)
+    }
+}
+
+impl Drop for PlanningReadFence<'_> {
+    fn drop(&mut self) {
+        if !self.0.is_autocommit() {
+            let _ = self.0.execute_batch("ROLLBACK");
+        }
+    }
+}
+
+fn pin_planning_read(conn: &mut Connection) -> rusqlite::Result<Transaction<'_>> {
+    let snapshot = conn.transaction()?;
+    // BEGIN DEFERRED alone does not establish a read version.
+    snapshot.query_row(
+        "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema)",
+        [],
+        |_| Ok(()),
+    )?;
+    Ok(snapshot)
 }
 
 #[derive(Serialize, serde::Deserialize)]
@@ -7593,6 +7630,21 @@ impl MeetingStore {
         let result = read(&transaction)?;
         transaction.commit()?;
         Ok(result)
+    }
+
+    /// Pins the meeting read before history, in writer lock order. The
+    /// caller pins history and releases the fence before doing projection
+    /// work; the WAL read remains pinned after the writer is released.
+    pub(crate) fn with_planning_read_snapshot<T>(
+        &self,
+        read: impl FnOnce(&Connection, PlanningReadFence<'_>) -> Result<T, StoreError>,
+    ) -> Result<T, StoreError> {
+        let mut reader = self.reader()?;
+        let fence = PlanningReadFence::acquire(self.connection()?)?;
+        let snapshot = pin_planning_read(&mut reader)?;
+        let value = read(&snapshot, fence)?;
+        snapshot.commit()?;
+        Ok(value)
     }
 
     fn ensure_session_directory(
@@ -13544,6 +13596,100 @@ mod tests {
         let snapshot = store.review_snapshot(session_id).unwrap();
         assert!(snapshot.gaps.is_empty());
         assert_eq!(snapshot.tracks[0].durable_record_count, 5);
+    }
+
+    #[test]
+    fn work_read_waits_for_both_commits_then_keeps_its_cut_during_a_track_checkpoint() {
+        let (directory, store) = store();
+        let mut other_meetings =
+            open_encrypted_connection(&store.database_path, &store.master_key).unwrap();
+        let history_path = directory.path().join("work-test.db");
+        let history_writer = Connection::open(&history_path).unwrap();
+        history_writer
+            .execute_batch(
+                "PRAGMA journal_mode = WAL; CREATE TABLE work(title TEXT);
+                            INSERT INTO work VALUES ('old');",
+            )
+            .unwrap();
+        let mut history_reader = Connection::open(&history_path).unwrap();
+        let (session_id, track_id, mut storage) = microphone_track(
+            &store,
+            TimestampBridge {
+                native_anchor_value: 0,
+                native_timescale: 1_000_000_000,
+                host_monotonic_anchor_ns: 0,
+                session_offset_ns: 0,
+            },
+        );
+        storage.checkpoint_interval_ms = 60_000;
+        let mut writer = store
+            .open_track_writer(session_id, track_id, storage)
+            .unwrap();
+        let set_title = |conn: &Connection, title: &str| {
+            conn.execute(
+                "UPDATE meeting_sessions SET title = ?1 WHERE id = ?2",
+                params![title, id(session_id)],
+            )
+            .unwrap();
+        };
+
+        // Another process commits history before releasing its meeting writer.
+        let write = other_meetings
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .unwrap();
+        history_writer
+            .execute("UPDATE work SET title = 'ready'", [])
+            .unwrap();
+        set_title(&write, "ready");
+        store
+            .connection()
+            .unwrap()
+            .busy_timeout(Duration::ZERO)
+            .unwrap();
+        let during_commit: Result<(), StoreError> = store.with_planning_read_snapshot(|_, _| {
+            panic!("Work exposed history's new title before the meeting committed");
+        });
+        assert!(matches!(during_commit, Err(StoreError::Unavailable)));
+        write.commit().unwrap();
+
+        let (committed, checkpoint) = mpsc::channel();
+        let mut writing = None;
+        let seen = store.with_planning_read_snapshot(|meetings, fence| {
+            let history = fence.pin_history(&mut history_reader)?;
+            writing = Some(thread::spawn(move || {
+                let samples = vec![0.25; TEST_PACKET_FRAMES as usize];
+                writer
+                    .accept(captured_packet(track_id, 0, None), &samples)
+                    .unwrap();
+                let _ = committed.send(writer.checkpoint());
+            }));
+            if !matches!(checkpoint.recv_timeout(Duration::from_secs(10)), Ok(Ok(()))) {
+                return Ok(None);
+            }
+
+            // An independent writer changes both stores, including history's
+            // schema, before the projection issues its first data query.
+            let write = other_meetings.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            history_writer.execute_batch(
+                "BEGIN; ALTER TABLE work ADD COLUMN later TEXT;
+                                          UPDATE work SET title = 'new'; COMMIT;",
+            )?;
+            set_title(&write, "new");
+            write.commit()?;
+            let history_title =
+                history.query_row("SELECT title FROM work", [], |row| row.get::<_, String>(0))?;
+            Ok(Some((
+                history_title,
+                session_row(meetings, session_id)?.title,
+            )))
+        });
+        if let Some(writing) = writing {
+            writing.join().unwrap();
+        }
+        assert_eq!(seen.unwrap(), Some(("ready".into(), "ready".into())));
+        let snapshot = store.review_snapshot(session_id).unwrap();
+        assert_eq!(snapshot.session.title, "new");
+        assert_eq!(snapshot.tracks[0].durable_record_count, 1);
     }
 
     #[test]

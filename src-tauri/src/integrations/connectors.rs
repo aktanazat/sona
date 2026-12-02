@@ -14,45 +14,66 @@ fn client() -> Result<&'static Client, String> {
     CLIENT.as_ref().map_err(|error| (*error).into())
 }
 
+pub(super) enum ProviderFailure {
+    Rejected(String),
+    Unconfirmed(String),
+}
+
+impl ProviderFailure {
+    fn into_detail(self) -> String {
+        match self {
+            Self::Rejected(detail) | Self::Unconfirmed(detail) => detail,
+        }
+    }
+}
+
+const UNCONFIRMED_REQUEST: &str =
+    "The service did not confirm the request. Check it before sending again.";
+
 async fn api(
     credential: &Credential,
     method: Method,
     url: &str,
     body: Option<&impl serde::Serialize>,
 ) -> Result<Value, String> {
-    let mut request = client()?.request(method, url).bearer_auth(&credential.token);
+    api_response(credential, method, url, body)
+        .await
+        .map_err(ProviderFailure::into_detail)
+}
+
+async fn api_response(
+    credential: &Credential,
+    method: Method,
+    url: &str,
+    body: Option<&impl serde::Serialize>,
+) -> Result<Value, ProviderFailure> {
+    let client = client().map_err(ProviderFailure::Rejected)?;
+    let mut request = client.request(method, url).bearer_auth(&credential.token);
     if url.starts_with("https://api.notion.com/") {
         request = request.header("Notion-Version", "2022-06-28");
     }
     if let Some(body) = body {
         request = request.json(body);
     }
-    let mut response = request.send().await.map_err(|_| {
-        "The service did not confirm the request. Check it before sending again.".to_owned()
-    })?;
+    let request = request
+        .build()
+        .map_err(|_| ProviderFailure::Rejected(UNCONFIRMED_REQUEST.into()))?;
+    let mut response = client
+        .execute(request)
+        .await
+        .map_err(|_| ProviderFailure::Unconfirmed(UNCONFIRMED_REQUEST.into()))?;
     let status = response.status();
     if !status.is_success() {
-        return Err(match status.as_u16() {
-            401 => "The credential was refused. Replace it in Connections.".into(),
-            403 => "This credential cannot access the destination. Check its permissions.".into(),
-            404 => {
-                "The destination was not found or has not been shared with this connection.".into()
-            }
-            429 => "The service is busy. Wait a moment before trying again.".into(),
-            _ => format!(
-                "The service returned HTTP {}. Check the destination and its permissions.",
-                status.as_u16()
-            ),
-        });
+        return Err(status_failure(status.as_u16()));
     }
     let mut bytes = Vec::new();
     while let Some(chunk) = response
         .chunk()
         .await
-        .map_err(|_| "The service response was interrupted.")?
+        .map_err(|_| ProviderFailure::Unconfirmed("The service response was interrupted.".into()))?
     {
         if bytes.len() + chunk.len() > 1_048_576 {
-            return Err("The service response was too large.".into());
+            return Err(ProviderFailure::Unconfirmed("The service response was too large.".into()));
         }
         bytes.extend_from_slice(&chunk);
     }
@@ -60,18 +81,56 @@ async fn api(
         return Ok(Value::Null);
     }
     let value: Value = serde_json::from_slice(&bytes)
-        .map_err(|_| "The service returned an unreadable response.".to_owned())?;
+        .map_err(|_| ProviderFailure::Unconfirmed("The service returned an unreadable response.".into()))?;
     if url.starts_with("https://slack.com/api/") && value.get("ok") != Some(&Value::Bool(true)) {
-        // Slack messages may echo secrets or content; translate only known codes.
-        return Err(match value["error"].as_str() {
-            Some("not_in_channel") => "Invite the Slack app to this channel first.",
-            Some("channel_not_found") => "Slack could not find that channel. Use its channel ID.",
-            Some("missing_scope") => "The Slack app needs chat:write and channels:read (groups:read for private channels).",
-            Some("invalid_auth" | "token_revoked" | "not_authed") => "Slack refused this token. Replace it in Connections.",
-            _ => "Slack refused the request. Check the token, channel and app permissions.",
-        }.into());
+        return Err(slack_failure(&value));
     }
     Ok(value)
+}
+
+fn status_failure(status: u16) -> ProviderFailure {
+    let detail = match status {
+        401 => "The credential was refused. Replace it in Connections.",
+        403 => "This credential cannot access the destination. Check its permissions.",
+        404 => "The destination was not found or has not been shared with this connection.",
+        429 => "The service is busy. Wait a moment before trying again.",
+        _ => {
+            return ProviderFailure::Unconfirmed(format!(
+                "The service returned HTTP {status}. Check the destination and its permissions."
+            ))
+        }
+    };
+    ProviderFailure::Rejected(detail.into())
+}
+
+fn slack_failure(value: &Value) -> ProviderFailure {
+    const REFUSAL: &str =
+        "Slack refused the request. Check the token, channel and app permissions.";
+    // Slack error codes may describe partial success; only explicit denials
+    // are safe to replay. Never surface the response body or unknown code.
+    let denial = match value["error"].as_str() {
+        Some("not_in_channel") => Some("Invite the Slack app to this channel first."),
+        Some("channel_not_found") => Some("Slack could not find that channel. Use its channel ID."),
+        Some("missing_scope") => Some(
+            "The Slack app needs chat:write and channels:read (groups:read for private channels).",
+        ),
+        Some("invalid_auth" | "token_revoked" | "not_authed") => {
+            Some("Slack refused this token. Replace it in Connections.")
+        }
+        Some(
+            "cant_delete_message"
+            | "message_not_found"
+            | "restricted_action"
+            | "no_permission"
+            | "account_inactive"
+            | "ratelimited",
+        ) => Some(REFUSAL),
+        _ => None,
+    };
+    match (value.get("ok"), denial) {
+        (Some(Value::Bool(false)), Some(detail)) => ProviderFailure::Rejected(detail.into()),
+        (_, detail) => ProviderFailure::Unconfirmed(detail.unwrap_or(REFUSAL).into()),
+    }
 }
 
 fn string_id(value: &Value, pointer: &str) -> Result<String, String> {
@@ -439,19 +498,25 @@ pub(crate) async fn test(
     Ok(if matches!(connection.kind,SlackWebhook|PublicWebhook) { "Test delivered. No meeting notes were sent." } else { "Connected. The service accepted this credential. Sending notes also needs write permission." }.into())
 }
 
-pub(crate) async fn undo(credential: &Credential, receipt: &RemoteUndo) -> Result<(), String> {
+pub(super) async fn undo(
+    credential: &Credential,
+    receipt: &RemoteUndo,
+) -> Result<(), ProviderFailure> {
     match receipt {
         RemoteUndo::Slack { channel, timestamp } => {
-            api(
+            let deletion = api_response(
                 credential,
                 Method::POST,
                 "https://slack.com/api/chat.delete",
                 Some(&json!({"channel":channel,"ts":timestamp})),
             )
             .await?;
+            if deletion.is_null() {
+                return Err(ProviderFailure::Unconfirmed("The service returned an unreadable response.".into()));
+            }
         }
         RemoteUndo::Notion { page_id } => {
-            api(
+            api_response(
                 credential,
                 Method::PATCH,
                 &format!("https://api.notion.com/v1/pages/{page_id}"),
@@ -460,7 +525,7 @@ pub(crate) async fn undo(credential: &Credential, receipt: &RemoteUndo) -> Resul
             .await?;
         }
         RemoteUndo::Hubspot { note_id } => {
-            api(
+            api_response(
                 credential,
                 Method::DELETE,
                 &format!("https://api.hubapi.com/crm/v3/objects/notes/{note_id}"),
@@ -469,7 +534,7 @@ pub(crate) async fn undo(credential: &Credential, receipt: &RemoteUndo) -> Resul
             .await?;
         }
         RemoteUndo::Attio { note_id } => {
-            api(
+            api_response(
                 credential,
                 Method::DELETE,
                 &format!("https://api.attio.com/v2/notes/{note_id}"),
@@ -478,7 +543,7 @@ pub(crate) async fn undo(credential: &Credential, receipt: &RemoteUndo) -> Resul
             .await?;
         }
         RemoteUndo::Affinity { note_id } => {
-            api(
+            api_response(
                 credential,
                 Method::DELETE,
                 &format!("https://api.affinity.co/notes/{note_id}"),
@@ -488,4 +553,41 @@ pub(crate) async fn undo(credential: &Credential, receipt: &RemoteUndo) -> Resul
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn explicit_http_rejection_is_distinct_from_ambiguous_egress() {
+        for status in [401, 403, 404, 429] {
+            assert!(
+                matches!(status_failure(status), ProviderFailure::Rejected(_)),
+                "{status}"
+            );
+        }
+        for status in [408, 500, 502] {
+            assert!(
+                matches!(status_failure(status), ProviderFailure::Unconfirmed(_)),
+                "{status}"
+            );
+        }
+    }
+
+    #[test]
+    fn slack_must_confirm_a_known_denial_before_undo_can_be_retried() {
+        assert!(matches!(
+            slack_failure(&json!({"ok": false, "error": "cant_delete_message"})),
+            ProviderFailure::Rejected(_)
+        ));
+        assert!(matches!(
+            slack_failure(&json!({"ok": false, "error": "fatal_error"})),
+            ProviderFailure::Unconfirmed(_)
+        ));
+        assert!(matches!(
+            slack_failure(&json!({"error": "cant_delete_message"})),
+            ProviderFailure::Unconfirmed(_)
+        ));
+    }
 }
