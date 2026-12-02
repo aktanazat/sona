@@ -527,10 +527,9 @@ final class LibraryStore {
         try await core.request("get_modes")
     }
 
-    /// Runs a stored recording through a different mode. The original entry is
-    /// kept; the result arrives as a new row pointing back at it.
-    func reprocess(_ id: Int64, modeId: String) async throws {
-        try await core.request("reprocess_history_entry", ReprocessParams(id: id, modeId: modeId))
+    /// The result arrives as a new row pointing back at the original.
+    func reprocess(_ id: Int64, modeId: String, input: ReprocessInput) async throws {
+        try await core.request("reprocess_history_entry", ReprocessParams(input: input, id: id, modeId: modeId))
     }
 
     func openRecordingsFolder() {

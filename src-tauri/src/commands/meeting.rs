@@ -2,7 +2,8 @@ use crate::analytics::DashboardTrendRequest;
 use crate::managers::history::HistoryManager;
 use crate::meeting::analytics::{
     KeywordTracker, MeetingActionItemState, MeetingAnalyticsSnapshot, MeetingCatchUp,
-    MeetingLiveHelp, MeetingLiveHelpKind, MeetingProvisionalTranscript, MeetingUserNotes,
+    MeetingLiveHelp, MeetingLiveHelpKind, MeetingProvisionalCursor, MeetingProvisionalTranscript,
+    MeetingUserNotes,
 };
 use crate::meeting::call_silence::MeetingCallSilence;
 use crate::meeting::clock::host_monotonic_now_ns;
@@ -915,16 +916,16 @@ pub async fn meeting_live_help(
     manager.live_help(session_id, kind, question).await
 }
 
-/// The words the running capture has recognized so far, for the live screen.
-/// Empty once the meeting has stopped: the stored transcript is then the one
-/// reading, and `meeting_get` carries it.
+/// Replays new words from a running capture, or all words on first read or
+/// resync. After capture the stored transcript remains the only reading.
 #[tauri::command(async)]
 #[specta::specta]
 pub fn meeting_live_transcript(
     manager: State<'_, Arc<MeetingSessionManager>>,
     session_id: MeetingSessionId,
+    after: Option<MeetingProvisionalCursor>,
 ) -> MeetingProvisionalTranscript {
-    manager.provisional_transcript(session_id)
+    manager.provisional_transcript(session_id, after)
 }
 
 /// Past lines the running capture's last minute of words were already said

@@ -1,6 +1,7 @@
 use super::analytics::{
     merge_turns, MeetingActionItemState, MeetingAnalyticsSnapshot, MeetingCatchUp, MeetingLiveHelp,
-    MeetingLiveHelpKind, MeetingNotesTemplate, MeetingProvisionalTranscript, MeetingUserNotes,
+    MeetingLiveHelpKind, MeetingNotesTemplate, MeetingProvisionalCursor,
+    MeetingProvisionalTranscript, MeetingProvisionalUpdate, MeetingUserNotes,
 };
 use super::call_silence::{CaptureAudibility, TrackMeter};
 use super::capture::{
@@ -4562,20 +4563,18 @@ impl MeetingSessionManager {
         .map_err(map_processing_error)
     }
 
-    /// The words the running capture has recognized so far, for the live
-    /// screen. Empty for any meeting that is not the one capturing now: the
-    /// stored revision is that meeting's transcript, and `meeting_get` reads
-    /// it. This never touches the store or the engine — it is a lock and a
-    /// copy, so the screen can ask on every transcript event.
+    /// Replays provisional words from this capture only. After capture, the
+    /// stored revision (`meeting_get`), not this stream, owns the transcript.
     pub fn provisional_transcript(
         &self,
         session_id: MeetingSessionId,
+        after: Option<MeetingProvisionalCursor>,
     ) -> MeetingProvisionalTranscript {
         self.live_transcript(session_id)
-            .map(|live| live.snapshot(session_id))
+            .map(|live| live.read_turns(session_id, after))
             .unwrap_or(MeetingProvisionalTranscript {
                 session_id,
-                segments: Vec::new(),
+                update: MeetingProvisionalUpdate::Ended,
             })
     }
 
@@ -9350,7 +9349,7 @@ pub(crate) mod tests {
             0,
             "speech that has not ended is not read while audio still comes"
         );
-        assert!(live.snapshot(session_id).segments.is_empty());
+        assert!(live.snapshot().is_empty());
 
         let saved =
             || store.session_snapshot(session_id).unwrap().sources[0].last_durable_offset_ns;
@@ -9374,8 +9373,7 @@ pub(crate) mod tests {
                 .unwrap();
         }
         let lengths: Vec<u64> = live
-            .snapshot(session_id)
-            .segments
+            .snapshot()
             .iter()
             .map(|segment| segment.end_offset_ns - segment.start_offset_ns)
             .collect();
@@ -9404,7 +9402,7 @@ pub(crate) mod tests {
             .processing
             .live_pass(&store, session_id, &live, false)
             .unwrap();
-        assert!(live.snapshot(session_id).segments.is_empty());
+        assert!(live.snapshot().is_empty());
 
         capture_audio(&lane, &manager, session_id, 15, 4_000_000_000);
         manager
@@ -9412,7 +9410,7 @@ pub(crate) mod tests {
             .live_pass(&store, session_id, &live, false)
             .unwrap();
         assert_eq!(
-            live.snapshot(session_id).segments.len(),
+            live.snapshot().len(),
             1,
             "the speech before the break is read, and the speech after it is still running"
         );
@@ -9433,6 +9431,11 @@ pub(crate) mod tests {
             }),
         );
         capture_audio(&lane, &manager, session_id, 0, 0);
+        let MeetingProvisionalUpdate::Snapshot { cursor, .. } =
+            manager.provisional_transcript(session_id, None).update
+        else {
+            panic!("an active capture must give a replay cursor");
+        };
         let revision = tauri::async_runtime::block_on(async {
             manager
                 .store()
@@ -9451,6 +9454,12 @@ pub(crate) mod tests {
             MeetingStopCause::Operator(MeetingStopSurface::MeetingLive),
         ))
         .unwrap();
+        assert_eq!(
+            manager
+                .provisional_transcript(session_id, Some(cursor))
+                .update,
+            MeetingProvisionalUpdate::Ended
+        );
         let after_processing = calls.load(Ordering::Acquire);
 
         let recap = tauri::async_runtime::block_on(manager.catch_up(session_id)).unwrap();

@@ -11,7 +11,7 @@ use tauri_specta::Event as _;
 use super::{encode_plain, off_main_thread, on_main_thread, reply, Args, Fault};
 
 /// Every typed event the core emits, by the name the bindings export.
-pub(super) const TYPED_EVENTS: [&str; 54] = [
+pub(super) const TYPED_EVENTS: [&str; 55] = [
     crate::chat_voice::ChatVoiceEvent::NAME,
     crate::upstream_import::UpstreamImportProgressEvent::NAME,
     crate::agent_bridge::AgentBridgeUpdateEvent::NAME,
@@ -34,6 +34,7 @@ pub(super) const TYPED_EVENTS: [&str; 54] = [
     crate::meeting::types::MeetingSessionChangedEvent::NAME,
     crate::meeting::types::MeetingSourceHealthChangedEvent::NAME,
     crate::meeting::types::MeetingTranscriptChangedEvent::NAME,
+    crate::meeting::types::MeetingLiveTranscriptChangedEvent::NAME,
     crate::meeting::types::MeetingNoteChangedEvent::NAME,
     crate::meeting::types::MeetingArtifactChangedEvent::NAME,
     crate::meeting::types::MeetingRemoteJobChangedEvent::NAME,
@@ -2559,6 +2560,7 @@ pub(super) async fn call(
             let mut args = Args::parse(params)?;
             let id = args.take("id")?;
             let mode_id = args.take("modeId")?;
+            let input = args.take("input")?;
             reply(
                 crate::commands::history::reprocess_history_entry(
                     app.clone(),
@@ -2566,6 +2568,7 @@ pub(super) async fn call(
                     app.state(),
                     id,
                     mode_id,
+                    input,
                 )
                 .await,
             )
@@ -3187,11 +3190,13 @@ pub(super) async fn call(
         "meeting_live_transcript" => {
             let mut args = Args::parse(params)?;
             let session_id = args.take("sessionId")?;
+            let after = args.take("after")?;
             let handle = app.clone();
             off_main_thread(move || {
                 encode_plain(crate::commands::meeting::meeting_live_transcript(
                     handle.state(),
                     session_id,
+                    after,
                 ))
             })
             .await?

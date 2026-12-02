@@ -577,10 +577,18 @@ struct LibrarySettings: SettingsProjection {
     let recordingRetentionPeriod: LibraryRetention?
 }
 
-/// One mode the Process again dialog can run a recording through.
+/// One mode the Process again dialog can apply.
 struct ReprocessMode: Identifiable, Decodable {
     let id: String
     let name: String
+    let llm: Cleanup
+
+    var offersCleanup: Bool { llm.enabled && llm.cleanupLevel != "none" }
+
+    struct Cleanup: Decodable {
+        let enabled: Bool
+        let cleanupLevel: String?
+    }
 }
 
 struct ReprocessModeList: Decodable {
@@ -614,7 +622,13 @@ struct HistoryAudioParams: Encodable {
     let offset: Int
 }
 
+enum ReprocessInput: String, Encodable, Sendable {
+    case recording
+    case transcript
+}
+
 struct ReprocessParams: Encodable {
+    let input: ReprocessInput
     let id: Int64
     let modeId: String
 }

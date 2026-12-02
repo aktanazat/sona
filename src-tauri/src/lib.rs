@@ -2293,6 +2293,7 @@ pub fn run(cli_args: CliArgs) {
             meeting::types::MeetingSessionChangedEvent,
             meeting::types::MeetingSourceHealthChangedEvent,
             meeting::types::MeetingTranscriptChangedEvent,
+            meeting::types::MeetingLiveTranscriptChangedEvent,
             meeting::types::MeetingNoteChangedEvent,
             meeting::types::MeetingArtifactChangedEvent,
             meeting::types::MeetingRemoteJobChangedEvent,

@@ -340,13 +340,33 @@ pub struct MeetingProvisionalSegment {
     pub text: String,
 }
 
-/// The words a running capture has recognized so far, in start order. Empty
-/// for a meeting that is not capturing now: after the stop the stored
-/// revision is the only transcript there is.
+/// Replay position in one in-memory capture. The ordinal is exclusive.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize, Type)]
+pub struct MeetingProvisionalCursor {
+    pub stream_id: uuid::Uuid,
+    pub next_ordinal: u64,
+}
+
+/// An initial or replacement read is in time order; an append is in delivery
+/// order. Ended captures have no provisional transcript to replay.
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, Type)]
 pub struct MeetingProvisionalTranscript {
     pub session_id: MeetingSessionId,
-    pub segments: Vec<MeetingProvisionalSegment>,
+    pub update: MeetingProvisionalUpdate,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, Type)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum MeetingProvisionalUpdate {
+    Snapshot {
+        cursor: MeetingProvisionalCursor,
+        segments: Vec<MeetingProvisionalSegment>,
+    },
+    Append {
+        cursor: MeetingProvisionalCursor,
+        segments: Vec<MeetingProvisionalSegment>,
+    },
+    Ended,
 }
 
 /// The most bullets a catch-up ever returns, and the number the prompt asks

@@ -335,9 +335,8 @@ mod tests {
     #[test]
     fn refreshed_mic_and_system_snapshots_keep_track_scoped_clusters_and_row_ids() {
         use super::super::{LiveSegment, LiveTranscript};
-        use crate::meeting::types::{MeetingSessionId, SourceKind, SourceTrackId};
+        use crate::meeting::types::{SourceKind, SourceTrackId};
 
-        let session_id = MeetingSessionId::new();
         let system = SourceTrackId::new();
         let microphone = SourceTrackId::new();
         let live = LiveTranscript::new();
@@ -360,7 +359,7 @@ mod tests {
             2_000_000_000,
             "second remote voice",
         );
-        let first = live.snapshot(session_id);
+        let first = live.snapshot();
         append(
             microphone,
             SourceKind::Microphone,
@@ -368,16 +367,16 @@ mod tests {
             1_000_000_000,
             "microphone voice",
         );
-        let refreshed = live.snapshot(session_id);
+        let refreshed = live.snapshot();
 
-        assert_eq!(refreshed.segments.len(), 3);
-        assert_eq!(refreshed.segments[0], first.segments[0]);
-        assert_eq!(refreshed.segments[2], first.segments[1]);
-        assert_eq!(refreshed.segments[1].segment_id, 2);
-        assert_eq!(refreshed.segments[1].track_id, microphone);
-        assert_eq!(refreshed.segments[1].source_kind, SourceKind::Microphone);
+        assert_eq!(refreshed.len(), 3);
+        assert_eq!(refreshed[0], first[0]);
+        assert_eq!(refreshed[2], first[1]);
+        assert_eq!(refreshed[1].segment_id, 2);
+        assert_eq!(refreshed[1].track_id, microphone);
+        assert_eq!(refreshed[1].source_kind, SourceKind::Microphone);
         assert_eq!(
-            refreshed.segments[1].speaker,
+            refreshed[1].speaker,
             MeetingProvisionalSpeaker::Cluster { index: 0 }
         );
 
@@ -388,13 +387,13 @@ mod tests {
             5_000_000_000,
             "second remote voice returns",
         );
-        let later = live.snapshot(session_id);
-        assert_eq!(later.segments[3].track_id, system);
-        assert_eq!(later.segments[3].source_kind, SourceKind::SystemAudio);
-        assert_eq!(later.segments[3].speaker, first.segments[1].speaker);
-        assert_eq!(later.segments[3].segment_id, 3);
-        assert_eq!(later.segments[0], first.segments[0]);
-        assert_eq!(later.segments[2], first.segments[1]);
+        let later = live.snapshot();
+        assert_eq!(later[3].track_id, system);
+        assert_eq!(later[3].source_kind, SourceKind::SystemAudio);
+        assert_eq!(later[3].speaker, first[1].speaker);
+        assert_eq!(later[3].segment_id, 3);
+        assert_eq!(later[0], first[0]);
+        assert_eq!(later[2], first[1]);
     }
 
     #[test]

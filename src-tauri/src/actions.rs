@@ -1387,7 +1387,7 @@ impl PendingHistoryEntry {
                 completed_at_ms,
                 duration_ms: self.duration_ms,
                 word_count: self.word_count,
-                source_kind: crate::managers::history::HistorySourceKind::Microphone,
+                source_kind: Some(crate::managers::history::HistorySourceKind::Microphone),
                 has_audio: self.has_audio,
                 capture_status: self.capture_status,
                 // Where the words are about to land: delivery follows this
