@@ -17,8 +17,8 @@ const AFCONVERT: &str = "/usr/bin/afconvert";
 const SAMPLE_RATE: u32 = 16_000;
 const NS_PER_SECOND: u64 = 1_000_000_000;
 const GAP_NS: u64 = 45 * NS_PER_SECOND;
-const FRAME_NS: u64 = NS_PER_SECOND / SAMPLE_RATE as u64;
-const SEGMENT_FRAMES: u64 = GAP_NS / FRAME_NS;
+fn frame_ns() -> u64 { NS_PER_SECOND / u64::from(SAMPLE_RATE) }
+fn segment_frames() -> u64 { GAP_NS / frame_ns() }
 pub(crate) const PART_BYTES: usize = 24 * 1024 * 1024;
 const MAX_PARTS: usize = 64;
 pub(crate) const MIME: &str = "audio/mp4";
@@ -143,13 +143,13 @@ fn recording_frames(review: &MeetingReviewSnapshot) -> Result<u64, SharedPagesEr
         .filter(|track| track.durable_record_count > 0)
         .filter_map(|track| track.last_offset_ns)
         .max()
-        .map(|end| end / FRAME_NS)
+        .map(|end| end / frame_ns())
         .filter(|frames| *frames != 0)
         .ok_or_else(unavailable)
 }
 
 pub(super) fn has_segments(review: &MeetingReviewSnapshot) -> bool {
-    recording_frames(review).is_ok_and(|frames| frames > SEGMENT_FRAMES)
+    recording_frames(review).is_ok_and(|frames| frames > segment_frames())
 }
 
 pub(super) fn segments(
@@ -158,15 +158,16 @@ pub(super) fn segments(
     mut seal_part: impl FnMut(u64, u64, &[u8]) -> Result<(), SharedPagesError>,
 ) -> Result<PageAudio, SharedPagesError> {
     let frames = recording_frames(review)?;
-    let total = frames.div_ceil(SEGMENT_FRAMES);
+    let stride = segment_frames();
+    let total = frames.div_ceil(stride);
     let scratch = tempfile::tempdir().map_err(|_| failed())?;
     let wav = scratch.path().join("input.wav");
     let encoded = scratch.path().join("clip.mp4");
     let mut parts = Vec::new();
     let mut bytes = 0;
     for index in 0..total {
-        let start_frame = index * SEGMENT_FRAMES;
-        let end = frames.min(start_frame + SEGMENT_FRAMES);
+        let start_frame = index * stride;
+        let end = frames.min(start_frame + stride);
         write_wav(store, review.session.session_id, start_frame..end, &wav)?;
         // The generic MP4 muxer writes a standard edit list, unlike the
         // Apple M4A muxer whose AAC priming some readers cannot trim.
@@ -207,9 +208,9 @@ fn write_wav(
     let mut writer = hound::WavWriter::create(path, spec).map_err(|_| failed())?;
     let mut start = frames.start;
     while start < frames.end {
-        let end = frames.end.min(start + SEGMENT_FRAMES);
-        let from_ns = start * FRAME_NS;
-        let through_ns = end * FRAME_NS;
+        let end = frames.end.min(start + segment_frames());
+        let from_ns = start * frame_ns();
+        let through_ns = end * frame_ns();
         let clip = store
             .mix_share_audio(session_id, from_ns, through_ns)
             .map_err(|_| unavailable())?;

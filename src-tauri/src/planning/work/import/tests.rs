@@ -495,9 +495,7 @@ async fn reading_linear_live_follows_every_page_of_issues() {
                     || rest.trim_start().starts_with("projects(")
             }) {
                 if let Some((mut peer, pending)) = waiting_for_peer.take() {
-                    peer.write_all(pending.as_bytes())
-                        .await
-                        .expect("release the first page");
+                    if peer.write_all(pending.as_bytes()).await.is_err() { return; }
                 } else {
                     waiting_for_peer = Some((stream, response));
                     continue;

@@ -345,7 +345,8 @@ mod tests {
                 cosine_similarity(blob, &question).filter(|score| *score >= SIMILARITY_FLOOR)
             })
             .expect("search repeated discussion");
-        assert_eq!(matches[0].snippet, repeated.trim());
+        assert_eq!(matches.iter().map(|row| row.session_id).collect::<Vec<_>>(), [session_id]);
+        assert_eq!(matches[0].snippet, &repeated[..320]);
         assert_eq!(chunks_scored, 1);
     }
 

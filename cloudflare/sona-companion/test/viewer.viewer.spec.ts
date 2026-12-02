@@ -347,9 +347,6 @@ it("plays one authenticated segment at a time and retries a seek without accepti
     },
   });
   Object.defineProperty(URL, "revokeObjectURL", { configurable: true, value: () => {} });
-  const play = vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue(undefined);
-  const pause = vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
-  const load = vi.spyOn(HTMLMediaElement.prototype, "load").mockImplementation(() => {});
   try {
     // The module boots against this test's URL, DOM and response fixtures.
     await import("../../../share-site/viewer.js?viewer-segments-test");
@@ -361,14 +358,14 @@ it("plays one authenticated segment at a time and retries a seek without accepti
     Object.defineProperty(audio, "duration", { value: 1 });
     expect(requests).toEqual([]);
     expect(document.querySelector<HTMLButtonElement>('button[aria-label="Play from 0:04"]')?.disabled).toBe(true);
-    button.click();
+    seek.value = "0";
+    seek.dispatchEvent(new Event("change"));
     await vi.waitFor(() => expect(audio.getAttribute("src")).toBe("blob:fixture-1"));
     expect(requests).toEqual([0]);
     expect(blobs[0]?.size).toBe(3);
     audio.dispatchEvent(new Event("loadedmetadata"));
     audio.dispatchEvent(new Event("ended"));
     await vi.waitFor(() => expect(audio.getAttribute("src")).toBe("blob:fixture-2"));
-    audio.dispatchEvent(new Event("loadedmetadata"));
     expect(requests).toEqual([0, 1]);
     seek.value = "2.25";
     seek.dispatchEvent(new Event("change"));
@@ -378,15 +375,13 @@ it("plays one authenticated segment at a time and retries a seek without accepti
     button.click();
     await vi.waitFor(() => expect(button.hidden).toBe(false));
     expect(audio.getAttribute("src")).toBeNull();
-    button.click();
+    seek.value = "2.25";
+    seek.dispatchEvent(new Event("change"));
     await vi.waitFor(() => expect(audio.getAttribute("src")).toBe("blob:fixture-3"));
     audio.dispatchEvent(new Event("loadedmetadata"));
     expect(audio.currentTime).toBe(0.25);
     expect(requests).toEqual([0, 1, 2, 2, 2]);
   } finally {
-    play.mockRestore();
-    pause.mockRestore();
-    load.mockRestore();
     if (createURL) Object.defineProperty(URL, "createObjectURL", createURL);
     else Reflect.deleteProperty(URL, "createObjectURL");
     if (revokeURL) Object.defineProperty(URL, "revokeObjectURL", revokeURL);

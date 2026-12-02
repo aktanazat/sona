@@ -133,7 +133,7 @@ enum WorkImportAction: String, Decodable {
     }
 }
 
-struct WorkImportRow: Decodable, Equatable, Identifiable {
+struct WorkImportRow: Decodable, Hashable, Identifiable {
     let kind: WorkImportKind
     let title: String
     let sourceRef: String?
@@ -225,19 +225,26 @@ struct WorkImportReport: Decodable {
                 unreferencedTitle = reference == nil ? row.title : nil
             }
         }
-        let previous = Dictionary(grouping: reviewed.rows, by: SourceKey.init)
-        let current = Dictionary(grouping: rows, by: SourceKey.init)
+        var previous = Dictionary(grouping: reviewed.rows, by: SourceKey.init)
+        var current = Dictionary(grouping: rows, by: SourceKey.init)
         for row in rows {
             let key = SourceKey(row)
-            guard let old = previous[key] else { return "Added to the preview: \(describe(row))." }
-            guard let new = current[key], old != new else { continue }
+            guard let new = current.removeValue(forKey: key) else { continue }
+            guard let old = previous.removeValue(forKey: key) else { return "Added to the preview: \(describe(row))." }
+            guard old != new else { continue }
             if new.count > old.count { return "The preview now includes more entries for \(row.sourceRef ?? row.title)." }
             if new.count < old.count { return "The preview now includes fewer entries for \(row.sourceRef ?? row.title)." }
-            guard old.count == 1 else { return "Preview entries changed for \(row.sourceRef ?? row.title)." }
+            guard old.count == 1 else {
+                var counts = [WorkImportRow: Int]()
+                for item in old { counts[item, default: 0] += 1 }
+                for item in new { counts[item, default: 0] -= 1 }
+                if counts.values.allSatisfy({ $0 == 0 }) { continue }
+                return "Preview entries changed for \(row.sourceRef ?? row.title)."
+            }
             if describe(old[0]) != describe(row) { return "Previous preview: \(describe(old[0])). Updated preview: \(describe(row))." }
             return "The import state changed for \(row.title)."
         }
-        if let removed = reviewed.rows.first(where: { current[SourceKey($0)] == nil }) {
+        if let removed = reviewed.rows.first(where: { previous[SourceKey($0)] != nil }) {
             return "Removed from the preview: \(describe(removed))."
         }
         return nil
