@@ -79,6 +79,7 @@ struct PhoneConversationScreen: View {
                 }
             }
             .onChange(of: searchText) { _, _ in findMatches(scroll) }
+            .onChange(of: meeting) { _, _ in if finding { findMatches(scroll) } }
             .onChange(of: showOriginal) { _, _ in findMatches(scroll) }
             .onChange(of: finding) { _, open in if !open { searchText = ""; matches = [] } }
             .onChange(of: showDialogue) { _, shown in if !shown { finding = false } }
@@ -89,11 +90,7 @@ struct PhoneConversationScreen: View {
     private func findMatches(_ proxy: ScrollViewProxy) {
         let text = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard finding, !text.isEmpty, meeting.transcript_purged_at_utc_ms == nil else { matches = []; return }
-        matches = turns.compactMap { turn in
-            if !showOriginal && turn.isRemoved { return nil }
-            return turn.originalText.localizedStandardContains(text) || turn.correctedText.localizedStandardContains(text)
-                || turn.speakerName.localizedStandardContains(text) ? turn.id : nil
-        }
+        matches = turns.compactMap { $0.matches(text, includeRemoved: showOriginal) ? $0.id : nil }
         selectedMatch = 0
         if let first = matches.first { proxy.scrollTo(first, anchor: .center) }
     }

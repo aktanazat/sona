@@ -1029,7 +1029,7 @@ final class AppModel: NSObject, ObservableObject {
     /// edge, on disk. Nil when the item is not an image this device can decode. The photo
     /// is decoded straight at that size; a camera frame decoded whole first takes about
     /// 190 MB at 48 megapixels.
-    nonisolated static func prepare(_ item: PhotosPickerItem) async -> CapturedImage? {
+    nonisolated static func prepare(_ item: PhotosPickerItem) async -> (CapturedImage, UIImage?)? {
         guard let data = try? await item.loadTransferable(type: Data.self),
               let source = CGImageSourceCreateWithData(data as CFData, nil),
               let image = CGImageSourceCreateThumbnailAtIndex(source, 0, [
@@ -1042,14 +1042,15 @@ final class AppModel: NSObject, ObservableObject {
         let url = FileManager.default.temporaryDirectory
             .appending(path: "thought-image-\(UUID().uuidString).jpg")
         guard (try? jpeg.write(to: url, options: .atomic)) != nil else { return nil }
-        return CapturedImage(
+        let thumbnail = await UIImage(cgImage: image).byPreparingThumbnail(ofSize: CGSize(width: 176, height: 176))
+        return (CapturedImage(
             url: url,
             mime: "image/jpeg",
             byteLength: jpeg.count,
             sha256: sha256Base64URL(jpeg),
             width: image.width,
             height: image.height
-        )
+        ), thumbnail)
     }
 
     /// The one address `text` is, or nil when it is prose.
