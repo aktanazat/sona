@@ -190,10 +190,12 @@ struct ReceiptMode: Decodable {
     let inputRms: Double?
     /// Audio seconds per decode second for the local batch decode.
     let realtimeFactor: Double?
+    let captureTiming: ReceiptCaptureTiming?
 
     private enum Key: String, CodingKey {
         case settingsRevision, modeId, contextPolicy, promptPreset, rewrite, providerId, modelId
         case engineRequested, engineUsed, cloudStatus, inputPeak, inputRms, realtimeFactor
+        case captureTiming
     }
 
     init(from decoder: Decoder) throws {
@@ -211,7 +213,15 @@ struct ReceiptMode: Decodable {
         inputPeak = try values.decodeIfPresent(Double.self, forKey: .inputPeak)
         inputRms = try values.decodeIfPresent(Double.self, forKey: .inputRms)
         realtimeFactor = try values.decodeIfPresent(Double.self, forKey: .realtimeFactor)
+        captureTiming = try values.decodeIfPresent(ReceiptCaptureTiming.self, forKey: .captureTiming)
     }
+}
+
+struct ReceiptCaptureTiming: Decodable {
+    let startToFirstSampleMs: UInt64?
+    let startToFirstPartialMs: UInt64?
+    let stopToFinalRecognitionMs: UInt64?
+    let cleanupAttemptMs: UInt64?
 }
 
 /// How a mode's rewrite ended, on the receipt and in the capture notice.
@@ -406,6 +416,7 @@ struct ReceiptDeliveryAttempt: Identifiable, Decodable {
 struct ReceiptDelivery: Decodable {
     let method: ReceiptDeliveryMethod
     let outcome: ReceiptDeliveryOutcome
+    let observationMs: UInt64?
 }
 
 enum ReceiptDeliveryMethod: String, Decodable {
@@ -666,6 +677,10 @@ enum LibraryClock {
 
     static func milliseconds(_ value: Int64) -> String {
         short(Double(value) / 1000)
+    }
+
+    static func latency(_ milliseconds: UInt64) -> String {
+        "\(milliseconds.formatted()) ms"
     }
 }
 

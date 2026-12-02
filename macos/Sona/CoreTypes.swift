@@ -8,6 +8,7 @@ import Foundation
 enum CoreEvent {
     static let activity = "dictation-activity"
     static let historyUpdate = "history-update-payload"
+    static let historyDeliveryObserved = "history-delivery-observed"
     static let historyStorage = "history-storage-changed"
     static let streamText = "stream-text-event"
     static let streamPhase = "stream-phase-event"

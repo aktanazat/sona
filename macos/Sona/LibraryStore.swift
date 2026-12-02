@@ -80,6 +80,7 @@ final class LibraryStore {
     private(set) var receipts: [Int64: ReceiptLoad] = [:]
     /// Rows that asked and are not answered yet, and the read answering them.
     @ObservationIgnored private var receiptsAsked: Set<Int64> = []
+    @ObservationIgnored private var receiptsReading: Set<Int64> = []
     @ObservationIgnored private var receiptRead: Task<Void, Never>?
 
     // MARK: Playback
@@ -122,6 +123,12 @@ final class LibraryStore {
         core.observe(CoreEvent.historyUpdate) { [weak self] line in
             self?.applyHistory(line)
             Task { await self?.loadKept() }
+        }
+        core.observe(CoreEvent.historyDeliveryObserved) { [weak self] line in
+            guard let self,
+                  let id: Int64 = try? Core.payload(line),
+                  self.receipts[id] != nil || self.receiptsReading.contains(id) else { return }
+            self.requestReceipts(for: id)
         }
         core.observe(CoreEvent.dictationKept) { [weak self] _ in
             Task { await self?.loadKept() }
@@ -361,12 +368,20 @@ final class LibraryStore {
     /// reader. The rows drawn together are answered together in one change,
     /// so the page redraws once rather than twice for every row.
     func loadReceipts(for id: Int64) {
-        guard receipts[id] == nil, receiptsAsked.insert(id).inserted, receiptRead == nil else { return }
+        guard receipts[id] == nil, !receiptsReading.contains(id) else { return }
+        requestReceipts(for: id)
+    }
+
+    private func requestReceipts(for id: Int64) {
+        receiptsAsked.insert(id)
+        guard receiptRead == nil else { return }
         receiptRead = Task { await readAskedReceipts() }
     }
 
     private func readAskedReceipts() async {
         let ids = receiptsAsked
+        receiptsAsked.removeAll()
+        receiptsReading = ids
         let core = core
         let read = await withTaskGroup(of: (Int64, ReceiptLoad).self) { group in
             for id in ids {
@@ -385,7 +400,7 @@ final class LibraryStore {
             return read
         }
         receipts.merge(read) { _, new in new }
-        receiptsAsked.subtract(ids)
+        receiptsReading.removeAll()
         receiptRead = receiptsAsked.isEmpty ? nil : Task { await readAskedReceipts() }
     }
 

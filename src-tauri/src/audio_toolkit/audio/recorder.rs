@@ -28,6 +28,7 @@ use crate::meeting::{
         SourceStopReport, TimestampBridge,
     },
 };
+use crate::modes::CaptureClock;
 
 /// The realtime lane carrying mono samples from the device callback to the
 /// recorder's worker thread. Kept behind its producer/consumer halves so the
@@ -248,7 +249,13 @@ enum Cmd {
     /// Begin capturing. Carries the send timestamp so the consumer can log how
     /// long the command sat in the channel, plus a one-shot acknowledgement
     /// sent only after the first microphone samples are processed.
-    Start(VadPolicy, Instant, mpsc::Sender<()>, bool),
+    Start(
+        VadPolicy,
+        Instant,
+        mpsc::Sender<()>,
+        bool,
+        Option<Arc<CaptureClock>>,
+    ),
     Stop(mpsc::Sender<Result<RecordedAudio, CaptureError>>),
     /// The file the next `Start` writes its whole 16 kHz capture to.
     Spool(SpoolWriter),
@@ -903,7 +910,7 @@ impl AudioRecorder {
         &self,
         vad_policy: VadPolicy,
     ) -> Result<mpsc::Receiver<()>, Box<dyn std::error::Error>> {
-        self.start_capture(vad_policy, true)
+        self.start_capture(vad_policy, true, None)
     }
 
     /// [`Self::start`] for a dictation that also writes every 16 kHz sample,
@@ -913,6 +920,7 @@ impl AudioRecorder {
         &self,
         vad_policy: VadPolicy,
         spool: PathBuf,
+        clock: Option<Arc<CaptureClock>>,
     ) -> Result<(mpsc::Receiver<()>, Option<PathBuf>), Box<dyn std::error::Error>> {
         let tx = self
             .cmd_tx
@@ -934,7 +942,7 @@ impl AudioRecorder {
                 None
             }
         };
-        match self.start(vad_policy) {
+        match self.start_capture(vad_policy, true, clock) {
             Ok(receiver) => Ok((receiver, owned)),
             Err(error) => {
                 if let Some(path) = owned {
@@ -946,13 +954,14 @@ impl AudioRecorder {
     }
 
     pub(crate) fn start_practice(&self) -> Result<mpsc::Receiver<()>, Box<dyn std::error::Error>> {
-        self.start_capture(VadPolicy::Disabled, false)
+        self.start_capture(VadPolicy::Disabled, false, None)
     }
 
     fn start_capture(
         &self,
         vad_policy: VadPolicy,
         forward_audio: bool,
+        clock: Option<Arc<CaptureClock>>,
     ) -> Result<mpsc::Receiver<()>, Box<dyn std::error::Error>> {
         let tx = self
             .cmd_tx
@@ -976,6 +985,7 @@ impl AudioRecorder {
             Instant::now(),
             ready_tx,
             forward_audio,
+            clock,
         ))?;
         Ok(ready_rx)
     }
@@ -1820,6 +1830,7 @@ fn run_consumer(inputs: ConsumerInputs) {
     // Cmd::Start lands.
     let mut first_samples_logged = false;
     let mut awaiting_first_captured_chunk: Option<Instant> = None;
+    let mut first_sample_clock = None::<Arc<CaptureClock>>;
     // The ready sender, with when its Cmd::Start landed.
     let mut capture_ready_tx: Option<(mpsc::Sender<()>, Instant)> = None;
     // Whether a buffer since Cmd::Start held a nonzero sample; read only
@@ -1947,9 +1958,22 @@ fn run_consumer(inputs: ConsumerInputs) {
     // Every drain that may carry a dictation's samples feeds them through
     // this one call over the consumer's dictation state.
     macro_rules! absorb_dictation {
-        ($chunk:expr) => {
+        ($chunk:expr) => {{
+            let chunk = $chunk;
+            if !chunk.is_empty() {
+                if let Some(started) = awaiting_first_captured_chunk.take() {
+                    let arrival = Instant::now();
+                    if let Some(clock) = first_sample_clock.take() {
+                        clock.observe_first_sample(arrival);
+                    }
+                    log::debug!(
+                        "first captured audio processed {:?} after Cmd::Start",
+                        arrival.duration_since(started)
+                    );
+                }
+            }
             absorb(
-                $chunk,
+                chunk,
                 vad_policy,
                 &vad,
                 &session_audio_cb,
@@ -1958,7 +1982,7 @@ fn run_consumer(inputs: ConsumerInputs) {
                 &mut silence_until_speech,
                 &mut spool,
             )
-        };
+        }};
     }
 
     // An overrun a meeting command cleared while a dictation was riding the
@@ -1985,7 +2009,7 @@ fn run_consumer(inputs: ConsumerInputs) {
             };
 
             match cmd {
-                Cmd::Start(policy, sent_at, ready_tx, forward_audio) => {
+                Cmd::Start(policy, sent_at, ready_tx, forward_audio, clock) => {
                     if let Some(capture) = active_meeting.as_ref() {
                         // A dictation during a meeting shares the meeting's
                         // lane: the meeting keeps its stop barrier, its overrun
@@ -2015,6 +2039,7 @@ fn run_consumer(inputs: ConsumerInputs) {
                     );
                     let start_landed_at = Instant::now();
                     awaiting_first_captured_chunk = Some(start_landed_at);
+                    first_sample_clock = clock;
                     capture_ready_tx = Some((ready_tx, start_landed_at));
                     heard_sound = false;
                     vad_policy = policy;
@@ -2049,7 +2074,6 @@ fn run_consumer(inputs: ConsumerInputs) {
                     // If Stop was queued before the first samples, dropping this
                     // sender prevents a stale ready UI event or start chime.
                     capture_ready_tx = None;
-                    awaiting_first_captured_chunk = None;
 
                     let mut dictate = |chunk: &[f32]| absorb_dictation!(chunk);
                     let meeting_capturing = if let Some(capture) =
@@ -2089,6 +2113,8 @@ fn run_consumer(inputs: ConsumerInputs) {
                         }
                         false
                     };
+                    awaiting_first_captured_chunk = None;
+                    first_sample_clock = None;
 
                     frame_resampler.finish(&mut |frame: &[f32]| {
                         handle_frame(
@@ -2438,13 +2464,6 @@ fn run_consumer(inputs: ConsumerInputs) {
         }
 
         if recording {
-            if let Some(started) = awaiting_first_captured_chunk.take() {
-                log::debug!(
-                    "first captured audio ({:.1}ms) processed {:?} after Cmd::Start",
-                    drained_ms,
-                    started.elapsed()
-                );
-            }
             let ready = match ready_on {
                 ReadyOn::FirstBuffer => true,
                 ReadyOn::FirstSound => heard_sound,
@@ -2487,6 +2506,7 @@ mod tests {
         MeetingSessionId, SessionClockAnchor, SourceEpoch, SourceKind, SourceStartPlan,
         SourceTrackId,
     };
+    use crate::modes::CaptureClock;
     use cpal::{InputCallbackInfo, InputStreamTimestamp, StreamInstant};
     use std::{
         sync::{
@@ -2496,6 +2516,57 @@ mod tests {
         thread,
         time::{Duration, Instant},
     };
+
+    #[test]
+    fn capture_timing_measures_the_first_real_buffer_even_when_it_is_silent() {
+        let (mut producer, consumer) = capture_lane::lane(16_000 * super::LANE_SECONDS);
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            run_consumer(ConsumerInputs {
+                in_sample_rate: 16_000,
+                vad: None,
+                lane: consumer,
+                cmd_rx,
+                level_cb: None,
+                audio_cb: None,
+                stream_running_at: Instant::now(),
+                meeting_control: Arc::new(MeetingCallbackControl::new()),
+                ready_on: ReadyOn::FirstBuffer,
+            });
+        });
+        let started = Instant::now() - Duration::from_millis(80);
+        let clock = Arc::new(CaptureClock::new(started));
+        let (ready_tx, ready_rx) = mpsc::channel();
+        cmd_tx
+            .send(Cmd::Start(
+                VadPolicy::Disabled,
+                Instant::now(),
+                ready_tx,
+                true,
+                Some(Arc::clone(&clock)),
+            ))
+            .expect("start timed capture");
+
+        let before = Instant::now();
+        capture_into_lane(&[0.0_f32; 480], 1, None, &mut producer);
+        ready_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("silent buffer is real input");
+        let after = Instant::now();
+        cmd_tx.send(Cmd::Shutdown).expect("send shutdown");
+        worker.join().expect("join consumer");
+
+        let observed = clock
+            .receipt(after)
+            .start_to_first_sample_ms
+            .expect("recorded first buffer");
+        let lower = before.duration_since(started).as_millis();
+        let upper = after.duration_since(started).as_millis();
+        assert!(
+            (lower..=upper).contains(&u128::from(observed)),
+            "reported {observed} ms outside {lower}..={upper} ms"
+        );
+    }
 
     /// Counts heap allocations made by the calling thread only, so the
     /// realtime-safety assertions below are not perturbed by the other tests
@@ -2671,7 +2742,7 @@ mod tests {
     fn start_with_policy(cmd_tx: &mpsc::Sender<Cmd>, policy: VadPolicy) -> mpsc::Receiver<()> {
         let (ready_tx, ready_rx) = mpsc::channel();
         cmd_tx
-            .send(Cmd::Start(policy, Instant::now(), ready_tx, true))
+            .send(Cmd::Start(policy, Instant::now(), ready_tx, true, None))
             .expect("send start");
         ready_rx
     }
@@ -3017,7 +3088,7 @@ mod tests {
         recorder.cmd_tx = Some(sender);
 
         assert!(recorder
-            .start_spooled(VadPolicy::Offline, path.clone())
+            .start_spooled(VadPolicy::Offline, path.clone(), None)
             .is_err());
         assert_eq!(
             std::fs::read(path).ok().as_deref(),
@@ -3234,6 +3305,7 @@ mod tests {
                 Instant::now(),
                 ready_tx,
                 false,
+                None,
             ))
             .expect("start practice");
         let input = [0.25; 480];

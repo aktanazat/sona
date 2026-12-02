@@ -19,7 +19,7 @@ use crate::meeting::{
         SourceStopReport,
     },
 };
-use crate::modes::RunPlan;
+use crate::modes::{CaptureClock, RunPlan};
 use crate::settings::{
     get_settings, try_update_settings_committed, AppSettings, MicrophoneChange,
     PlaybackWhileRecording,
@@ -446,11 +446,12 @@ const WHISPER_SAMPLE_RATE: usize = 16000;
 /* ──────────────────────────────────────────────────────────────── */
 
 #[derive(Debug)]
-pub enum RecordingState {
+enum RecordingState {
     Idle,
     Recording {
         binding_id: String,
         spool: Option<CaptureSpool>,
+        clock: Arc<CaptureClock>,
     },
     Stopping,
 }
@@ -470,6 +471,7 @@ pub struct CaptureSpool {
 pub struct StoppedRecording {
     pub outcome: Option<RecordingStop>,
     pub spool: Option<CaptureSpool>,
+    pub(crate) clock: Option<Arc<CaptureClock>>,
 }
 
 /// `is_recording()` flipped, broadcast to every webview. A window that wants to
@@ -1517,6 +1519,7 @@ impl AudioRecordingManager {
         binding_id: &str,
         vad_policy: VadPolicy,
         spool: CaptureSpool,
+        clock: Arc<CaptureClock>,
         on_input_failure: impl FnOnce() + Send + 'static,
     ) -> Result<RecordingReadiness, String> {
         let mut state = lock_recover(&self.state);
@@ -1560,7 +1563,7 @@ impl AudioRecordingManager {
             .ok_or_else(|| "Recorder not available".to_string())
             .and_then(|recorder| {
                 let started = recorder
-                    .start_spooled(vad_policy, path)
+                    .start_spooled(vad_policy, path, Some(Arc::clone(&clock)))
                     .map_err(|error| format!("Failed to start recorder: {error}"))?;
                 let input_name = recorder.watch_recording_input(on_input_failure);
                 Ok((started, input_name))
@@ -1580,6 +1583,7 @@ impl AudioRecordingManager {
             RecordingState::Recording {
                 binding_id: binding_id.to_string(),
                 spool: path.map(|path| CaptureSpool { path, run }),
+                clock,
             },
         );
         debug!("Recording requested for binding {binding_id}");
@@ -1824,9 +1828,10 @@ impl AudioRecordingManager {
                 ..
             } if active == binding_id && !self.was_cancelled_since(cancel_generation) => {
                 self.invalidate_recording_readiness();
-                let spool = match self.set_state(&mut state, RecordingState::Stopping) {
-                    RecordingState::Recording { spool, .. } => spool,
-                    RecordingState::Idle | RecordingState::Stopping => None,
+                let RecordingState::Recording { spool, clock, .. } =
+                    self.set_state(&mut state, RecordingState::Stopping)
+                else {
+                    unreachable!("matched recording while holding the state lock");
                 };
                 drop(state);
 
@@ -1876,6 +1881,7 @@ impl AudioRecordingManager {
                     return StoppedRecording {
                         outcome: None,
                         spool,
+                        clock: None,
                     };
                 }
 
@@ -1897,6 +1903,7 @@ impl AudioRecordingManager {
                                 level,
                             }),
                             spool,
+                            clock: Some(clock),
                         };
                     }
                     Err(error) => {
@@ -1904,6 +1911,7 @@ impl AudioRecordingManager {
                         return StoppedRecording {
                             outcome: None,
                             spool,
+                            clock: None,
                         };
                     }
                 };
@@ -1928,6 +1936,7 @@ impl AudioRecordingManager {
                     return StoppedRecording {
                         outcome: Some(RecordingStop::NoSpeech { samples, level }),
                         spool,
+                        clock: Some(clock),
                     };
                 }
 
@@ -1950,11 +1959,13 @@ impl AudioRecordingManager {
                         level,
                     }),
                     spool,
+                    clock: Some(clock),
                 }
             }
             _ => StoppedRecording {
                 outcome: None,
                 spool: None,
+                clock: None,
             },
         }
     }

@@ -908,7 +908,8 @@ private struct ReceiptCard: View {
                     ReceiptTableRow(
                         id: String($0.id),
                         header: $0.delivery.method.label,
-                        value: $0.delivery.outcome.label)
+                        value: $0.delivery.outcome.label,
+                        detail: $0.delivery.observationMs.map { "Observed in \(LibraryClock.latency($0))" })
                 })
         }
     }
@@ -933,6 +934,18 @@ private struct ReceiptCard: View {
         }
         if let duration = receipt.durationMs {
             list.append(ReceiptPair(id: "duration", label: "Duration", value: LibraryClock.milliseconds(duration)))
+        }
+        if let timing = receipt.mode.captureTiming {
+            for (id, label, duration) in [
+                ("first-sample", "Start to first sample", timing.startToFirstSampleMs),
+                ("first-partial", "Start to first live partial", timing.startToFirstPartialMs),
+                ("recognition", "Stop to final recognition", timing.stopToFinalRecognitionMs),
+                ("cleanup", "Cleanup attempt", timing.cleanupAttemptMs),
+            ] {
+                if let duration {
+                    list.append(ReceiptPair(id: id, label: label, value: LibraryClock.latency(duration)))
+                }
+            }
         }
         if let count = receipt.wordCount {
             list.append(ReceiptPair(id: "words", label: "Words", value: "\(count)"))
@@ -996,6 +1009,7 @@ private struct ReceiptTableRow: Identifiable {
     let id: String
     let header: String
     let value: String
+    var detail: String? = nil
 }
 
 /// The receipt's named-column tables: row header left, value right, one
@@ -1028,10 +1042,13 @@ private struct ReceiptTable: View {
                                 .font(TypeScale.body(13))
                                 .foregroundStyle(Theme.inkSecondary)
                                 .frame(maxWidth: .infinity, alignment: .leading)
-                            Text(row.value)
-                                .font(TypeScale.body(13))
-                                .foregroundStyle(Theme.ink)
-                                .frame(maxWidth: .infinity, alignment: .leading)
+                            VStack(alignment: .leading, spacing: 4) {
+                                Text(row.value).bodyText(13, Theme.ink)
+                                if let detail = row.detail {
+                                    Text(detail).metaText()
+                                }
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
                         }
                         .padding(.vertical, 8)
                         .overlay(alignment: .top) { Hairline() }

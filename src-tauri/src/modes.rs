@@ -14,10 +14,10 @@ use specta::Type;
 use std::collections::HashSet;
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 #[cfg(target_os = "macos")]
 use std::time::Duration;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use tauri::AppHandle;
 #[cfg(target_os = "macos")]
 use tauri::Manager;
@@ -2509,6 +2509,7 @@ impl RunPlan {
             input_peak: None,
             input_rms: None,
             realtime_factor: None,
+            capture_timing: CaptureTimingReceipt::default(),
         }
     }
 }
@@ -2538,6 +2539,12 @@ impl ModeReceipt {
     #[must_use]
     pub fn with_realtime_factor(mut self, factor: Option<f32>) -> Self {
         self.realtime_factor = factor;
+        self
+    }
+
+    #[must_use]
+    pub(crate) fn with_capture_timing(mut self, timing: CaptureTimingReceipt) -> Self {
+        self.capture_timing = timing;
         self
     }
 
@@ -2598,6 +2605,79 @@ pub struct ModeReceipt {
     /// was involved.
     #[serde(default)]
     pub realtime_factor: Option<f32>,
+    #[serde(default, skip_serializing_if = "CaptureTimingReceipt::is_empty")]
+    pub capture_timing: CaptureTimingReceipt,
+}
+
+/// Observed monotonic durations, excluding unobserved stages.
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize, Type)]
+pub struct CaptureTimingReceipt {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_to_first_sample_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_to_first_partial_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_to_final_recognition_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cleanup_attempt_ms: Option<u64>,
+}
+
+impl CaptureTimingReceipt {
+    fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// One live run's observations. Workers only receive the clock of their own
+/// run, so a late partial after cancellation cannot populate a later run.
+#[derive(Debug)]
+pub(crate) struct CaptureClock {
+    started_at: Instant,
+    first_sample: OnceLock<Instant>,
+    first_partial: OnceLock<Instant>,
+}
+
+impl CaptureClock {
+    pub(crate) fn new(started_at: Instant) -> Self {
+        Self {
+            started_at,
+            first_sample: OnceLock::new(),
+            first_partial: OnceLock::new(),
+        }
+    }
+
+    pub(crate) fn observe_first_sample(&self, at: Instant) {
+        let _ = self.first_sample.set(at);
+    }
+
+    pub(crate) fn observe_partial(&self, committed: &str, tentative: &str) {
+        if self.first_partial.get().is_none()
+            && (!committed.trim().is_empty() || !tentative.trim().is_empty())
+        {
+            let _ = self.first_partial.set(Instant::now());
+        }
+    }
+
+    pub(crate) fn receipt(&self, stop_requested_at: Instant) -> CaptureTimingReceipt {
+        CaptureTimingReceipt {
+            start_to_first_sample_ms: self
+                .first_sample
+                .get()
+                .and_then(|&sample| elapsed_ms(self.started_at, sample)),
+            // The worker can emit while flushing trailing audio after Stop.
+            // Only a preview observed while listening counts as a live partial.
+            start_to_first_partial_ms: self
+                .first_partial
+                .get()
+                .filter(|&&partial| partial <= stop_requested_at)
+                .and_then(|&partial| elapsed_ms(self.started_at, partial)),
+            ..CaptureTimingReceipt::default()
+        }
+    }
+}
+
+pub(crate) fn elapsed_ms(start: Instant, end: Instant) -> Option<u64> {
+    u64::try_from(end.checked_duration_since(start)?.as_millis()).ok()
 }
 
 fn run_now_ms() -> u64 {
@@ -2612,6 +2692,40 @@ fn run_now_ms() -> u64 {
 mod tests {
     use super::*;
     use crate::settings::get_default_settings;
+
+    #[test]
+    fn capture_timing_uses_first_nonblank_live_partial_and_never_the_final() {
+        let start = Instant::now() - std::time::Duration::from_millis(40);
+        let clock = CaptureClock::new(start);
+        clock.observe_partial(" \n", "");
+        let before_partial = Instant::now();
+        assert_eq!(
+            clock.receipt(before_partial).start_to_first_partial_ms,
+            None
+        );
+
+        clock.observe_partial("", "synthetic draft");
+        let after_partial = Instant::now();
+        clock.observe_partial("longer synthetic draft", "");
+        let observed = clock.receipt(Instant::now()).start_to_first_partial_ms;
+        assert_eq!(
+            observed,
+            clock.receipt(after_partial).start_to_first_partial_ms
+        );
+        let observed = observed.expect("first nonblank preview");
+        let lower = elapsed_ms(start, before_partial).unwrap();
+        let upper = elapsed_ms(start, after_partial).unwrap();
+        assert!((lower..=upper).contains(&observed), "got {observed} ms");
+    }
+
+    #[test]
+    fn capture_timing_does_not_turn_a_post_stop_preview_into_a_live_partial() {
+        let start = Instant::now() - std::time::Duration::from_millis(40);
+        let clock = CaptureClock::new(start);
+        let stop = start + std::time::Duration::from_millis(20);
+        clock.observe_partial("late synthetic preview", "");
+        assert_eq!(clock.receipt(stop).start_to_first_partial_ms, None);
+    }
 
     #[test]
     fn mode_vocabulary_overrides_use_the_matcher_key() {

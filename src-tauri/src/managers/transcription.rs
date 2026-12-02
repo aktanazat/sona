@@ -11,7 +11,7 @@ use crate::audio_toolkit::{
 };
 use crate::managers::audio::AudioRecordingManager;
 use crate::managers::model::{EngineType, ModelManager};
-use crate::modes::AsrPlan;
+use crate::modes::{AsrPlan, CaptureClock};
 #[cfg(feature = "cloud-realtime")]
 use crate::modes::{CloudRunPlan, CloudSttProvider};
 use crate::settings::{
@@ -1892,11 +1892,15 @@ impl TranscriptionManager {
     /// chose a later moment. What is gated is the worker, which decodes nothing
     /// on a silent capture. It waits out any in-flight warm load on the engine's
     /// existing load scope (see `run_stream_worker`).
-    pub fn arm_stream_on_first_speech(&self, asr: &AsrPlan) {
+    pub(crate) fn arm_stream_on_first_speech(
+        &self,
+        asr: &AsrPlan,
+        clock: Option<Arc<CaptureClock>>,
+    ) {
         let manager = self.clone();
         let asr = asr.clone();
         self.router.arm_on_first_speech(move || {
-            manager.start_stream(&asr);
+            manager.start_stream(&asr, clock);
         });
     }
 
@@ -1905,15 +1909,16 @@ impl TranscriptionManager {
     /// outright: it costs a credential read and a network round trip and
     /// produces nothing reusable.
     #[cfg(feature = "cloud-realtime")]
-    pub fn arm_cloud_stream_on_first_speech(
+    pub(crate) fn arm_cloud_stream_on_first_speech(
         &self,
         plan: &CloudRunPlan,
         key_source: CloudKeySource,
+        clock: Arc<CaptureClock>,
     ) {
         let manager = self.clone();
         let plan = plan.clone();
         self.router.arm_on_first_speech(move || {
-            if !manager.start_cloud_stream(&plan, key_source) {
+            if !manager.start_cloud_stream(&plan, key_source, clock) {
                 warn!("cloud stream could not start after speech was detected");
             }
         });
@@ -1929,7 +1934,7 @@ impl TranscriptionManager {
     /// model can't stream, the worker idles until finalize/cancel and reports
     /// `None` so the caller falls back to batch transcription. Frames sent
     /// before the stream begins queue on the channel and are not lost.
-    pub fn start_stream(&self, asr: &AsrPlan) {
+    fn start_stream(&self, asr: &AsrPlan, clock: Option<Arc<CaptureClock>>) {
         if self.router.is_open() || self.active_stream_worker.load(Ordering::Acquire) != 0 {
             warn!("start_stream called while a stream worker is already active");
             return;
@@ -1950,7 +1955,7 @@ impl TranscriptionManager {
 
         let manager = self.clone();
         let asr = asr.clone();
-        thread::spawn(move || manager.run_stream_worker(lanes, worker_id, asr));
+        thread::spawn(move || manager.run_stream_worker(lanes, worker_id, asr, clock));
     }
 
     /// Open one direct cloud session on a worker after VAD forwards speech. The
@@ -1962,7 +1967,12 @@ impl TranscriptionManager {
     /// locked secret service, and the caller is the shortcut serialization
     /// thread that also has to service cancel presses.
     #[cfg(feature = "cloud-realtime")]
-    pub fn start_cloud_stream(&self, plan: &CloudRunPlan, key_source: CloudKeySource) -> bool {
+    fn start_cloud_stream(
+        &self,
+        plan: &CloudRunPlan,
+        key_source: CloudKeySource,
+        clock: Arc<CaptureClock>,
+    ) -> bool {
         if self.router.is_open() || self.active_stream_worker.load(Ordering::Acquire) != 0 {
             warn!("start_cloud_stream called while a stream worker is already active");
             return false;
@@ -1991,7 +2001,7 @@ impl TranscriptionManager {
         let manager = self.clone();
         let plan = plan.clone();
         thread::spawn(move || {
-            manager.run_cloud_stream_worker(lanes, worker_id, plan, key_source, result_tx)
+            manager.run_cloud_stream_worker(lanes, worker_id, plan, key_source, result_tx, clock)
         });
         true
     }
@@ -2004,6 +2014,7 @@ impl TranscriptionManager {
         plan: CloudRunPlan,
         key_source: CloudKeySource,
         result_tx: mpsc::SyncSender<CloudStreamFinalization>,
+        clock: Arc<CaptureClock>,
     ) {
         let _activity = crate::planning::quiet::foreground_activity();
         let _worker = StreamWorkerGuard {
@@ -2020,7 +2031,12 @@ impl TranscriptionManager {
             key_source,
             self.router.as_ref(),
             |event, final_segments, interim| {
-                self.consume_cloud_event(event, final_segments, interim)
+                consume_cloud_event_with_preview(
+                    event,
+                    final_segments,
+                    interim,
+                    |segments, preview| self.emit_cloud_preview(segments, preview, &clock),
+                )
             },
             result_tx,
             &|| {
@@ -2032,7 +2048,13 @@ impl TranscriptionManager {
         );
     }
 
-    fn run_stream_worker(&self, mut lanes: StreamLanes, worker_id: u64, asr: AsrPlan) {
+    fn run_stream_worker(
+        &self,
+        mut lanes: StreamLanes,
+        worker_id: u64,
+        asr: AsrPlan,
+        clock: Option<Arc<CaptureClock>>,
+    ) {
         let _activity = crate::planning::quiet::foreground_activity();
         let _worker = StreamWorkerGuard {
             worker_id,
@@ -2148,7 +2170,12 @@ impl TranscriptionManager {
                 LoadedEngine::TranscribeCpp(session) => {
                     info!("Live preview: model '{model_id}' cannot stream; drafting each voice segment");
                     self.stream_active.store(true, Ordering::Release);
-                    Some(self.run_chunked_preview(&mut lanes, session, &run_options))
+                    Some(self.run_chunked_preview(
+                        &mut lanes,
+                        session,
+                        &run_options,
+                        clock.as_deref(),
+                    ))
                 }
                 _ => None,
             };
@@ -2234,7 +2261,11 @@ impl TranscriptionManager {
                                 if update.committed_changed || update.tentative_changed {
                                     let text = stream.text();
                                     perf.record_emit();
-                                    self.emit_stream_text(text.committed, text.tentative);
+                                    self.emit_stream_text(
+                                        text.committed,
+                                        text.tentative,
+                                        clock.as_deref(),
+                                    );
                                 }
                                 perf.maybe_log();
                             }
@@ -2335,6 +2366,7 @@ impl TranscriptionManager {
         lanes: &mut StreamLanes,
         session: &mut Session,
         options: &RunOptions,
+        clock: Option<&CaptureClock>,
     ) -> ChunkedPreviewOutcome {
         let mut transcript = ChunkedTranscript::default();
         loop {
@@ -2370,6 +2402,7 @@ impl TranscriptionManager {
                         self.emit_stream_text(
                             transcript.committed().to_owned(),
                             transcript.tentative(),
+                            clock,
                         );
                     }
                 }
@@ -2387,21 +2420,8 @@ impl TranscriptionManager {
         }
     }
 
-    /// Consume a body-free cloud protocol event without promoting preview text.
     #[cfg(feature = "cloud-realtime")]
-    fn consume_cloud_event(
-        &self,
-        event: crate::cloud_stt::CloudEvent,
-        final_segments: &mut Vec<String>,
-        interim: &mut String,
-    ) -> Result<bool, CloudStreamFailure> {
-        consume_cloud_event_with_preview(event, final_segments, interim, |segments, preview| {
-            self.emit_cloud_preview(segments, preview)
-        })
-    }
-
-    #[cfg(feature = "cloud-realtime")]
-    fn emit_cloud_preview(&self, final_segments: &[String], interim: &str) {
+    fn emit_cloud_preview(&self, final_segments: &[String], interim: &str, clock: &CaptureClock) {
         let capacity = final_segments.iter().map(String::len).sum::<usize>()
             + final_segments.len()
             + interim.len();
@@ -2414,7 +2434,7 @@ impl TranscriptionManager {
         }
         // Provider text is preview-only. Committed remains empty until the
         // post-stop outcome selects an actual final engine result.
-        self.emit_stream_text(String::new(), preview);
+        self.emit_stream_text(String::new(), preview, Some(clock));
     }
 
     /// Finalize the active cloud worker. Timeout is an external recovery
@@ -2557,7 +2577,10 @@ impl TranscriptionManager {
     pub fn emit_stream_engine(&self, engine: StreamEngine) {
         let _ = StreamEngineEvent { engine }.emit(&self.app_handle);
     }
-    fn emit_stream_text(&self, committed: String, tentative: String) {
+    fn emit_stream_text(&self, committed: String, tentative: String, clock: Option<&CaptureClock>) {
+        if let Some(clock) = clock {
+            clock.observe_partial(&committed, &tentative);
+        }
         let _ = StreamTextEvent {
             committed,
             tentative,
@@ -2566,7 +2589,7 @@ impl TranscriptionManager {
     }
     #[cfg(feature = "cloud-realtime")]
     pub fn clear_stream_preview(&self) {
-        self.emit_stream_text(String::new(), String::new());
+        self.emit_stream_text(String::new(), String::new(), None);
     }
     /// Batch-transcribe shared completed PCM without copying it.
     pub fn transcribe_shared(&self, asr: &AsrPlan, audio: &[f32]) -> Result<BatchDecode> {

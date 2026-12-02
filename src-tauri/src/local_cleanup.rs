@@ -7,7 +7,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::{Arc, LazyLock, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::{Notify, Semaphore};
@@ -411,10 +411,11 @@ pub(crate) async fn infer(
     system: &str,
     user: &str,
     original: &str,
+    started_at: &mut Option<Instant>,
 ) -> Result<String, String> {
     let _activity = crate::planning::quiet::foreground_activity();
     let manager = manager(app)?;
-    let result = infer_inner(app, &manager, model, system, user, original).await;
+    let result = infer_inner(app, &manager, model, system, user, original, started_at).await;
     {
         let mut state = manager.lock();
         state.status.error = result.as_ref().err().cloned();
@@ -430,6 +431,7 @@ async fn infer_inner(
     system: &str,
     user: &str,
     original: &str,
+    started_at: &mut Option<Instant>,
 ) -> Result<String, String> {
     if model != LOCAL_CLEANUP_MODEL_ID {
         return Err(
@@ -468,6 +470,7 @@ async fn infer_inner(
         .kill_on_drop(true);
     #[cfg(windows)]
     command.creation_flags(0x0800_0000);
+    *started_at = Some(Instant::now());
     let mut child = command.spawn().map_err(|_| {
         "Offline cleanup could not start. Reinstall Sona or choose another provider.".to_string()
     })?;

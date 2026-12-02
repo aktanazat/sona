@@ -14,7 +14,8 @@ use crate::managers::transcription::{
     BatchDecode, SpeechEvidence, StreamWorkKind, TranscriptionManager,
 };
 use crate::modes::{
-    AsrPlan, CloudReceiptStatus, DeliveryPlan, RequestedEngine, RewriteOutcome, RunPlan,
+    elapsed_ms, AsrPlan, CaptureClock, CaptureTimingReceipt, CloudReceiptStatus, DeliveryPlan,
+    RequestedEngine, RewriteOutcome, RunPlan,
 };
 use crate::prompt_renderer::RenderedPrompt;
 use crate::secrets::{SecretAccount, SecretManager, SecretResolveError};
@@ -805,11 +806,27 @@ pub(crate) async fn post_process_transcription(
     rendered: &RenderedPrompt,
     transcription: &str,
 ) -> Result<String, RewriteOutcome> {
-    bounded_rewrite(
-        post_process_transcription_inner(app, run, rendered, transcription),
+    rewrite_with_timing(app, run, rendered, transcription)
+        .await
+        .0
+}
+
+async fn rewrite_with_timing(
+    app: &AppHandle,
+    run: &RunPlan,
+    rendered: &RenderedPrompt,
+    transcription: &str,
+) -> (Result<String, RewriteOutcome>, Option<u64>) {
+    let mut started_at = None;
+    let result = bounded_rewrite(
+        post_process_transcription_inner(app, run, rendered, transcription, &mut started_at),
         tokio::time::sleep(rewrite_deadline(run.command())),
     )
-    .await
+    .await;
+    (
+        result,
+        started_at.and_then(|start| elapsed_ms(start, Instant::now())),
+    )
 }
 
 fn rewrite_deadline(command: Option<&crate::modes::CommandPlan>) -> Duration {
@@ -839,6 +856,7 @@ async fn post_process_transcription_inner(
     run: &RunPlan,
     rendered: &RenderedPrompt,
     transcription: &str,
+    started_at: &mut Option<Instant>,
 ) -> Result<String, RewriteOutcome> {
     if is_blank_transcription(transcription) {
         debug!("Post-processing skipped because the transcription is empty");
@@ -880,6 +898,7 @@ async fn post_process_transcription_inner(
             &rendered.system_message,
             &rendered.user_message,
             transcription,
+            started_at,
         )
         .await
         {
@@ -916,6 +935,7 @@ async fn post_process_transcription_inner(
                     .emit(&app);
                 }) as apple_intelligence::PartialSink
             });
+            *started_at = Some(Instant::now());
             return match apple_intelligence::process_text_with_system_prompt_async(
                 &rendered.system_message,
                 &rendered.user_message,
@@ -968,6 +988,7 @@ async fn post_process_transcription_inner(
         }
     };
 
+    *started_at = Some(Instant::now());
     let request = request_rewrite(
         &provider,
         &endpoint,
@@ -1205,6 +1226,7 @@ struct CompletedCapture {
     duration_ms: Option<u64>,
     has_audio: bool,
     level: InputLevel,
+    timing: CaptureTimingReceipt,
 }
 
 #[derive(Clone)]
@@ -1250,6 +1272,7 @@ impl PendingHistoryEntry {
                 .mode_receipt_with_cloud_status(Some(decoded.engine_used), decoded.cloud_status)
                 .with_input_level(capture.level.peak, capture.level.rms)
                 .with_realtime_factor(decoded.realtime_factor)
+                .with_capture_timing(capture.timing)
                 .with_rewrite(processed.rewrite),
             context_receipt: run.context().receipt().clone(),
             started_at_ms: run.run_started_at_ms,
@@ -1268,7 +1291,8 @@ impl PendingHistoryEntry {
             post_processed_text: None,
             run_receipt: run
                 .mode_receipt_with_cloud_status(None, CloudReceiptStatus::HeldCloudUnavailable)
-                .with_input_level(capture.level.peak, capture.level.rms),
+                .with_input_level(capture.level.peak, capture.level.rms)
+                .with_capture_timing(capture.timing),
             context_receipt: run.context().receipt().clone(),
             started_at_ms: run.run_started_at_ms,
             duration_ms: capture.duration_ms,
@@ -1278,29 +1302,23 @@ impl PendingHistoryEntry {
         }
     }
 
-    fn no_speech(
-        file_name: String,
-        run: &RunPlan,
-        duration_ms: Option<u64>,
-        has_audio: bool,
-        level: InputLevel,
-    ) -> Self {
+    fn no_speech(file_name: String, run: &RunPlan, capture: CompletedCapture) -> Self {
         Self {
             file_name,
             transcription: String::new(),
             post_process_requested: false,
             post_processed_text: None,
-            // VAD rejected the full capture, so neither a local model nor a
-            // cloud session supplied text for this receipt. The measured level
-            // is what separates a dead input from a quiet room afterwards.
+            // No engine supplied text, even if a model arbitrated VAD's
+            // silence. The measured level separates a dead input from a quiet room.
             run_receipt: run
                 .mode_receipt_with_cloud_status(None, CloudReceiptStatus::NotRequested)
-                .with_input_level(level.peak, level.rms),
+                .with_input_level(capture.level.peak, capture.level.rms)
+                .with_capture_timing(capture.timing),
             context_receipt: run.context().receipt().clone(),
             started_at_ms: run.run_started_at_ms,
-            duration_ms,
+            duration_ms: capture.duration_ms,
             word_count: Some(0),
-            has_audio,
+            has_audio: capture.has_audio,
             capture_status: Some(CaptureStatus::NoSpeechDetected),
         }
     }
@@ -1318,7 +1336,8 @@ impl PendingHistoryEntry {
             post_processed_text: None,
             run_receipt: run
                 .mode_receipt()
-                .with_input_level(capture.level.peak, capture.level.rms),
+                .with_input_level(capture.level.peak, capture.level.rms)
+                .with_capture_timing(capture.timing),
             context_receipt: run.context().receipt().clone(),
             started_at_ms: run.run_started_at_ms,
             duration_ms: capture.duration_ms,
@@ -1341,7 +1360,8 @@ impl PendingHistoryEntry {
             post_processed_text: None,
             run_receipt: run
                 .mode_receipt()
-                .with_input_level(capture.level.peak, capture.level.rms),
+                .with_input_level(capture.level.peak, capture.level.rms)
+                .with_capture_timing(capture.timing),
             context_receipt: run.context().receipt().clone(),
             started_at_ms: run.run_started_at_ms,
             duration_ms: capture.duration_ms,
@@ -1509,8 +1529,14 @@ fn deliver_spoken_send(
     run_id: u64,
     stopped_at: delivery::KeyboardFocus,
 ) {
+    let started_at = Instant::now();
     let outcome = delivery::submit_spoken(app, stopped_at, run_id);
-    persist_delivery_attempt(history, history_id, run_id, outcome.receipt());
+    persist_delivery_attempt(
+        history,
+        history_id,
+        run_id,
+        outcome.receipt().observed_since(started_at),
+    );
 }
 
 pub(crate) fn report_spoken_submit(app: &AppHandle, run_id: u64, outcome: delivery::SubmitOutcome) {
@@ -1584,6 +1610,8 @@ async fn persist_truncated_capture(
     run: &RunPlan,
     prefix_samples: Vec<f32>,
     level: InputLevel,
+    timing: CaptureTimingReceipt,
+    is_cancelled: impl FnOnce() -> bool,
 ) {
     let history_id = if prefix_samples.is_empty() {
         warn!("Capture overran before a usable audio prefix reached Sona");
@@ -1594,6 +1622,7 @@ async fn persist_truncated_capture(
         let duration_ms = duration_ms(sample_count);
         let file_name = recording_file_name(run);
         let wav_path = history.recordings_dir().join(&file_name);
+        let unclaimed = UnclaimedRecording(Some(wav_path.clone()));
         let wav_path_for_verify = wav_path.clone();
         let samples_for_wav = Arc::clone(&completed_pcm);
         let wav_handle = tauri::async_runtime::spawn_blocking(move || {
@@ -1618,16 +1647,22 @@ async fn persist_truncated_capture(
                 false
             }
         };
-        PendingHistoryEntry::truncated_capture(
-            file_name,
-            run,
-            CompletedCapture {
-                duration_ms,
-                has_audio: wav_saved,
-                level,
-            },
+        if is_cancelled() {
+            return;
+        }
+        unclaimed.claimed_by(
+            PendingHistoryEntry::truncated_capture(
+                file_name,
+                run,
+                CompletedCapture {
+                    duration_ms,
+                    has_audio: wav_saved,
+                    level,
+                    timing,
+                },
+            )
+            .save(history),
         )
-        .save(history)
     };
 
     persist_delivery_attempt(
@@ -1779,6 +1814,7 @@ async fn persist_no_speech_capture(
     run: &RunPlan,
     samples: Vec<f32>,
     level: InputLevel,
+    timing: CaptureTimingReceipt,
 ) -> NoSpeechPersistence {
     let sample_count = samples.len();
     let duration_ms = duration_ms(sample_count);
@@ -1824,9 +1860,12 @@ async fn persist_no_speech_capture(
         SavedNoSpeechCapture {
             file_name,
             wav_path,
-            duration_ms,
-            wav_saved,
-            level,
+            capture: CompletedCapture {
+                duration_ms,
+                has_audio: wav_saved,
+                level,
+                timing,
+            },
         },
     )
     .await
@@ -1837,9 +1876,7 @@ async fn persist_no_speech_capture(
 struct SavedNoSpeechCapture {
     file_name: String,
     wav_path: std::path::PathBuf,
-    duration_ms: Option<u64>,
-    wav_saved: bool,
-    level: InputLevel,
+    capture: CompletedCapture,
 }
 
 /// Write the no-speech receipt for a capture whose WAV is already on disk.
@@ -1858,9 +1895,7 @@ async fn persist_no_speech_receipt(
     let SavedNoSpeechCapture {
         file_name,
         wav_path,
-        duration_ms,
-        wav_saved,
-        level,
+        capture,
     } = capture;
 
     // A cancel can arrive while the blocking write or verification is pending.
@@ -1869,13 +1904,12 @@ async fn persist_no_speech_receipt(
         remove_recording(&wav_path, "cancelled no-speech");
         return NoSpeechPersistence::Cancelled;
     }
-    if !wav_saved {
+    if !capture.has_audio {
         remove_recording(&wav_path, "unverified no-speech");
         return NoSpeechPersistence::SaveFailed;
     }
 
-    let Some(history_id) =
-        PendingHistoryEntry::no_speech(file_name, run, duration_ms, true, level).save(history)
+    let Some(history_id) = PendingHistoryEntry::no_speech(file_name, run, capture).save(history)
     else {
         remove_recording(&wav_path, "untracked no-speech");
         return if recording.was_cancelled_since(cancel_generation) {
@@ -1927,6 +1961,16 @@ pub(crate) async fn process_transcription_output(
     transcription: &str,
     run: &RunPlan,
 ) -> ProcessedTranscription {
+    process_transcription_output_with_timing(app, transcription, run)
+        .await
+        .0
+}
+
+async fn process_transcription_output_with_timing(
+    app: &AppHandle,
+    transcription: &str,
+    run: &RunPlan,
+) -> (ProcessedTranscription, Option<u64>) {
     let asr = run.asr();
     // Resolve the language from the frozen ASR plan rather than a later
     // settings write.
@@ -1936,7 +1980,7 @@ pub(crate) async fn process_transcription_output(
     // clean up: it is never delivered, so no variant conversion or preset
     // rewrite applies to it.
     if let Some(command) = run.command() {
-        return crate::command_mode::process_command(
+        let processed = crate::command_mode::process_command(
             app,
             run,
             command,
@@ -1944,6 +1988,7 @@ pub(crate) async fn process_transcription_output(
             &effective_language,
         )
         .await;
+        return (processed, None);
     }
 
     let mut final_text = transcription.to_string();
@@ -2010,30 +2055,36 @@ pub(crate) async fn process_transcription_output(
         // A model cannot keep words it never received. When the dictation
         // does not fit the request, the rewrite would replace all of it with
         // a rewrite of part of it, so the raw words go out whole instead.
-        let result = if rendered.budget_receipt.transcript_truncated {
+        let (result, cleanup_ms) = if rendered.budget_receipt.transcript_truncated {
             warn!(
                 "Post-processing skipped because the transcript exceeds the prompt budget; \
                  delivering the raw transcript"
             );
-            Err(RewriteOutcome::TooLong)
+            (Err(RewriteOutcome::TooLong), None)
         } else {
-            post_process_transcription(app, run, &rendered, &final_text).await
+            rewrite_with_timing(app, run, &rendered, &final_text).await
         };
-        return ProcessedTranscription::from_rewrite(result, final_text, post_processed_text);
+        return (
+            ProcessedTranscription::from_rewrite(result, final_text, post_processed_text),
+            cleanup_ms,
+        );
     }
     if final_text != transcription {
         post_processed_text = Some(final_text.clone());
     }
 
-    ProcessedTranscription {
-        final_text,
-        post_processed_text,
-        rewrite: if run.prompt().rewrite_unavailable {
-            RewriteOutcome::Unavailable
-        } else {
-            RewriteOutcome::NotRequested
+    (
+        ProcessedTranscription {
+            final_text,
+            post_processed_text,
+            rewrite: if run.prompt().rewrite_unavailable {
+                RewriteOutcome::Unavailable
+            } else {
+                RewriteOutcome::NotRequested
+            },
         },
-    }
+        None,
+    )
 }
 
 /// Re-reads the meeting words in the background for the next dictation; this
@@ -2123,15 +2174,20 @@ impl TranscribeAction {
         // What still waits for speech is only the work that is wasted outright
         // on a silent capture: a remote session (credentials plus a network
         // round trip) and a live streaming worker.
+        let clock = Arc::new(CaptureClock::new(start_time));
         #[cfg(feature = "cloud-realtime")]
         if let Some(cloud) = self.run.cloud() {
-            tm.arm_cloud_stream_on_first_speech(cloud, cloud_key_source(app, cloud.provider()));
+            tm.arm_cloud_stream_on_first_speech(
+                cloud,
+                cloud_key_source(app, cloud.provider()),
+                Arc::clone(&clock),
+            );
         } else if model_supports_streaming || drafts_live_words {
-            tm.arm_stream_on_first_speech(asr);
+            tm.arm_stream_on_first_speech(asr, Some(Arc::clone(&clock)));
         }
         #[cfg(not(feature = "cloud-realtime"))]
         if model_supports_streaming || drafts_live_words {
-            tm.arm_stream_on_first_speech(asr);
+            tm.arm_stream_on_first_speech(asr, Some(Arc::clone(&clock)));
         }
         let plan_elapsed = plan_started.elapsed();
 
@@ -2184,7 +2240,7 @@ impl TranscribeAction {
                 );
             });
         };
-        match rm.try_start_recording(&binding_id, vad_policy, spool, on_input_failure) {
+        match rm.try_start_recording(&binding_id, vad_policy, spool, clock, on_input_failure) {
             Ok(readiness) => {
                 debug!(
                     "Recording request accepted in {:?}; waiting for first microphone samples",
@@ -2313,6 +2369,7 @@ impl TranscribeAction {
         _shortcut_str: &str,
         focus_before_warning: Option<delivery::KeyboardFocus>,
     ) {
+        let stop_time = Instant::now();
         // Prevent a slow microphone from emitting a ready event or start chime
         // after the user has already requested stop.
         app.state::<Arc<AudioRecordingManager>>()
@@ -2321,7 +2378,6 @@ impl TranscribeAction {
         // Unregister cancel and send when transcription stops
         shortcut::unregister_recording_keys(app);
 
-        let stop_time = Instant::now();
         debug!("TranscribeAction::stop called for binding: {}", binding_id);
 
         let ah = app.clone();
@@ -2392,6 +2448,11 @@ impl TranscribeAction {
 
             let stop_recording_time = Instant::now();
             let stopped = rm.stop_recording(&binding_id, cancel_generation);
+            let mut timing = stopped
+                .clock
+                .map_or_else(CaptureTimingReceipt::default, |clock| {
+                    clock.receipt(stop_time)
+                });
             let _spool = SpoolClaim {
                 app: ah.clone(),
                 spool: stopped.spool,
@@ -2411,6 +2472,7 @@ impl TranscribeAction {
                         &run,
                         samples,
                         level,
+                        timing,
                     )
                     .await;
                     if let Some(error_type) = persistence.recording_error_type() {
@@ -2450,6 +2512,7 @@ impl TranscribeAction {
                             &run,
                             samples,
                             level,
+                            timing,
                         )
                         .await;
                         if let Some(error_type) = persistence.recording_error_type() {
@@ -2484,7 +2547,6 @@ impl TranscribeAction {
                         // Transcribe concurrently with WAV save. If a live stream was
                         // running, finalize it and use its text (all audio was already
                         // fed to the stream); otherwise batch-transcribe the samples.
-                        let transcription_time = Instant::now();
                         let speech = match (run.asr().vad_enabled, vad_forwarded_speech) {
                             (true, true) => SpeechEvidence::Detected,
                             (true, false) => SpeechEvidence::Undetected,
@@ -2492,6 +2554,10 @@ impl TranscribeAction {
                         };
                         let transcription_result =
                             transcribe_frozen_run(&tm, &run, completed_pcm.as_slice(), speech);
+                        if matches!(&transcription_result, Ok(FrozenTranscript::Final { .. })) {
+                            timing.stop_to_final_recognition_ms =
+                                elapsed_ms(stop_time, Instant::now());
+                        }
 
                         // Await WAV save and verify
                         let wav_saved = match wav_handle.await {
@@ -2534,6 +2600,7 @@ impl TranscribeAction {
                                             duration_ms,
                                             has_audio: wav_saved,
                                             level,
+                                            timing,
                                         },
                                     )
                                     .save(&hm),
@@ -2560,11 +2627,6 @@ impl TranscribeAction {
                                 model_produced_text,
                                 spoken_send,
                             }) => {
-                                debug!(
-                                    "Transcription completed in {:?}",
-                                    transcription_time.elapsed()
-                                );
-
                                 match capture_verdict(speech, model_produced_text) {
                                     CaptureVerdict::Transcribed => {}
                                     // VAD rejected every frame of this capture, or
@@ -2584,9 +2646,12 @@ impl TranscribeAction {
                                             SavedNoSpeechCapture {
                                                 file_name,
                                                 wav_path: wav_path_for_verify,
-                                                duration_ms,
-                                                wav_saved,
-                                                level,
+                                                capture: CompletedCapture {
+                                                    duration_ms,
+                                                    has_audio: wav_saved,
+                                                    level,
+                                                    timing,
+                                                },
                                             },
                                         )
                                         .await;
@@ -2614,6 +2679,7 @@ impl TranscribeAction {
                                                     duration_ms,
                                                     has_audio: wav_saved,
                                                     level,
+                                                    timing,
                                                 },
                                             ),
                                         );
@@ -2635,8 +2701,12 @@ impl TranscribeAction {
                                         rewrite: RewriteOutcome::NotRequested,
                                     }
                                 } else {
-                                    let Some(processed) = complete_unless_cancelled(
-                                        process_transcription_output(&ah, &transcription, &run),
+                                    let Some((processed, cleanup_ms)) = complete_unless_cancelled(
+                                        process_transcription_output_with_timing(
+                                            &ah,
+                                            &transcription,
+                                            &run,
+                                        ),
                                         || rm.was_cancelled_since(cancel_generation),
                                     )
                                     .await
@@ -2646,6 +2716,7 @@ impl TranscribeAction {
                                         );
                                         return;
                                     };
+                                    timing.cleanup_attempt_ms = cleanup_ms;
                                     processed
                                 };
 
@@ -2668,6 +2739,7 @@ impl TranscribeAction {
                                         duration_ms,
                                         has_audio: wav_saved,
                                         level,
+                                        timing,
                                     },
                                 );
 
@@ -2846,6 +2918,7 @@ impl TranscribeAction {
                                             duration_ms,
                                             has_audio: wav_saved,
                                             level,
+                                            timing,
                                         },
                                     ),
                                 );
@@ -2866,7 +2939,16 @@ impl TranscribeAction {
                     // final transcript, so discard them before saving the
                     // clean prefix for an explicit history retry.
                     tm.cancel_stream();
-                    persist_truncated_capture(&ah, &hm, &run, prefix_samples, level).await;
+                    persist_truncated_capture(
+                        &ah,
+                        &hm,
+                        &run,
+                        prefix_samples,
+                        level,
+                        timing,
+                        || rm.was_cancelled_since(cancel_generation),
+                    )
+                    .await;
                 }
                 None => {
                     debug!("No samples retrieved from recording stop");
@@ -2936,8 +3018,8 @@ mod tests {
     use super::{
         capture_verdict, complete_unless_cancelled, is_blank_transcription,
         select_final_transcription, share_completed_pcm, should_use_streaming_overlay,
-        strip_think_block, BatchDecode, CaptureVerdict, CloudRunError, CompletedCapture,
-        InputLevel, PendingHistoryEntry, SpeechEvidence,
+        strip_think_block, BatchDecode, CaptureTimingReceipt, CaptureVerdict, CloudRunError,
+        CompletedCapture, InputLevel, PendingHistoryEntry, SpeechEvidence,
     };
     #[cfg(feature = "cloud-realtime")]
     use super::{ensure_cloud_fallback_is_installed, resolve_cloud_finalization, FrozenTranscript};
@@ -3014,6 +3096,7 @@ mod tests {
                     peak: 0.0714,
                     rms: 0.0153,
                 },
+                timing: CaptureTimingReceipt::default(),
             },
         );
 
@@ -3044,11 +3127,14 @@ mod tests {
         let entry = PendingHistoryEntry::no_speech(
             "silent.wav".to_string(),
             &run,
-            Some(320),
-            true,
-            InputLevel {
-                peak: 0.0119,
-                rms: 0.0024,
+            CompletedCapture {
+                duration_ms: Some(320),
+                has_audio: true,
+                level: InputLevel {
+                    peak: 0.0119,
+                    rms: 0.0024,
+                },
+                timing: CaptureTimingReceipt::default(),
             },
         );
 
