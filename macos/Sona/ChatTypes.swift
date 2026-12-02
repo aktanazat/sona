@@ -873,15 +873,19 @@ struct AgentChatConversationSummary: Decodable, Identifiable {
     let conversationId: String
     let title: String
     let updatedAtUtcMs: Int64
+    let turns: [AgentChatTurn]?
 
     var id: String { conversationId }
 }
 
 struct AgentPanelStatus: Decodable {
     let invalidationId: UInt64
+    let transcriptGeneration: String?
+    let retainedTurns: Int?
+    let stableTurns: Int?
     let relayStatus: AgentPanelRelayStatus
     let conversationId: String?
-    let conversation: [AgentChatTurn]
+    var conversation: [AgentChatTurn]
     /// The last write of this conversation to disk did not land. What is on
     /// screen is whole; it is the next launch that would not have it.
     let unsaved: Bool

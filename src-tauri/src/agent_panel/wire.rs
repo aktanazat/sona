@@ -205,6 +205,9 @@ pub struct AgentPanelProposalPreviewV1 {
 #[serde(deny_unknown_fields)]
 pub struct AgentPanelStatusV1 {
     pub invalidation_id: u64,
+    pub transcript_generation: String,
+    pub retained_turns: usize,
+    pub stable_turns: usize,
     pub relay_status: AgentPanelRelayStatusV1,
     pub conversation_id: Option<String>,
     pub conversation: Vec<SonaAgentChatTurnV1>,
