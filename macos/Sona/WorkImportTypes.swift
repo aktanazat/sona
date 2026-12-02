@@ -196,6 +196,8 @@ struct WorkImportTotals: Decodable, Equatable {
 /// What an import did, or in a preview what it would do.
 struct WorkImportReport: Decodable {
     let id: String?
+    let readAtMs: Int64?
+    let planDigest: String?
     let source: WorkImportSource
     let name: String
     let label: String?

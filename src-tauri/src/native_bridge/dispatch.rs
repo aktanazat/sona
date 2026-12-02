@@ -6683,6 +6683,7 @@ pub(super) async fn call(
             let live: bool = args.take::<Option<_>>("live")?.unwrap_or(false);
             let options: import::ImportOptions = args.take("options")?;
             let origin = import::Origin::of(&paths, &map, live);
+            let snapshot = args.take("snapshotId")?;
             if method == "work_import" {
                 let operation_id: String = args.take("operationId")?;
                 reply(
@@ -6693,12 +6694,19 @@ pub(super) async fn call(
                         source,
                         origin,
                         &options,
+                        snapshot,
+                        &args.take::<String>("planDigest")?,
                     )
                     .await,
                 )
             } else {
-                reply(import::preview(app, source, origin, &options).await)
+                reply(import::preview(app, source, origin, &options, snapshot).await)
             }
+        }
+        "work_import_release" => {
+            let mut args = Args::parse(params)?;
+            crate::planning::work::import::forget_snapshot(args.take("snapshotId")?).await;
+            reply(Ok::<_, String>(()))
         }
         "work_import_linear_key" => reply(Ok::<_, String>(
             crate::planning::work::import::linear_key_state(app).await,

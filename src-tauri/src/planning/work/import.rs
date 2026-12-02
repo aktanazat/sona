@@ -1572,6 +1572,7 @@ fn revert(
 
 /// Where an import's batch comes from: files on this Mac, or Linear's API
 /// read with the key Sona keeps in the Keychain.
+#[derive(Clone, Copy, Serialize)]
 pub(crate) enum Origin<'a> {
     Files {
         paths: &'a [PathBuf],
@@ -1657,6 +1658,39 @@ fn history(app: &AppHandle) -> tauri::State<'_, Arc<HistoryManager>> {
     app.state::<Arc<HistoryManager>>()
 }
 
+struct SourceSnapshot {
+    key: Uuid,
+    origin: String,
+    source: ImportSource,
+    batch: Batch,
+    name: String,
+    read_at_ms: i64,
+}
+
+static SNAPSHOT: tokio::sync::Mutex<Option<SourceSnapshot>> = tokio::sync::Mutex::const_new(None);
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct ReviewedImport {
+    #[serde(flatten)]
+    report: ImportReport,
+    read_at_ms: i64,
+    plan_digest: String,
+}
+
+fn plan_digest(report: &ImportReport, options: &ImportOptions) -> Result<String> {
+    Ok(hex::encode(Sha256::digest(serde_json::to_vec(&(
+        report, options,
+    ))?)))
+}
+
+pub(crate) async fn forget_snapshot(key: Uuid) {
+    let mut stored = SNAPSHOT.lock().await;
+    if stored.as_ref().is_some_and(|s| s.key == key) {
+        *stored = None;
+    }
+}
+
 /// What importing would do, with nothing kept. The app's
 /// `work_import_preview`.
 pub(crate) async fn preview(
@@ -1664,10 +1698,33 @@ pub(crate) async fn preview(
     source: ImportSource,
     origin: Origin<'_>,
     options: &ImportOptions,
-) -> Result<ImportReport, String> {
-    let (batch, name) = gather(app, source, origin).await?;
+    key: Uuid,
+) -> Result<ReviewedImport, String> {
+    let origin_id = serde_json::to_string(&origin).map_err(|e| e.to_string())?;
+    let mut stored = SNAPSHOT.lock().await;
+    if !stored
+        .as_ref()
+        .is_some_and(|s| s.key == key && s.origin == origin_id && s.source == source)
+    {
+        let (batch, name) = gather(app, source, origin).await?;
+        *stored = Some(SourceSnapshot {
+            key,
+            origin: origin_id,
+            source,
+            batch,
+            name,
+            read_at_ms: now_ms(),
+        });
+    }
+    let snapshot = stored.as_ref().ok_or("Read the import source again.")?;
     let root = super::attachment_root(app)?;
-    rehearse(app, &root, source, &name, &batch, options)
+    let report = rehearse(app, &root, source, &snapshot.name, &snapshot.batch, options)?;
+    let plan_digest = plan_digest(&report, options).map_err(|e| e.to_string())?;
+    Ok(ReviewedImport {
+        report,
+        plan_digest,
+        read_at_ms: snapshot.read_at_ms,
+    })
 }
 
 pub(crate) fn rehearse(
@@ -1702,9 +1759,41 @@ pub(crate) async fn import_as(
     source: ImportSource,
     origin: Origin<'_>,
     options: &ImportOptions,
+    key: Uuid,
+    reviewed: &str,
 ) -> Result<ImportReport, String> {
-    let (batch, name) = gather(app, source, origin).await?;
-    write_as(app, actor, operation_id, source, &name, &batch, options)
+    let mut stored = SNAPSHOT.lock().await;
+    let origin_id = serde_json::to_string(&origin).map_err(|e| e.to_string())?;
+    let snapshot = stored
+        .as_ref()
+        .filter(|s| s.key == key && s.source == source && s.origin == origin_id)
+        .ok_or("This preview has expired. Read the source again.")?;
+    let (current, name) = gather(app, source, origin).await?;
+    if snapshot.batch != current || snapshot.name != name {
+        *stored = Some(SourceSnapshot {
+            key,
+            origin: origin_id,
+            source,
+            batch: current,
+            name,
+            read_at_ms: now_ms(),
+        });
+        return Err(
+            "The import source changed. Review the updated preview before importing.".to_owned(),
+        );
+    }
+    let report = write_checked(
+        app,
+        actor,
+        operation_id,
+        source,
+        &snapshot.name,
+        &snapshot.batch,
+        options,
+        Some(reviewed),
+    )?;
+    *stored = None;
+    Ok(report)
 }
 
 pub(crate) fn write_as(
@@ -1715,6 +1804,19 @@ pub(crate) fn write_as(
     name: &str,
     batch: &Batch,
     options: &ImportOptions,
+) -> Result<ImportReport, String> {
+    write_checked(app, actor, operation_id, source, name, batch, options, None)
+}
+
+fn write_checked(
+    app: &AppHandle,
+    actor: WorkActor,
+    operation_id: &str,
+    source: ImportSource,
+    name: &str,
+    batch: &Batch,
+    options: &ImportOptions,
+    reviewed: Option<&str>,
 ) -> Result<ImportReport, String> {
     let root = super::attachment_root(app)?;
     let change = Change::now(operation_id, actor);
@@ -1727,7 +1829,14 @@ pub(crate) fn write_as(
             &request,
             change.at_ms,
             |tx| {
-                let (value, effects) = write(tx, &root, source, name, batch, options, change)?;
+                let (mut value, effects) = write(tx, &root, source, name, batch, options, change)?;
+                if let Some(reviewed) = reviewed {
+                    let id = value.id.take();
+                    if plan_digest(&value, options)? != reviewed {
+                        return Err(Refusal::SourceChanged.into());
+                    }
+                    value.id = id;
+                }
                 Ok(Done { value, effects })
             },
         )

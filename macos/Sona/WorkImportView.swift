@@ -17,7 +17,7 @@ struct WorkImportView: View {
                 if store.hasOrigin {
                     Button(importLabel) { Task { await store.runImport() } }
                         .buttonStyle(.primary)
-                        .disabled(store.report == nil || store.importing || store.previewing)
+                        .disabled(!store.canImport)
                 }
             }
             ErrorNote(store.error)
@@ -38,7 +38,7 @@ struct WorkImportView: View {
             guard !Task.isCancelled else { return }
             await store.preview()
         }
-        .onDisappear { key = "" }
+        .onDisappear { key = ""; store.refreshSource() }
         .confirmationDialog(
             "Undo this import?",
             isPresented: Binding(get: { undoing != nil }, set: { if !$0 { undoing = nil } }),
@@ -222,6 +222,15 @@ struct WorkImportView: View {
     private func preview(_ report: WorkImportReport) -> some View {
         let found = report.totals.found
         return VStack(alignment: .leading, spacing: Space.m) {
+            if let readAt = report.readAtMs {
+                HStack {
+                    Text("Read \(Date(timeIntervalSince1970: Double(readAt) / 1000).formatted(date: .abbreviated, time: .standard))")
+                        .metaText()
+                    Button("Refresh source") { store.refreshSource() }
+                        .buttonStyle(.quiet)
+                        .disabled(store.importing)
+                }
+            }
             Card {
                 StateRow(title: "Active", detail: "Open and touched in the last six months", count: found.active, isOn: $store.options.include.active)
                 StateRow(title: "Stale", detail: "Open and untouched for six months, or archived there; lands in the archive", count: found.stale, isOn: $store.options.include.stale)
