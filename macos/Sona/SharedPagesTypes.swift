@@ -135,6 +135,11 @@ struct SharedContent: Codable {
     }
 }
 
+struct SharedMoment: Codable, Equatable {
+    var first: Int
+    var last: Int
+}
+
 /// `draft.json`: one meeting's page before it is shared.
 struct SharedDraft: Codable {
     var version: Int
@@ -146,11 +151,12 @@ struct SharedDraft: Codable {
     /// A version of the page written for one person: the action items keep
     /// only his. `nil` shares the whole meeting.
     var forPerson: String?
+    var moment: SharedMoment?
     var content: SharedContent
     var audioAvailable: Bool
 
     private enum WireKey: String, CodingKey {
-        case version, include, speakers, content
+        case version, include, speakers, content, moment
         case meetingId = "meeting_id"
         case preparedBy = "prepared_by"
         case expiresInDays = "expires_in_days"
@@ -167,6 +173,7 @@ struct SharedDraft: Codable {
         try container.encode(speakers, forKey: .speakers)
         try container.encode(expiresInDays, forKey: .expiresInDays)
         try container.encode(forPerson, forKey: .forPerson)
+        try container.encodeIfPresent(moment, forKey: .moment)
         try container.encode(content, forKey: .content)
         try container.encode(audioAvailable, forKey: .audioAvailable)
     }
@@ -177,6 +184,7 @@ struct SharedPreview: Decodable {
     let page: JSONValue
     let htmlPath: String
     let audioPath: String?
+    let momentDigest: String?
     /// What the check found on the page that may not belong in a link.
     let checks: [ShareCheck]
 }
@@ -419,6 +427,12 @@ enum SharedFailure {
             return "This page is too large to share. Leave out the audio or the transcript and try again."
         case "audio_unavailable":
             return "The recording for this meeting is not on this Mac. Share it without audio."
+        case "invalid_moment":
+            return "Choose a first and last transcript turn."
+        case "moment_overlap":
+            return "Audio overlaps words outside the selection. Change the range or turn off audio."
+        case "moment_changed":
+            return "The moment changed. Reload the transcript and check the preview before sharing."
         case "push_failed":
             let reason = detail.map { " GitHub said: \($0)" } ?? ""
             return "GitHub did not take the page, so nothing went live.\(reason)"

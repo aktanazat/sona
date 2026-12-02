@@ -4,6 +4,7 @@
 
 use std::fs::{self, File};
 use std::io::Cursor;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -21,6 +22,111 @@ const GAP_NS: u64 = 45 * NS_PER_SECOND;
 pub(crate) const PART_BYTES: usize = 24 * 1024 * 1024;
 const MAX_PARTS: usize = 64;
 pub(crate) const MIME: &str = "audio/mp4";
+
+/// Lossless PCM avoids padding at either edge of the reviewed interval.
+pub(super) fn moment(
+    store: &MeetingStore,
+    review: &MeetingReviewSnapshot,
+    window: Range<u64>,
+) -> Result<(PageAudio, Vec<u8>), SharedPagesError> {
+    let latest = review
+        .tracks
+        .iter()
+        .filter(|track| track.durable_record_count > 0)
+        .filter_map(|track| track.last_offset_ns)
+        .max()
+        .filter(|latest| *latest > window.start)
+        .ok_or_else(unavailable)?;
+    if review.session.audio_purged_at_utc_ms.is_some() {
+        return Err(unavailable());
+    }
+    let samples = |ns| u128::from(ns) * u128::from(SAMPLE_RATE) / u128::from(NS_PER_SECOND);
+    let span = window.end - window.start;
+    let frames = samples(span);
+    if frames == 0 {
+        return Err(unavailable());
+    }
+    let wav_bytes = frames * 2 + 44;
+    if wav_bytes >= u128::from(super::MAX_TREE_BYTES) {
+        return Err(SharedPagesError::new(
+            Code::TooLarge,
+            "The clip is larger than the share site can hold.",
+        ));
+    }
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(usize::try_from(wav_bytes).map_err(|_| failed())?)
+        .map_err(|_| failed())?;
+    let mut wav = Cursor::new(bytes);
+    let mut writer = hound::WavWriter::new(
+        &mut wav,
+        hound::WavSpec {
+            channels: 1,
+            sample_rate: SAMPLE_RATE,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        },
+    )
+    .map_err(|_| failed())?;
+    let mut start = window.start;
+    let mut recorded = false;
+    while start < window.end {
+        let end = if start < latest {
+            window.end.min(latest).min(start.saturating_add(GAP_NS))
+        } else {
+            window.end
+        };
+        let expected = samples(end - window.start) - samples(start - window.start);
+        let mut written = 0;
+        if start < latest {
+            match store.conversation_audio_clip(
+                review.session.session_id,
+                None,
+                Some(start),
+                Some(end),
+            ) {
+                Ok(clip) => {
+                    if clip.start_offset_ns != start || clip.end_offset_ns != end {
+                        return Err(unavailable());
+                    }
+                    let pcm = base64::engine::general_purpose::STANDARD
+                        .decode(clip.wav_base64)
+                        .map_err(|_| unavailable())?;
+                    let mut reader =
+                        hound::WavReader::new(Cursor::new(pcm)).map_err(|_| unavailable())?;
+                    for sample in reader.samples::<i16>() {
+                        if written == expected {
+                            return Err(unavailable());
+                        }
+                        writer
+                            .write_sample(sample.map_err(|_| unavailable())?)
+                            .map_err(|_| failed())?;
+                        written += 1;
+                    }
+                    recorded = true;
+                }
+                Err(StoreError::NotFound) => {}
+                Err(_) => return Err(unavailable()),
+            }
+        }
+        for _ in written..expected {
+            writer.write_sample(0_i16).map_err(|_| failed())?;
+        }
+        start = end;
+    }
+    if !recorded {
+        return Err(unavailable());
+    }
+    writer.finalize().map_err(|_| failed())?;
+    let bytes = wav.into_inner();
+    let description = PageAudio {
+        r#type: "audio/wav".to_owned(),
+        parts: u32::try_from(bytes.len().div_ceil(PART_BYTES)).map_err(|_| failed())?,
+        bytes: u64::try_from(bytes.len()).map_err(|_| failed())?,
+        duration_s: span.div_ceil(NS_PER_SECOND),
+    };
+    Ok((description, bytes))
+}
 
 /// Writes the meeting's recording to `dest` as AAC in an MPEG-4 container.
 pub(crate) fn export(

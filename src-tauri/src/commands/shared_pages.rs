@@ -12,11 +12,19 @@ use tauri::{AppHandle, State};
 #[derive(Clone, Debug, Deserialize, Type)]
 pub struct SharedDraftRequest {
     pub meeting_id: String,
+    #[serde(default)]
+    pub fresh: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Type)]
 pub struct SharedDraftBody {
     pub draft: Draft,
+}
+
+#[derive(Clone, Debug, Deserialize, Type)]
+pub struct SharedPublishRequest {
+    pub draft: Draft,
+    pub moment_digest: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize, Type)]
@@ -57,7 +65,14 @@ pub async fn shared_draft(
     let paths = paths(&app)?;
     let id = shared_pages::meeting_id(&request.meeting_id).map_err(|error| error.code)?;
     let store = meetings(&manager).await;
-    blocking(move || shared_pages::draft(&paths, store.as_deref(), id)).await
+    blocking(move || {
+        if request.fresh {
+            shared_pages::fresh_draft(store.as_deref(), id)
+        } else {
+            shared_pages::draft(&paths, store.as_deref(), id)
+        }
+    })
+    .await
 }
 
 #[tauri::command]
@@ -134,28 +149,42 @@ pub async fn shared_preview(
 pub async fn shared_publish(
     app: AppHandle,
     manager: State<'_, Arc<MeetingSessionManager>>,
-    request: SharedDraftBody,
+    request: SharedPublishRequest,
 ) -> Result<ShareRecord, SharedPagesErrorCode> {
     let paths = paths(&app)?;
     let store = meetings(&manager).await;
     let pushed = {
         let paths = paths.clone();
-        blocking(move || {
-            let draft = request.draft;
-            let audio = shared_pages::draft_audio(&paths, store.as_deref(), &draft)?;
-            let record = shared_pages::publish(&paths, store.as_deref(), &draft, audio.as_deref())?;
-            if record.for_person.is_some() {
-                shared_pages::reset_published_draft(&paths, &draft.meeting_id);
-            } else {
-                shared_pages::forget_published_draft(&paths, &draft.meeting_id);
-            }
-            Ok(record)
-        })
-        .await?
+        blocking(move || request.submit(&paths, store.as_deref())).await?
     };
     shared_pages::settle(&paths, &pushed.slug, ShareState::Live)
         .await
         .map_err(|error| error.code)
+}
+
+impl SharedPublishRequest {
+    fn submit(
+        self,
+        paths: &Paths,
+        store: Option<&MeetingStore>,
+    ) -> Result<ShareRecord, shared_pages::SharedPagesError> {
+        let draft = self.draft;
+        match (draft.moment, self.moment_digest.as_deref()) {
+            (Some(_), Some(digest)) => {
+                return shared_pages::publish_moment(paths, store, &draft, digest)
+            }
+            (Some(_), None) | (None, Some(_)) => return Err(shared_pages::moment_changed()),
+            (None, None) => {}
+        }
+        let audio = shared_pages::draft_audio(paths, store, &draft)?;
+        let record = shared_pages::publish(paths, store, &draft, audio.as_deref())?;
+        if record.for_person.is_some() {
+            shared_pages::reset_published_draft(paths, &draft.meeting_id);
+        } else {
+            shared_pages::forget_published_draft(paths, &draft.meeting_id);
+        }
+        Ok(record)
+    }
 }
 
 #[tauri::command]
@@ -199,4 +228,46 @@ pub async fn shared_site_set(
 ) -> Result<SiteSettings, SharedPagesErrorCode> {
     let paths = paths(&app)?;
     blocking(move || shared_pages::set_site(&paths, request)).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Paths, SharedPagesErrorCode, SharedPublishRequest};
+
+    #[test]
+    fn native_moment_publish_requires_matching_review_argument_shape() {
+        let directory = tempfile::tempdir().unwrap();
+        let paths = Paths::new(directory.path());
+        let mut payload = serde_json::json!({
+            "draft": {
+                "version": 1,
+                "meeting_id": "6f1c2a4e-0000-4000-8000-000000000001",
+                "include": crate::shared_pages::Include::default(),
+                "speakers": "names",
+                "content": {
+                    "title": "Synthetic",
+                    "summary": [],
+                    "decisions": [],
+                    "action_items": [],
+                    "notes": [],
+                    "speakers": [],
+                    "transcript": []
+                },
+                "audio_available": false,
+                "moment": { "first": 1, "last": 2 }
+            }
+        });
+        let request: SharedPublishRequest = serde_json::from_value(payload.clone()).unwrap();
+        assert_eq!(
+            request.submit(&paths, None).unwrap_err().code,
+            SharedPagesErrorCode::MomentChanged
+        );
+        payload["draft"]["moment"] = serde_json::Value::Null;
+        payload["moment_digest"] = serde_json::json!("stale-moment-review");
+        let request: SharedPublishRequest = serde_json::from_value(payload).unwrap();
+        assert_eq!(
+            request.submit(&paths, None).unwrap_err().code,
+            SharedPagesErrorCode::MomentChanged
+        );
+    }
 }
