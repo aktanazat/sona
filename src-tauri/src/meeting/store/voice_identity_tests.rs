@@ -1234,9 +1234,9 @@ fn merged_learned_phrase_keeps_its_source_and_refreshes_both_search_indexes(
         1,
         &[(old_inputs.transcript.join("\n"), embedding)],
     )?;
-    let vectors = store.query_semantic_chunk_vectors("learned-phrase-model", None)?;
-    assert_eq!(vectors.len(), 1);
-    let old_chunk = vectors[0].chunk_id;
+    let matches = store.query_meetings_semantic("learned-phrase-model", None, 10, |_| Some(1.0))?;
+    assert_eq!(matches.len(), 1);
+    assert_eq!(matches[0].session_id, target_session);
     store.merge_persons_with_voice_resolution(
         source_person,
         target_person,
@@ -1259,9 +1259,8 @@ fn merged_learned_phrase_keeps_its_source_and_refreshes_both_search_indexes(
         ["keep the ZephyrReviewProof transcript"]
     );
     assert!(store
-        .query_semantic_chunk_vectors("learned-phrase-model", None)?
+        .query_meetings_semantic("learned-phrase-model", None, 10, |_| Some(1.0))?
         .is_empty());
-    assert!(store.query_meetings_by_chunk(&[old_chunk])?.is_empty());
     for session_id in [source_session, target_session] {
         assert!(store
             .query_meetings_lexical("ZephyrReviewProof", None, 10)?

@@ -8,9 +8,10 @@
 
 use super::{MeetingStore, StoreError};
 use crate::meeting::types::{MeetingSessionId, OperationReceipt};
-use rusqlite::{params, params_from_iter, OptionalExtension};
+use rusqlite::{params, params_from_iter, types::ValueRef, OptionalExtension};
 use serde::Serialize;
 use specta::Type;
+use std::collections::HashMap;
 
 /// One meeting as the query plane reports it. `snippet` is the text that
 /// matched, not a summary of the meeting: the plane's job is to show the reader
@@ -28,19 +29,6 @@ pub struct SystemMeeting {
     pub id: MeetingSessionId,
     pub title: String,
     pub created_at_utc_ms: i64,
-}
-
-/// One stored chunk vector, without its text.
-///
-/// The scan reads every comparable vector in the corpus, so it deliberately
-/// leaves `text` in the database: a few thousand 256-lane vectors are a few
-/// megabytes, the same transcript as strings is not, and only the handful of
-/// chunks that win need their text read back.
-pub(crate) struct SemanticChunkVector {
-    pub chunk_id: i64,
-    pub session_id: MeetingSessionId,
-    pub when_utc_ms: i64,
-    pub embedding: Vec<u8>,
 }
 
 /// What one session contributes to the semantic index.
@@ -145,48 +133,88 @@ impl MeetingStore {
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
-    /// Every comparable chunk vector in the retained corpus.
+    /// Score exact vectors one row at a time and read only the page's winning text.
     ///
-    /// An exact scan, for the same reason dictation recall scans exactly: a
-    /// corpus of hundreds of meetings is thousands of dot products, and an
-    /// approximate index would add a second thing to keep true about a cache
-    /// whose whole value is that it can be thrown away.
-    ///
-    /// The index key is checked once per meeting, in a `MATERIALIZED` CTE: as
-    /// a join term SQLite evaluates it for every chunk row, re-sorting the
-    /// meeting's artifact revisions each time.
-    pub(crate) fn query_semantic_chunk_vectors(
+    /// Keep both statements in one reader snapshot: a concurrent reindex must
+    /// not change the chunks between ranking and hydration. The materialized
+    /// CTE checks freshness once per meeting rather than once per chunk.
+    pub(crate) fn query_meetings_semantic(
         &self,
         model_revision: &str,
         before_utc_ms: Option<i64>,
-    ) -> Result<Vec<SemanticChunkVector>, StoreError> {
-        let connection = self.reader()?;
-        let mut statement = connection.prepare(&format!(
-            "WITH fresh AS MATERIALIZED (
-                    SELECT m.id AS session_id, m.created_at_utc_ms AS created_at_utc_ms
-                      FROM meeting_sessions m
-                      JOIN meeting_semantic_index_state index_state
-                        ON index_state.session_id = m.id
-                     WHERE m.phase != 'deleting'
-                       AND index_state.indexed_key = ({key})
-                       AND (?2 IS NULL OR m.created_at_utc_ms <= ?2)
-             )
-             SELECT c.chunk_id, c.session_id, fresh.created_at_utc_ms, c.embedding
-               FROM fresh
-               JOIN meeting_semantic_chunks c ON c.session_id = fresh.session_id
-              WHERE c.model_revision = ?1",
-            key = semantic_index_key_sql(),
+        limit: usize,
+        mut score: impl FnMut(&[u8]) -> Option<f32>,
+    ) -> Result<Vec<MeetingQueryCandidate>, StoreError> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let mut connection = self.reader()?;
+        let snapshot = connection.transaction()?;
+        let mut best = HashMap::new();
+        {
+            let mut statement = snapshot.prepare(&format!(
+                "WITH fresh AS MATERIALIZED (
+                        SELECT m.id AS session_id, m.created_at_utc_ms AS created_at_utc_ms
+                          FROM meeting_sessions m
+                          JOIN meeting_semantic_index_state index_state
+                            ON index_state.session_id = m.id
+                         WHERE m.phase != 'deleting'
+                           AND index_state.model_revision = ?1
+                           AND index_state.indexed_key = ({key})
+                           AND (?2 IS NULL OR m.created_at_utc_ms <= ?2)
+                 )
+                 SELECT c.chunk_id, c.session_id, fresh.created_at_utc_ms, c.embedding
+                   FROM fresh
+                   JOIN meeting_semantic_chunks c ON c.session_id = fresh.session_id
+                  WHERE c.model_revision = ?1",
+                key = semantic_index_key_sql(),
+            ))?;
+            let mut rows = statement.query(params![model_revision, before_utc_ms])?;
+            while let Some(row) = rows.next()? {
+                let ValueRef::Blob(embedding) = row.get_ref(3)? else {
+                    return Err(StoreError::Corrupt);
+                };
+                let Some(score) = score(embedding) else {
+                    continue;
+                };
+                let chunk_id: i64 = row.get(0)?;
+                let session_id =
+                    super::parse_uuid(row.get_ref(1)?.as_str().map_err(|_| StoreError::Corrupt)?)?;
+                let when_utc_ms: i64 = row.get(2)?;
+                let entry = best
+                    .entry(session_id)
+                    .or_insert((score, chunk_id, when_utc_ms));
+                if score > entry.0 || (score == entry.0 && chunk_id < entry.1) {
+                    *entry = (score, chunk_id, when_utc_ms);
+                }
+            }
+        }
+        if best.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut ranked: Vec<_> = best.into_iter().collect();
+        // The similarity floor decides membership; recency decides the page.
+        if ranked.len() > limit {
+            ranked.select_nth_unstable_by(limit, |(left_id, left), (right_id, right)| {
+                right.2.cmp(&left.2).then_with(|| left_id.cmp(right_id))
+            });
+            ranked.truncate(limit);
+        }
+        let placeholders = (1..=ranked.len())
+            .map(|index| format!("?{index}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let mut statement = snapshot.prepare(&format!(
+            "SELECT c.session_id, m.title, m.created_at_utc_ms, c.text
+               FROM meeting_semantic_chunks c
+               JOIN meeting_sessions m ON m.id = c.session_id
+              WHERE c.chunk_id IN ({placeholders})
+              ORDER BY m.created_at_utc_ms DESC, c.session_id ASC",
         ))?;
-        let rows = statement.query_map(params![model_revision, before_utc_ms], |row| {
-            Ok(SemanticChunkVector {
-                chunk_id: row.get(0)?,
-                session_id: MeetingSessionId::from_uuid(
-                    super::parse_uuid(&row.get::<_, String>(1)?).map_err(super::to_sql_error)?,
-                ),
-                when_utc_ms: row.get(2)?,
-                embedding: row.get(3)?,
-            })
-        })?;
+        let rows = statement.query_map(
+            params_from_iter(ranked.into_iter().map(|(_, (_, chunk_id, _))| chunk_id)),
+            candidate_columns,
+        )?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
@@ -209,38 +237,6 @@ impl MeetingStore {
                 created_at_utc_ms: row.get(2)?,
             })
         })?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
-    }
-
-    /// The meetings behind a set of winning chunks, each snippet being the
-    /// chunk that won rather than the meeting's first words.
-    pub(crate) fn query_meetings_by_chunk(
-        &self,
-        chunk_ids: &[i64],
-    ) -> Result<Vec<MeetingQueryCandidate>, StoreError> {
-        if chunk_ids.is_empty() {
-            return Ok(Vec::new());
-        }
-        let placeholders = (1..=chunk_ids.len())
-            .map(|index| format!("?{index}"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let connection = self.connection()?;
-        let mut statement = connection.prepare(&format!(
-            "SELECT c.session_id, m.title, m.created_at_utc_ms, c.text, 0.0
-               FROM meeting_semantic_chunks c
-               JOIN meeting_sessions m ON m.id = c.session_id
-               JOIN meeting_semantic_index_state index_state ON index_state.session_id = m.id
-              WHERE c.chunk_id IN ({placeholders})
-                AND m.phase != 'deleting'
-                AND index_state.indexed_key = ({key})
-              ORDER BY m.created_at_utc_ms DESC, c.session_id ASC",
-            key = semantic_index_key_sql(),
-        ))?;
-        let rows = statement.query_map(
-            params_from_iter(chunk_ids.iter().map(|chunk_id| *chunk_id)),
-            candidate_columns,
-        )?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
     }
 
@@ -550,7 +546,7 @@ mod tests {
 
     use super::super::workflow_core_tests::{event, inputs, meeting, person, store, transcript};
     use super::*;
-    use crate::managers::history::semantic::encode_vector;
+    use crate::managers::history::semantic::{cosine_similarity, encode_vector};
     use crate::managers::history::{HistoryEntry, HistoryMatchKind};
     use crate::meeting::loop_types::{MeetingLoopId, MeetingLoopKind};
     use crate::meeting::people_types::PersonId;
@@ -1087,7 +1083,13 @@ mod tests {
                 &inputs.key,
                 MODEL_REVISION,
                 NOW,
-                &[(HEADLINE.to_string(), embedding.clone())],
+                &[
+                    (
+                        "Unrelated transcript".to_string(),
+                        encode_vector(&[0.0, 1.0, 0.0]),
+                    ),
+                    (HEADLINE.to_string(), embedding),
+                ],
             )
             .unwrap();
 
@@ -1098,23 +1100,24 @@ mod tests {
                 .is_empty(),
             "the state row is what stops the backfill selecting it on every search"
         );
-        let vectors = store
-            .query_semantic_chunk_vectors(MODEL_REVISION, None)
-            .unwrap();
-        assert_eq!(vectors.len(), 1);
-        assert_eq!(vectors[0].session_id, corpus.session_id);
-        assert_eq!(vectors[0].when_utc_ms, NOW);
-        assert_eq!(vectors[0].embedding, embedding);
+        let score = |blob: &[u8]| cosine_similarity(blob, &[1.0, 0.0, 0.0]);
         assert!(
             store
-                .query_semantic_chunk_vectors("another-model", None)
+                .query_meetings_semantic("another-model", None, 5, score)
                 .unwrap()
                 .is_empty(),
             "vectors from another model are not comparable to this one's query"
         );
+        assert!(
+            store
+                .query_meetings_semantic(MODEL_REVISION, Some(NOW - 1), 5, score)
+                .unwrap()
+                .is_empty(),
+            "matches newer than the cursor are off this page"
+        );
 
         let candidates = store
-            .query_meetings_by_chunk(&[vectors[0].chunk_id])
+            .query_meetings_semantic(MODEL_REVISION, Some(NOW), 5, score)
             .unwrap();
         assert_eq!(candidates.len(), 1);
         assert_eq!(candidates[0].session_id, corpus.session_id);
@@ -1123,5 +1126,95 @@ mod tests {
             candidates[0].snippet, HEADLINE,
             "the chunk that won, not the meeting's first words"
         );
+        assert_eq!(candidates[0].when_utc_ms, NOW);
+    }
+
+    #[test]
+    fn semantic_hydration_uses_the_snapshot_that_was_scored() {
+        let corpus = corpus();
+        let store = &corpus.store;
+        let session = corpus.session_id;
+        let inputs = store.semantic_index_inputs(session).unwrap().unwrap();
+        let index = |text: &str, time| {
+            store
+                .replace_semantic_chunks(
+                    session,
+                    &inputs.key,
+                    MODEL_REVISION,
+                    time,
+                    &[(text.into(), encode_vector(&[1.0]))],
+                )
+                .unwrap();
+        };
+        index("Before the reindex", NOW);
+        let read = store
+            .query_meetings_semantic(MODEL_REVISION, None, 1, |_| {
+                index("After the reindex", NOW + 1);
+                Some(1.0)
+            })
+            .unwrap();
+        assert_eq!(read[0].snippet, "Before the reindex");
+        let current = store
+            .query_meetings_semantic(MODEL_REVISION, None, 1, |_| Some(1.0))
+            .unwrap();
+        assert_eq!(current[0].snippet, "After the reindex");
+    }
+
+    #[test]
+    fn renaming_a_meeting_writes_only_the_title_search_document() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let (_directory, store) = store();
+        let session = meeting(&store, TITLE, NOW);
+        transcript(&store, session, SEGMENT);
+        note(&store, session);
+        assert!(store
+            .query_meetings_lexical("pricing", None, 1)
+            .unwrap()
+            .iter()
+            .any(|row| row.session_id == session));
+        let writes = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&writes);
+        store
+            .connection()
+            .unwrap()
+            .update_hook(Some(move |_, _: &str, table: &str, _| {
+                if table == "meeting_search_documents" {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                }
+            }));
+        let revision: u64 = store
+            .connection()
+            .unwrap()
+            .query_row(
+                "SELECT revision FROM meeting_sessions WHERE id = ?1",
+                params![session.uuid().to_string()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        store
+            .set_title(
+                MeetingOperationId::new(),
+                NOW,
+                session,
+                revision,
+                "Renewal forecast".into(),
+            )
+            .unwrap();
+        assert_eq!(writes.swap(0, Ordering::Relaxed), 1);
+        assert!(store
+            .query_meetings_lexical("pricing", None, 1)
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            store.query_meetings_lexical("renewal", None, 1).unwrap()[0].session_id,
+            session,
+        );
+        assert!(store
+            .query_meetings_lexical("comparison", None, 1)
+            .unwrap()
+            .iter()
+            .any(|row| row.session_id == session));
+        assert_eq!(writes.load(Ordering::Relaxed), 0);
     }
 }

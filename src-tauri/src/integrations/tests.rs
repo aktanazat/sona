@@ -19,6 +19,22 @@ fn connection() -> Connection {
     }
 }
 
+fn eligible_destinations(
+    store: &MeetingStore,
+    session: MeetingSessionId,
+    start: i64,
+) -> Result<BTreeSet<String>, String> {
+    automatic_destinations(
+        store,
+        session,
+        start,
+        !store
+            .calendar_event_found_under_way(session)
+            .map_err(|e| format!("{e:?}"))?,
+        store.connection_rules().map_err(|e| format!("{e:?}"))?,
+    )
+}
+
 #[test]
 fn overlapping_rules_and_repeated_requests_have_one_external_effect() {
     let (_directory, store) = store();
@@ -92,7 +108,7 @@ fn a_failed_delivery_has_a_durable_readable_receipt_and_never_replays_silently()
 }
 
 #[test]
-fn automatic_sends_are_opt_in_future_only_and_disconnect_removes_the_grant() {
+fn automatic_sends_are_opt_in_future_only_and_disconnect_removes_the_grant() -> Result<(), String> {
     let (_directory, store) = store();
     let connection = connection();
     store.save_connection(&connection).unwrap();
@@ -106,29 +122,20 @@ fn automatic_sends_are_opt_in_future_only_and_disconnect_removes_the_grant() {
     };
     store.save_connection_rule(&mut rule).unwrap();
     let granted_at = rule.created_at_utc_ms;
-    assert!(automatic_destinations(&store, session, 100)
-        .unwrap()
-        .is_empty());
-    assert!(automatic_destinations(&store, session, granted_at)
-        .unwrap()
-        .is_empty());
-    assert!(automatic_destinations(&store, session, granted_at + 1)
-        .unwrap()
-        .contains(&connection.id));
+    assert!(eligible_destinations(&store, session, 100)?.is_empty());
+    assert!(eligible_destinations(&store, session, granted_at)?.is_empty());
+    assert!(eligible_destinations(&store, session, granted_at + 1)?.contains(&connection.id));
     rule.enabled = false;
     store.save_connection_rule(&mut rule).unwrap();
-    assert!(automatic_destinations(&store, session, granted_at + 1)
-        .unwrap()
-        .is_empty());
+    assert!(eligible_destinations(&store, session, granted_at + 1)?.is_empty());
     // Seed a historical disabled grant; re-enabling must not export its disabled period.
     seed_connection_grant_time(&store, &rule.id, 300).unwrap();
     rule.enabled = true;
     store.save_connection_rule(&mut rule).unwrap();
-    assert!(automatic_destinations(&store, session, 400)
-        .unwrap()
-        .is_empty());
+    assert!(eligible_destinations(&store, session, 400)?.is_empty());
     store.disconnect_connection(&connection.id).unwrap();
     assert_eq!(store.connection_rules().unwrap(), vec![]);
+    Ok(())
 }
 
 #[test]
@@ -154,7 +161,7 @@ fn credentials_and_targets_fail_closed_before_a_send() {
 }
 
 #[test]
-fn folder_rules_send_old_notes_only_when_explicitly_filed_after_the_grant() {
+fn folder_rules_send_old_notes_only_when_explicitly_filed_after_the_grant() -> Result<(), String> {
     use crate::meeting::folder_types::{
         MeetingFolderCreateRequest, MeetingFolderMembershipRequest,
     };
@@ -208,14 +215,10 @@ fn folder_rules_send_old_notes_only_when_explicitly_filed_after_the_grant() {
     // Freeze committed times around the stored grant instead of waiting for the wall clock.
     seed_folder_filing_time(&store, folder_id, old, rule.created_at_utc_ms - 1).unwrap();
     seed_folder_filing_time(&store, folder_id, newly_filed, rule.created_at_utc_ms).unwrap();
-    assert!(automatic_destinations(&store, old, 50).unwrap().is_empty());
-    assert!(automatic_destinations(&store, newly_filed, 60)
-        .unwrap()
-        .is_empty());
+    assert!(eligible_destinations(&store, old, 50)?.is_empty());
+    assert!(eligible_destinations(&store, newly_filed, 60)?.is_empty());
     seed_folder_filing_time(&store, folder_id, newly_filed, rule.created_at_utc_ms + 1).unwrap();
-    assert!(automatic_destinations(&store, newly_filed, 60)
-        .unwrap()
-        .contains(&connection.id));
+    assert!(eligible_destinations(&store, newly_filed, 60)?.contains(&connection.id));
     store
         .add_meeting_to_folder(
             &MeetingFolderMembershipRequest {
@@ -227,7 +230,8 @@ fn folder_rules_send_old_notes_only_when_explicitly_filed_after_the_grant() {
             300,
         )
         .unwrap();
-    assert!(automatic_destinations(&store, old, 50).unwrap().is_empty());
+    assert!(eligible_destinations(&store, old, 50)?.is_empty());
+    Ok(())
 }
 
 /// Two meetings of one series: one whose start named the event, one that
@@ -262,7 +266,7 @@ fn chosen_and_found(
 }
 
 #[test]
-fn a_series_rule_never_sends_a_meeting_whose_event_was_found_under_way() {
+fn a_series_rule_never_sends_a_meeting_whose_event_was_found_under_way() -> Result<(), String> {
     let (_directory, store) = store();
     let connection = connection();
     store.save_connection(&connection).unwrap();
@@ -278,16 +282,13 @@ fn a_series_rule_never_sends_a_meeting_whose_event_was_found_under_way() {
     let started_after_the_grant = rule.created_at_utc_ms + 1;
 
     assert!(
-        automatic_destinations(&store, chosen, started_after_the_grant)
-            .unwrap()
-            .contains(&connection.id)
+        eligible_destinations(&store, chosen, started_after_the_grant)?.contains(&connection.id)
     );
     assert!(
-        automatic_destinations(&store, found, started_after_the_grant)
-            .unwrap()
-            .is_empty(),
+        eligible_destinations(&store, found, started_after_the_grant)?.is_empty(),
         "nobody chose an event found under way, so its series rule sends nothing"
     );
+    Ok(())
 }
 
 #[test]
@@ -308,12 +309,13 @@ fn an_automatic_send_matches_no_attendee_of_an_event_found_under_way() {
     }
 
     assert_eq!(
-        automatic_notes(&store, chosen).unwrap().attendee_emails,
+        automatic_notes(&store, chosen).unwrap().0.attendee_emails,
         ["stephen@example.com"]
     );
     assert!(
         automatic_notes(&store, found)
             .unwrap()
+            .0
             .attendee_emails
             .is_empty(),
         "an automatic send matches nobody from an event nobody chose"

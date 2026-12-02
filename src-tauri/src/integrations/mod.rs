@@ -9,9 +9,10 @@ mod webhook;
 use crate::meeting::{
     session::MeetingSessionManager,
     store::MeetingStore,
-    types::{MeetingArtifactState, MeetingPhase, MeetingSessionId},
+    types::{MeetingArtifactState, MeetingFolderId, MeetingPhase, MeetingSessionId},
 };
 use crate::secrets::{SecretAccount, SecretManager};
+use std::collections::{btree_map::Entry, BTreeMap, BTreeSet};
 use std::future::Future;
 use std::sync::{Arc, LazyLock};
 use tauri::{AppHandle, Manager, State};
@@ -158,15 +159,15 @@ fn notes(store: &MeetingStore, session_id: MeetingSessionId) -> Result<NotesDocu
 fn automatic_notes(
     store: &MeetingStore,
     session_id: MeetingSessionId,
-) -> Result<NotesDocument, String> {
+) -> Result<(NotesDocument, bool), String> {
     let mut document = notes(store, session_id)?;
-    if store
+    let chosen_event = !store
         .calendar_event_found_under_way(session_id)
-        .map_err(store_error)?
-    {
+        .map_err(store_error)?;
+    if !chosen_event {
         document.attendee_emails.clear();
     }
-    Ok(document)
+    Ok((document, chosen_event))
 }
 
 pub(crate) fn valid_email(value: &str) -> bool {
@@ -203,24 +204,43 @@ pub(crate) async fn send_notes(
     let _guard = operation_gate().lock().await;
     uuid(&request.operation_id)?;
     let connection = selected(store, &request.connection_id)?;
-    let document = match dedup {
-        Some(_) => automatic_notes(store, request.session_id)?,
-        None => notes(store, request.session_id)?,
+    let document = if dedup.is_some() {
+        let (document, chosen_event) = automatic_notes(store, request.session_id)?;
+        let rules = store.connection_rules().map_err(store_error)?;
+        if !automatic_destinations(
+            store,
+            request.session_id,
+            document.started_at_utc_ms,
+            chosen_event,
+            rules.into_iter().filter(|rule| rule.connection_id == connection.id),
+        )?
+        .contains(&connection.id)
+        {
+            return Err("Automatic sending was stopped before this delivery began.".into());
+        }
+        document
+    } else {
+        notes(store, request.session_id)?
     };
-    if dedup.is_some()
-        && !automatic_destinations(store, request.session_id, document.started_at_utc_ms)?
-            .contains(&connection.id)
-    {
-        return Err("Automatic sending was stopped before this delivery began.".into());
-    }
-    let credential = credential(app, &connection).await?;
+    send_document(app, store, &connection, &document, &request.operation_id, dedup).await
+}
+
+async fn send_document(
+    app: &AppHandle,
+    store: &MeetingStore,
+    connection: &Connection,
+    document: &NotesDocument,
+    operation_id: &str,
+    dedup: Option<&str>,
+) -> Result<SendReceipt, String> {
+    let credential = credential(app, connection).await?;
     deliver(
         store,
-        &connection,
+        connection,
         Some(document.session_id.clone()),
-        &request.operation_id,
+        operation_id,
         dedup,
-        || connectors::send(&connection, &credential, &document, &request.operation_id),
+        || connectors::send(connection, &credential, document, operation_id),
     )
     .await
 }
@@ -345,36 +365,52 @@ fn automatic_destinations(
     store: &MeetingStore,
     session_id: MeetingSessionId,
     started_at: i64,
-) -> Result<std::collections::BTreeSet<String>, String> {
-    let rules = store.connection_rules().map_err(store_error)?;
-    let series = store
-        .series_preferences_for_session(session_id)
-        .map_err(store_error)?;
-    // Nobody chose an event found under way at a start by hand, so its
-    // series' rules do not send this meeting.
-    let chosen_event = !store
-        .calendar_event_found_under_way(session_id)
-        .map_err(store_error)?;
-    let folders = store.meeting_folder_ids(session_id).map_err(store_error)?;
-    let mut destinations = std::collections::BTreeSet::new();
+    chosen_event: bool,
+    rules: impl IntoIterator<Item = AutoSendRule>,
+) -> Result<BTreeSet<String>, String> {
+    let mut series_key = None;
+    let mut folder_times = BTreeMap::new();
+    let mut destinations = BTreeSet::new();
     for rule in rules.into_iter().filter(|rule| rule.enabled) {
+        if destinations.contains(&rule.connection_id) {
+            continue;
+        }
         let new_meeting = started_at > rule.created_at_utc_ms;
         let matches = match rule.scope {
             SendScope::All => new_meeting,
             SendScope::Series(key) => {
-                new_meeting && chosen_event && series.series_key.as_deref() == Some(&key)
+                // An event found under way was never chosen at recording start.
+                if !new_meeting || !chosen_event {
+                    continue;
+                }
+                if series_key.is_none() {
+                    series_key = Some(
+                        store
+                            .series_preferences_for_session(session_id)
+                            .map_err(store_error)?
+                            .series_key,
+                    );
+                }
+                series_key.as_ref().and_then(Option::as_deref) == Some(key.as_str())
             }
-            SendScope::Folder(id) => match folders
-                .iter()
-                .find(|folder| folder.uuid().to_string() == id)
-            {
+            SendScope::Folder(id) => {
+                let Ok(folder) = uuid::Uuid::parse_str(&id) else {
+                    continue;
+                };
+                if folder.to_string() != id {
+                    continue;
+                }
+                let filed_at = match folder_times.entry(folder) {
+                    Entry::Occupied(entry) => *entry.get(),
+                    Entry::Vacant(entry) => *entry.insert(
+                        store
+                            .meeting_folder_added_at(session_id, MeetingFolderId::from_uuid(folder))
+                            .map_err(store_error)?,
+                    ),
+                };
                 // Equal timestamps cannot prove that filing happened after consent.
-                Some(folder) => store
-                    .meeting_folder_added_at(session_id, *folder)
-                    .map_err(store_error)?
-                    .is_some_and(|added| added > rule.created_at_utc_ms),
-                None => false,
-            },
+                filed_at.is_some_and(|added| added > rule.created_at_utc_ms)
+            }
         };
         if matches {
             destinations.insert(rule.connection_id);
@@ -389,29 +425,62 @@ pub(crate) fn after_notes_ready(
     session_id: MeetingSessionId,
 ) {
     tauri::async_runtime::spawn(async move {
-        let Ok(document) = notes(&store, session_id) else {
+        let guard = operation_gate().lock().await;
+        let Ok(rules) = store.connection_rules() else {
             return;
         };
-        let Ok(destinations) =
-            automatic_destinations(&store, session_id, document.started_at_utc_ms)
-        else {
+        if !rules.iter().any(|rule| rule.enabled) {
+            return;
+        }
+        let Ok((document, chosen_event)) = automatic_notes(&store, session_id) else {
             return;
         };
+        let Ok(destinations) = automatic_destinations(
+            &store,
+            session_id,
+            document.started_at_utc_ms,
+            chosen_event,
+            rules,
+        ) else {
+            return;
+        };
+        let session = document.session_id.clone();
+        // Discovery and the first dispatch share a gate; later sends must
+        // re-read the document and consent after each provider await.
+        let mut first = Some((guard, document));
         for connection_id in destinations {
-            let dedup = format!("automatic:{}:{connection_id}", document.session_id);
+            let dedup = format!("automatic:{session}:{connection_id}");
             let request = SendNotesRequest {
                 connection_id,
                 session_id,
                 operation_id: uuid::Uuid::new_v4().to_string(),
             };
             // Persist failed prerequisites too, without retrying on later events.
-            if let Err(detail) = send_notes(&app, &store, &request, Some(&dedup)).await {
+            let result = if let Some((_guard, document)) = first.take() {
+                match selected(&store, &request.connection_id) {
+                    Ok(connection) => {
+                        send_document(
+                            &app,
+                            &store,
+                            &connection,
+                            &document,
+                            &request.operation_id,
+                            Some(&dedup),
+                        )
+                        .await
+                    }
+                    Err(error) => Err(error),
+                }
+            } else {
+                send_notes(&app, &store, &request, Some(&dedup)).await
+            };
+            if let Err(detail) = result {
                 if let Ok(connection) = selected(&store, &request.connection_id) {
                     let receipt = SendReceipt {
                         id: request.operation_id,
                         connection_id: connection.id,
                         connection_name: connection.name,
-                        session_id: Some(document.session_id.clone()),
+                        session_id: Some(session.clone()),
                         state: SendState::Failed,
                         detail,
                         created_at_utc_ms: chrono::Utc::now().timestamp_millis(),

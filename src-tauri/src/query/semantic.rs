@@ -34,7 +34,6 @@ use crate::managers::history::HistoryManager;
 use crate::meeting::store::query_plane::MeetingQueryCandidate;
 use crate::meeting::store::{MeetingStore, StoreError};
 use crate::meeting::types::MeetingSessionId;
-use std::collections::HashMap;
 use std::sync::Arc;
 use tauri::{AppHandle, Manager};
 
@@ -155,37 +154,10 @@ pub(crate) fn meeting_matches(
     let Some(vector) = model.encode(query) else {
         return Ok(Vec::new());
     };
-    let rows = store.query_semantic_chunk_vectors(model.revision(), before_utc_ms)?;
-    let mut best: HashMap<MeetingSessionId, (f32, i64, i64)> = HashMap::new();
-    for row in rows {
-        let Some(score) = cosine_similarity(&row.embedding, &vector) else {
-            continue;
-        };
-        if score < SIMILARITY_FLOOR {
-            continue;
-        }
-        let entry = best
-            .entry(row.session_id)
-            .or_insert((score, row.chunk_id, row.when_utc_ms));
-        if score > entry.0 {
-            *entry = (score, row.chunk_id, row.when_utc_ms);
-        }
-    }
-    let mut ranked = best.into_iter().collect::<Vec<_>>();
-    // Recency picks which matches fit on the page, because recency is the page
-    // order; the floor above is what decided they belong on it at all.
-    ranked.sort_by(|(left_id, left), (right_id, right)| {
-        right
-            .2
-            .cmp(&left.2)
-            .then_with(|| left_id.uuid().cmp(&right_id.uuid()))
-    });
-    ranked.truncate(limit);
-    let chunk_ids = ranked
-        .iter()
-        .map(|(_, (_, chunk_id, _))| *chunk_id)
-        .collect::<Vec<_>>();
-    let mut candidates = store.query_meetings_by_chunk(&chunk_ids)?;
+    let mut candidates =
+        store.query_meetings_semantic(model.revision(), before_utc_ms, limit, |embedding| {
+            cosine_similarity(embedding, &vector).filter(|score| *score >= SIMILARITY_FLOOR)
+        })?;
     for candidate in &mut candidates {
         // Bounded by construction: only the chunks that reached the page are
         // split, and a chunk is at most a handful of sentences.
