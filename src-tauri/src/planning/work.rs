@@ -67,6 +67,7 @@ use super::catalog;
 use super::sources;
 use super::store::{self, Refusal};
 use super::types::{Milestone, Project};
+use super::PlanningDomain;
 use crate::managers::history::HistoryManager;
 use crate::meeting::loop_types::MeetingLoopId;
 use crate::meeting::session::MeetingSessionManager;
@@ -80,9 +81,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tauri::{AppHandle, Manager, State};
 use tauri_specta::Event;
-use super::PlanningDomain;
 pub(crate) use types::WorkDomain;
-
 
 fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
@@ -112,7 +111,10 @@ pub(super) struct Effects {
 
 impl Effects {
     fn only(domains: &[WorkDomain]) -> Self {
-        Self { domains: Some(domains.to_vec()), ..Self::default() }
+        Self {
+            domains: Some(domains.to_vec()),
+            ..Self::default()
+        }
     }
 
     fn targets(&mut self, domains: &[WorkDomain]) {
@@ -134,8 +136,12 @@ impl Effects {
         use WorkDomain::*;
         self.touch(&item.id);
         self.targets(&[Board, Counts, Inbox, Details]);
-        if item.cycle.is_some() { self.targets(&[Cycles]); }
-        if item.archived_at_ms.is_some() { self.targets(&[Archive]); }
+        if item.cycle.is_some() {
+            self.targets(&[Cycles]);
+        }
+        if item.archived_at_ms.is_some() {
+            self.targets(&[Archive]);
+        }
         if let Some(project_id) = &item.project_id {
             if !self.projects.contains(project_id) {
                 self.projects.push(project_id.clone());
@@ -146,7 +152,10 @@ impl Effects {
     pub(super) fn changed(&mut self, changed: &Changed) {
         self.item(&changed.before);
         self.item(&changed.after);
-        for parent in [&changed.before.parent_id, &changed.after.parent_id].into_iter().flatten() {
+        for parent in [&changed.before.parent_id, &changed.after.parent_id]
+            .into_iter()
+            .flatten()
+        {
             self.touch(parent);
         }
         if !changed.before.status.is_closed() && changed.after.status.is_closed() {
@@ -193,8 +202,18 @@ fn tell(app: &AppHandle, effects: &Effects) {
     use PlanningDomain::*;
     let domains = effects.domains.as_deref().or_else(|| {
         if !effects.items.is_empty() {
-            Some(&[WorkDomain::Board, WorkDomain::Counts, WorkDomain::Inbox, WorkDomain::Cycles,
-                   WorkDomain::Archive, WorkDomain::Details, WorkDomain::Sessions, WorkDomain::SessionDetails][..])
+            Some(
+                &[
+                    WorkDomain::Board,
+                    WorkDomain::Counts,
+                    WorkDomain::Inbox,
+                    WorkDomain::Cycles,
+                    WorkDomain::Archive,
+                    WorkDomain::Details,
+                    WorkDomain::Sessions,
+                    WorkDomain::SessionDetails,
+                ][..],
+            )
         } else if effects.planning.is_some() || !effects.projects.is_empty() {
             Some(&[][..])
         } else {
@@ -202,15 +221,35 @@ fn tell(app: &AppHandle, effects: &Effects) {
         }
     });
     emit_work_change(app, effects.items.clone(), domains);
-    let planning = effects.planning.as_deref().unwrap_or(if effects.items.is_empty() {
-        &[Projects, Details, Updates, History, Calendar, WorkChoices, Inbox, Trashed, Initiatives, Dependencies, QuietReview]
-    } else {
-        &[Projects, Details, Calendar]
-    });
+    let planning = effects
+        .planning
+        .as_deref()
+        .unwrap_or(if effects.items.is_empty() {
+            &[
+                Projects,
+                Details,
+                Updates,
+                History,
+                Calendar,
+                WorkChoices,
+                Inbox,
+                Trashed,
+                Initiatives,
+                Dependencies,
+                QuietReview,
+            ]
+        } else {
+            &[Projects, Details, Calendar]
+        });
     for project_id in &effects.projects {
         super::changed_in(app, project_id.clone(), planning);
     }
-    if effects.projects.is_empty() && effects.planning.as_ref().is_some_and(|domains| !domains.is_empty()) {
+    if effects.projects.is_empty()
+        && effects
+            .planning
+            .as_ref()
+            .is_some_and(|domains| !domains.is_empty())
+    {
         super::changed_in(app, String::new(), planning);
     }
 }
@@ -227,11 +266,18 @@ pub(super) async fn announce(app: &AppHandle, meetings: &MeetingSessionManager, 
 /// Tells the tracker that project-page work changed these tasks.
 pub(super) fn tasks_changed(app: &AppHandle, ids: Vec<String>) {
     use WorkDomain::*;
-    emit_work_change(app, ids, Some(&[Board, Counts, Inbox, Cycles, Archive, Details]));
+    emit_work_change(
+        app,
+        ids,
+        Some(&[Board, Counts, Inbox, Cycles, Archive, Details]),
+    );
 }
 
 fn emit_work_change(app: &AppHandle, ids: Vec<String>, domains: Option<&[WorkDomain]>) {
-    let event = WorkChanged { ids, domains: domains.map(<[_]>::to_vec) };
+    let event = WorkChanged {
+        ids,
+        domains: domains.map(<[_]>::to_vec),
+    };
     if event.emit(app).is_err() {
         log::warn!("Work change event could not be delivered");
     }
@@ -248,7 +294,16 @@ pub(crate) async fn with_meetings<T: Send>(
     meetings: &MeetingSessionManager,
     work: impl FnOnce(&mut Connection, Option<&Connection>) -> StorageResult<T> + Send,
 ) -> Result<T, String> {
-    let Ok(store) = meetings.store().await else {
+    let store = meetings.store().await.ok();
+    in_meeting_snapshot(history, store.as_deref(), work)
+}
+
+fn in_meeting_snapshot<T>(
+    history: &HistoryManager,
+    store: Option<&MeetingStore>,
+    work: impl FnOnce(&mut Connection, Option<&Connection>) -> StorageResult<T>,
+) -> Result<T, String> {
+    let Some(store) = store else {
         return super::history(history, |conn| work(conn, None));
     };
     let mut failed = None;
@@ -266,6 +321,21 @@ pub(crate) async fn with_meetings<T: Send>(
             super::failure,
         )
     })
+}
+
+async fn read_work<T: Send + 'static>(
+    history: Arc<HistoryManager>,
+    meetings: &MeetingSessionManager,
+    read: impl FnOnce(&Connection, Option<&Connection>) -> StorageResult<T> + Send + 'static,
+) -> Result<T, String> {
+    let store = meetings.store().await.ok();
+    tauri::async_runtime::spawn_blocking(move || {
+        in_meeting_snapshot(&history, store.as_deref(), |history, meetings| {
+            read(history, meetings)
+        })
+    })
+    .await
+    .map_err(|error| super::failure(error.into()))?
 }
 
 /// [`with_meetings`] for work that cannot be done without them.
@@ -925,46 +995,90 @@ fn names_number(token: &str, number: i64) -> bool {
         .is_ok_and(|named| named == number)
 }
 
+pub(crate) struct TaskSearchHit {
+    pub id: String,
+    pub number: i64,
+    pub title: String,
+    pub snippet: String,
+    pub updated_at_ms: i64,
+}
+
 /// The tasks not archived or deleted whose number, title, details or
 /// comments hold every one of `tokens` (lowercase words), each with the
 /// text that held the most of them, the title only when nothing else did.
 pub(crate) fn search(
     conn: &Connection,
     tokens: &[String],
-) -> StorageResult<Vec<(WorkItem, String)>> {
+    hidden: &HashSet<String>,
+) -> StorageResult<Vec<TaskSearchHit>> {
     if tokens.is_empty() {
         return Ok(Vec::new());
     }
-    let said = comments::bodies(conn)?;
+    let mut tasks = conn.prepare(
+        "SELECT id, number, title, details, updated_at_ms FROM planning_tasks
+         WHERE archived_at_ms IS NULL AND trashed_at_ms IS NULL ORDER BY number",
+    )?;
+    let mut comments = conn.prepare(
+        "SELECT t.number, c.body FROM planning_tasks t JOIN planning_task_comments c ON c.task_id = t.id
+         WHERE t.archived_at_ms IS NULL AND t.trashed_at_ms IS NULL AND c.deleted_at_ms IS NULL
+         ORDER BY t.number, c.created_at_ms, c.id"
+    )?;
+    let mut tasks = tasks.query([])?;
+    let mut comments = comments.query([])?;
+    let mut next_comment = comments.next()?;
     let mut found = Vec::new();
-    for item in items::items(conn, false)? {
-        let texts: Vec<&str> = item
-            .details
-            .as_deref()
-            .into_iter()
-            .chain(said.get(&item.id).into_iter().flatten().map(String::as_str))
-            .chain(std::iter::once(item.title.as_str()))
-            .collect();
-        let folded: Vec<String> = texts.iter().map(|text| text.to_lowercase()).collect();
-        let held = |text: &str| {
-            tokens
-                .iter()
-                .filter(|token| text.contains(token.as_str()))
-                .count()
+    let mut matched = vec![false; tokens.len()];
+    while let Some(task) = tasks.next()? {
+        let id = task.get_ref(0)?.as_str()?;
+        let number = task.get(1)?;
+        let visible = !hidden.contains(id);
+        let title = task.get_ref(2)?.as_str()?;
+        for (matched, token) in matched.iter_mut().zip(tokens) {
+            *matched = names_number(token, number);
+        }
+        let mut best: Option<(usize, String)> = None;
+        let mut consider = |text: &str| {
+            let folded = text.to_lowercase();
+            let mut score = 0;
+            for (token, matched) in tokens.iter().zip(&mut matched) {
+                if folded.contains(token) {
+                    *matched = true;
+                    score += 1;
+                }
+            }
+            if best.as_ref().is_none_or(|(previous, _)| score > *previous) {
+                best = Some((score, text.to_owned()));
+            }
         };
-        if !tokens.iter().all(|token| {
-            names_number(token, item.number)
-                || folded.iter().any(|text| text.contains(token.as_str()))
-        }) {
+        if visible {
+            if let Some(details) = task.get_ref(3)?.as_str_or_null()? {
+                consider(details);
+            }
+        }
+        while let Some(comment) = next_comment {
+            if comment.get::<_, i64>(0)? != number {
+                break;
+            }
+            if visible {
+                consider(comment.get_ref(1)?.as_str()?);
+            }
+            next_comment = comments.next()?;
+        }
+        if !visible {
             continue;
         }
-        let best = folded
-            .iter()
-            .enumerate()
-            .max_by_key(|(at, text)| (held(text), std::cmp::Reverse(*at)))
-            .map_or(0, |(at, _)| at);
-        let snippet = texts[best].to_owned();
-        found.push((item, snippet));
+        consider(title);
+        if matched.iter().all(|value| *value) {
+            if let Some((_, snippet)) = best {
+                found.push(TaskSearchHit {
+                    id: id.to_owned(),
+                    number,
+                    title: title.to_owned(),
+                    updated_at_ms: task.get(4)?,
+                    snippet,
+                });
+            }
+        }
     }
     Ok(found)
 }
@@ -1067,7 +1181,7 @@ pub(crate) fn list_resolving<'q>(
         },
         now_ms,
     )?;
-    let mut reader = MeetingReader::new(meetings, user_name);
+    let mut reader = MeetingReader::for_projection(meetings, user_name);
     let mut rows = Vec::new();
     let mut suggestions = BTreeMap::new();
     let open = include_advice.then(|| sync::OpenTitles::of(&all));
@@ -1117,7 +1231,11 @@ pub(crate) fn list_resolving<'q>(
         suggestions,
         proposals,
         conversations_available: meetings.is_some(),
-        cycles: if query.include_cycles == Some(false) { Vec::new() } else { cycles::all(history, now_ms)? },
+        cycles: if query.include_cycles == Some(false) {
+            Vec::new()
+        } else {
+            cycles::all(history, now_ms)?
+        },
         document_proposals,
         auto_applied,
     })
@@ -1139,7 +1257,7 @@ fn detail(
     };
     let projects = project_choices(history)?;
     let context = RowContext::read(history, meetings, &projects)?;
-    let mut reader = MeetingReader::new(meetings, user_name);
+    let mut reader = MeetingReader::for_projection(meetings, user_name);
     let open = sync::OpenTitles::of(&all);
     let suggestions = sync::suggestions(history, &mut reader, &open, &item)?;
     let mut evidence = store::task_evidence(history, &id)?;
@@ -1282,9 +1400,11 @@ pub async fn work_list(
 ) -> Result<WorkList, String> {
     let user_name = meetings.user_name();
     let now = now_ms();
-    with_meetings(&history_state, &meetings, |history, meeting_conn| {
-        list(history, meeting_conn, user_name.as_deref(), &query, now)
-    })
+    read_work(
+        Arc::clone(history_state.inner()),
+        &meetings,
+        move |history, meeting_conn| list(history, meeting_conn, user_name.as_deref(), &query, now),
+    )
     .await
 }
 
@@ -1298,9 +1418,13 @@ pub async fn work_item(
 ) -> Result<WorkItemDetail, String> {
     let root = attachment_root(&app)?;
     let user_name = meetings.user_name();
-    with_meetings(&history_state, &meetings, |history, meeting_conn| {
-        detail(history, meeting_conn, user_name.as_deref(), &root, &id)
-    })
+    read_work(
+        Arc::clone(history_state.inner()),
+        &meetings,
+        move |history, meeting_conn| {
+            detail(history, meeting_conn, user_name.as_deref(), &root, &id)
+        },
+    )
     .await
 }
 
@@ -1615,9 +1739,7 @@ fn comment_change(
                         effects.projects.push(update.project_id);
                     }
                 }
-                WorkCommentSubject::Meeting
-                | WorkCommentSubject::Note
-                => {}
+                WorkCommentSubject::Meeting | WorkCommentSubject::Note => {}
                 WorkCommentSubject::Initiative => effects.targets(&[Comments]),
             }
             if !effects.projects.is_empty() {
@@ -2789,7 +2911,11 @@ pub fn work_label_delete(app: AppHandle, operation_id: String, id: String) -> Re
                 Ok(Done {
                     effects: Effects {
                         items: items::delete_label(tx, &id)?,
-                        planning: Some(vec![PlanningDomain::Projects, PlanningDomain::Details, PlanningDomain::Initiatives]),
+                        planning: Some(vec![
+                            PlanningDomain::Projects,
+                            PlanningDomain::Details,
+                            PlanningDomain::Initiatives,
+                        ]),
                         ..Effects::only(&[WorkDomain::Board, WorkDomain::Details])
                     },
                     value: (),
@@ -2835,8 +2961,15 @@ pub(crate) fn catalog_project_save(
                 Ok(Done {
                     effects: Effects {
                         projects: vec![project.id.clone()],
-                        planning: Some(vec![PlanningDomain::Projects, PlanningDomain::Details, PlanningDomain::History,
-                            PlanningDomain::Calendar, PlanningDomain::WorkChoices, PlanningDomain::Inbox, PlanningDomain::Trashed]),
+                        planning: Some(vec![
+                            PlanningDomain::Projects,
+                            PlanningDomain::Details,
+                            PlanningDomain::History,
+                            PlanningDomain::Calendar,
+                            PlanningDomain::WorkChoices,
+                            PlanningDomain::Inbox,
+                            PlanningDomain::Trashed,
+                        ]),
                         ..Effects::default()
                     },
                     value: project,
@@ -2867,7 +3000,12 @@ pub(crate) fn catalog_milestone_save(
                 Ok(Done {
                     effects: Effects {
                         projects: vec![milestone.project_id.clone()],
-                        planning: Some(vec![PlanningDomain::Projects, PlanningDomain::Details, PlanningDomain::History, PlanningDomain::Calendar]),
+                        planning: Some(vec![
+                            PlanningDomain::Projects,
+                            PlanningDomain::Details,
+                            PlanningDomain::History,
+                            PlanningDomain::Calendar,
+                        ]),
                         ..Effects::default()
                     },
                     value: milestone,
@@ -2897,7 +3035,13 @@ pub(crate) fn catalog_milestone_delete(
                     effects: Effects {
                         items,
                         projects: vec![milestone.project_id],
-                        planning: Some(vec![PlanningDomain::Projects, PlanningDomain::Details, PlanningDomain::History, PlanningDomain::Calendar, PlanningDomain::Comments]),
+                        planning: Some(vec![
+                            PlanningDomain::Projects,
+                            PlanningDomain::Details,
+                            PlanningDomain::History,
+                            PlanningDomain::Calendar,
+                            PlanningDomain::Comments,
+                        ]),
                         ..Effects::only(&[WorkDomain::Board, WorkDomain::Details])
                     },
                     value: (),
@@ -2945,8 +3089,14 @@ pub(crate) fn catalog_status_name_save(
                 Ok(Done {
                     effects: Effects {
                         projects,
-                        planning: Some(vec![PlanningDomain::StatusNames, PlanningDomain::Projects, PlanningDomain::Details,
-                            PlanningDomain::History, PlanningDomain::Calendar, PlanningDomain::WorkChoices]),
+                        planning: Some(vec![
+                            PlanningDomain::StatusNames,
+                            PlanningDomain::Projects,
+                            PlanningDomain::Details,
+                            PlanningDomain::History,
+                            PlanningDomain::Calendar,
+                            PlanningDomain::WorkChoices,
+                        ]),
                         ..Effects::default()
                     },
                     value: saved,
@@ -2995,8 +3145,14 @@ pub(crate) fn catalog_status_appearance_cli_save<T: serde::de::DeserializeOwned 
         app,
         &Effects {
             projects,
-            planning: Some(vec![PlanningDomain::StatusNames, PlanningDomain::Projects, PlanningDomain::Details,
-                PlanningDomain::History, PlanningDomain::Calendar, PlanningDomain::WorkChoices]),
+            planning: Some(vec![
+                PlanningDomain::StatusNames,
+                PlanningDomain::Projects,
+                PlanningDomain::Details,
+                PlanningDomain::History,
+                PlanningDomain::Calendar,
+                PlanningDomain::WorkChoices,
+            ]),
             ..Effects::default()
         },
     );
@@ -3021,8 +3177,14 @@ pub(crate) fn catalog_status_name_delete(
                 Ok(Done {
                     effects: Effects {
                         projects,
-                        planning: Some(vec![PlanningDomain::StatusNames, PlanningDomain::Projects, PlanningDomain::Details,
-                            PlanningDomain::History, PlanningDomain::Calendar, PlanningDomain::WorkChoices]),
+                        planning: Some(vec![
+                            PlanningDomain::StatusNames,
+                            PlanningDomain::Projects,
+                            PlanningDomain::Details,
+                            PlanningDomain::History,
+                            PlanningDomain::Calendar,
+                            PlanningDomain::WorkChoices,
+                        ]),
                         ..Effects::default()
                     },
                     value: (),
@@ -3052,8 +3214,14 @@ pub(crate) fn catalog_milestone_to_project(
                     effects: Effects {
                         items,
                         projects: vec![parent, project.id.clone()],
-                        planning: Some(vec![PlanningDomain::Projects, PlanningDomain::Details, PlanningDomain::History,
-                            PlanningDomain::Calendar, PlanningDomain::WorkChoices, PlanningDomain::Comments]),
+                        planning: Some(vec![
+                            PlanningDomain::Projects,
+                            PlanningDomain::Details,
+                            PlanningDomain::History,
+                            PlanningDomain::Calendar,
+                            PlanningDomain::WorkChoices,
+                            PlanningDomain::Comments,
+                        ]),
                         ..Effects::only(&[WorkDomain::Details])
                     },
                     value: project,
@@ -3146,8 +3314,13 @@ pub(crate) fn catalog_person_repoint(
                 Ok(Done {
                     effects: Effects {
                         items,
-                        planning: Some(vec![PlanningDomain::Projects, PlanningDomain::Details,
-                            PlanningDomain::Initiatives, PlanningDomain::History, PlanningDomain::Calendar]),
+                        planning: Some(vec![
+                            PlanningDomain::Projects,
+                            PlanningDomain::Details,
+                            PlanningDomain::Initiatives,
+                            PlanningDomain::History,
+                            PlanningDomain::Calendar,
+                        ]),
                         ..Effects::only(&[WorkDomain::Board, WorkDomain::Details])
                     },
                     value: (),
@@ -3289,7 +3462,12 @@ pub fn work_view_delete(app: AppHandle, operation_id: String, id: String) -> Res
             items::delete_view(tx, &id)?;
             Ok(Done {
                 value: (),
-                effects: Effects::only(&[WorkDomain::Views, WorkDomain::Favorites, WorkDomain::Follows, WorkDomain::Inbox]),
+                effects: Effects::only(&[
+                    WorkDomain::Views,
+                    WorkDomain::Favorites,
+                    WorkDomain::Follows,
+                    WorkDomain::Inbox,
+                ]),
             })
         })
     })
@@ -3299,20 +3477,7 @@ pub fn work_view_delete(app: AppHandle, operation_id: String, id: String) -> Res
 #[specta::specta]
 pub fn work_counts(history_state: State<'_, Arc<HistoryManager>>) -> Result<WorkCounts, String> {
     super::history(&history_state, |history| {
-        let items = items::items(history, false)?;
-        let follow_ups = FollowUps::read(history)?;
-        let doers = agents::doers(history)?;
-        let moments = items
-            .iter()
-            .map(|item| follow_ups.at(item))
-            .collect::<StorageResult<Vec<_>>>()?;
-        items::counts(
-            items
-                .iter()
-                .zip(moments)
-                .map(|(item, at)| (item, at, doers.contains_key(&item.id))),
-            now_ms(),
-        )
+        items::sidebar_counts(history, now_ms())
     })
 }
 

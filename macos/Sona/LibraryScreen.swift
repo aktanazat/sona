@@ -943,6 +943,10 @@ private struct ReceiptCard: View {
                 ("first-sample", "Start to first sample", timing.startToFirstSampleMs),
                 ("first-partial", "Start to first live partial", timing.startToFirstPartialMs),
                 ("recognition", "Stop to final recognition", timing.stopToFinalRecognitionMs),
+                ("engine-wait", "Waiting for local engine", timing.engineWaitMs),
+                ("model-load", "Loading local model", timing.modelLoadMs),
+                ("local-decode", "Local batch recognition", timing.localDecodeMs),
+                ("recording-write", "Writing and verifying recording", timing.recordingWriteAndVerifyMs),
                 ("cleanup", "Cleanup attempt", timing.cleanupAttemptMs),
             ] {
                 if let duration {

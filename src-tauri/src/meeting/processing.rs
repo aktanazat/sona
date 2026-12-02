@@ -62,6 +62,7 @@ use super::voice_identity::{
 };
 use super::words::{commits, normalized_words, says_words, title_or_quote};
 use super::workflow_engine::{known_vocabulary, record_meeting_finalized};
+use complete_reading::source_scope::ReadingSources;
 use crate::audio_toolkit::vad::{self, VoiceActivityDetector};
 use crate::managers::transcription::TranscriptionManager;
 use crate::modes::AsrPlan;
@@ -3232,9 +3233,11 @@ impl MeetingProcessingService {
             .speaker_display_names(session_id)
             .map_err(RunFailure::from)?;
         let speakers = turn_speakers(&segments, &speaker_names);
+        let mut sources = ReadingSources::new(&evidence.transcript);
         let mut content = match complete_reading::notes(
             generator.as_ref(),
             &evidence,
+            &sources,
             &speakers,
             &system_prompt,
             checkpoint,
@@ -3275,6 +3278,7 @@ impl MeetingProcessingService {
                 }
             }
         };
+        sources.release_notes_words();
         // The ledger is a second reading of the same evidence, asked for
         // separately: it has its own prompt and its own output budget, and a
         // ledger the model cannot produce leaves the notes above intact rather
@@ -3290,9 +3294,11 @@ impl MeetingProcessingService {
             Some(stop) if refuses_structured_reading(stop) => {
                 content.ledger_failure = Some(stop);
             }
-            _ => match generate_ledger(
+            _ => match generate_ledger_with_sources(
                 generator.as_ref(),
                 &evidence,
+                &sources,
+                &speakers,
                 &segments,
                 &speaker_names,
                 session_id,
@@ -6535,22 +6541,22 @@ impl ReplyRule {
 
 fn validate_artifact_output(
     output: &RawArtifactOutput,
-    evidence: &[MeetingEvidence],
+    sources: &ReadingSources<'_>,
     speakers: &HashMap<String, &str>,
     template: &NotesTemplate,
 ) -> Result<GeneratedMeetingArtifacts, Rejection> {
-    let (summary, summary_trace) = validate_summary_lines(&output.summary, evidence)?;
+    let (summary, summary_trace) = validate_summary_lines(&output.summary, sources)?;
     let mut outline = output
         .outline
         .iter()
         .take(32)
         .map(|topic| {
             Ok(MeetingOutlineTopic {
-                title: validate_cited_text(&topic.title, evidence, "outline.title")?,
+                title: validate_cited_text(&topic.title, sources, "outline.title")?,
                 detail: topic
                     .detail
                     .as_ref()
-                    .map(|detail| validate_cited_text(detail, evidence, "outline.detail"))
+                    .map(|detail| validate_cited_text(detail, sources, "outline.detail"))
                     .transpose()?,
             })
         })
@@ -6571,7 +6577,7 @@ fn validate_artifact_output(
         items
             .iter()
             .take(64)
-            .map(|item| validate_cited_text(item, evidence, field))
+            .map(|item| validate_cited_text(item, sources, field))
             .collect::<Result<Vec<_>, Rejection>>()
     };
     let decisions = cited_list(&output.decisions, "decisions")?;
@@ -6582,21 +6588,21 @@ fn validate_artifact_output(
         .map(|item| {
             let citations = &item.text.citations;
             Ok(MeetingActionItem {
-                text: validate_cited_text(&item.text, evidence, "action_items.text")?,
+                text: validate_cited_text(&item.text, sources, "action_items.text")?,
                 owner_text: bounded_generated_text(
                     item.owner_text.as_deref(),
                     "action_items.owner_text",
                 )?
                 .filter(|owner| {
-                    cited_words_say(citations, evidence, owner)
-                        || commits_in_first_person(citations, evidence, speakers, owner)
+                    cited_words_say(citations, sources, owner)
+                        || commits_in_first_person(citations, sources, speakers, owner)
                 }),
                 owner_edited: false,
                 due_text: bounded_generated_text(
                     item.due_text.as_deref(),
                     "action_items.due_text",
                 )?
-                .filter(|due| cited_words_say(citations, evidence, due)),
+                .filter(|due| cited_words_say(citations, sources, due)),
             })
         })
         .collect::<Result<Vec<_>, Rejection>>()?;
@@ -6608,7 +6614,7 @@ fn validate_artifact_output(
         action_items,
         key_questions: cited_list(&output.key_questions, "key_questions")?,
         risks: cited_list(&output.risks, "risks")?,
-        follow_up_draft: validate_cited_text(&output.follow_up_draft, evidence, "follow_up_draft")?,
+        follow_up_draft: validate_cited_text(&output.follow_up_draft, sources, "follow_up_draft")?,
         // Filled in by a second, separately budgeted pass over the same
         // evidence; see `generate_ledger`.
         ledger: None,
@@ -6623,12 +6629,13 @@ fn validate_artifact_output(
 
 fn validate_cited_text(
     value: &RawCitedText,
-    evidence: &[MeetingEvidence],
+    sources: &ReadingSources<'_>,
     field: &'static str,
 ) -> Result<CitedArtifactText, Rejection> {
     let text = required_generated_text(&value.text, field)?;
-    let index =
-        transcript_citation_index(evidence).map_err(|()| ReplyRule::UnknownCitation.on(field))?;
+    let index = sources
+        .citations()
+        .map_err(|()| ReplyRule::UnknownCitation.on(field))?;
     let mut citations = Vec::new();
     for citation_id in &value.citations {
         let citation = index
@@ -6657,12 +6664,12 @@ const MIN_PASTED_LINE_WORDS: usize = 6;
 /// otherwise the earliest citation is its anchor. The block keeps every citation.
 fn validate_summary_lines(
     lines: &[RawCitedText],
-    evidence: &[MeetingEvidence],
+    sources: &ReadingSources<'_>,
 ) -> Result<(CitedArtifactText, Vec<SummaryLineTrace>), Rejection> {
     if lines.is_empty() || lines.len() > MAX_SUMMARY_LINES {
         return Err(ReplyRule::Count.on("summary"));
     }
-    let keeps = keeps_summary_line(evidence);
+    let keeps = keeps_summary_line(sources);
     let lines: Vec<&RawCitedText> = lines.iter().filter(|&line| keeps(line)).collect();
     if lines.is_empty() {
         return Err(ReplyRule::Count.on("summary"));
@@ -6671,7 +6678,7 @@ fn validate_summary_lines(
     let mut citations: Vec<ArtifactCitation> = Vec::new();
     let mut trace = Vec::with_capacity(lines.len());
     for (ordinal, raw) in lines.into_iter().enumerate() {
-        let line = validate_cited_text(raw, evidence, "summary")?;
+        let line = validate_cited_text(raw, sources, "summary")?;
         let matching_date = (line.citations.len() > 1)
             .then(|| complete_reading::dated_decision(&line.text))
             .flatten()
@@ -6680,12 +6687,18 @@ fn validate_summary_lines(
                 raw.citations
                     .iter()
                     .filter_map(|id| {
-                        let source = evidence.iter().find(|source| source.citation.entity_id == *id)?;
-                        if !says_words(&normalized_words(&source.text), date) {
+                        let (position, _) = sources
+                            .evidence
+                            .iter()
+                            .enumerate()
+                            .find(|(_, source)| source.citation.entity_id == *id)?;
+                        if !says_words(&sources.words()[position], date) {
                             return None;
                         }
-                        let id = TranscriptSegmentId::from_uuid(uuid::Uuid::parse_str(id).ok()?);
-                        line.citations.iter().find(|citation| citation.segment_id == id)
+                        let segment_id = sources.citations().ok()?.get(id.as_str())?.segment_id;
+                        line.citations
+                            .iter()
+                            .find(|citation| citation.segment_id == segment_id)
                     })
                     .min_by_key(|citation| citation.start_offset_ns)
             });
@@ -6724,19 +6737,16 @@ fn validate_summary_lines(
 
 /// Whether a summary line says something of its own: a line that pastes in
 /// a stretch of the transcript or spills a field of the reply is no summary.
-fn keeps_summary_line(evidence: &[MeetingEvidence]) -> impl Fn(&RawCitedText) -> bool {
-    let said: Vec<Vec<String>> = evidence
-        .iter()
-        .map(|line| normalized_words(&line.text))
-        .filter(|words| words.len() >= MIN_PASTED_LINE_WORDS)
-        .collect();
-    move |line| !spills_a_field(&line.text) && !pastes_lines(&normalized_words(&line.text), &said)
+fn keeps_summary_line<'a>(sources: &'a ReadingSources<'_>) -> impl Fn(&RawCitedText) -> bool + 'a {
+    let said = sources.words();
+    move |line| !spills_a_field(&line.text) && !pastes_lines(&normalized_words(&line.text), said)
 }
 
 /// Whether `words` hold two or more separate transcript lines whole.
 fn pastes_lines(words: &[String], said: &[Vec<String>]) -> bool {
     let mut spans: Vec<(usize, usize)> = said
         .iter()
+        .filter(|line| line.len() >= MIN_PASTED_LINE_WORDS)
         .filter_map(|line| {
             words
                 .windows(line.len())
@@ -6764,38 +6774,6 @@ fn spills_a_field(text: &str) -> bool {
         .filter(|(label, _)| label.split_whitespace().count() <= 3)
         .map_or(text, |(_, value)| value);
     value.trim_start().starts_with(['[', '{'])
-}
-
-/// Every transcript segment the model was shown, keyed by the uuid it was
-/// shown under. The one place a generated citation is resolved: a citation
-/// that is not in here names a segment that was never in evidence.
-fn transcript_citation_index(
-    evidence: &[MeetingEvidence],
-) -> Result<BTreeMap<&str, ArtifactCitation>, ()> {
-    let mut index = BTreeMap::new();
-    for evidence in evidence {
-        let MeetingCitation {
-            kind: CitationKind::Transcript,
-            entity_id,
-            start_offset_ns: Some(start_offset_ns),
-            end_offset_ns: Some(end_offset_ns),
-            ..
-        } = &evidence.citation
-        else {
-            continue;
-        };
-        let segment_id =
-            TranscriptSegmentId::from_uuid(uuid::Uuid::parse_str(entity_id).map_err(|_| ())?);
-        index.insert(
-            entity_id.as_str(),
-            ArtifactCitation {
-                segment_id,
-                start_offset_ns: *start_offset_ns,
-                end_offset_ns: *end_offset_ns,
-            },
-        );
-    }
-    Ok(index)
 }
 
 #[derive(Deserialize, serde::Serialize, schemars::JsonSchema)]
@@ -7046,9 +7024,27 @@ const fn refuses_structured_reading(cause: EngineFailureCause) -> bool {
 /// check accepted. The error names the part that produced nothing usable —
 /// the pack, the engine, or the reply — and the generated notes it was asked
 /// for alongside are unaffected either way.
+#[cfg(test)]
 pub(crate) fn generate_ledger(
     generator: &dyn MeetingTextGenerator,
     evidence: &ArtifactEvidence,
+    segments: &[AnalyticsSegment],
+    speaker_names: &HashMap<SpeakerId, String>,
+    session_id: MeetingSessionId,
+    checkpoint: impl Fn() -> Result<(), RunFailure>,
+) -> Result<MeetingLedger, EngineFailureCause> {
+    let sources = ReadingSources::new(&evidence.transcript);
+    let speakers = turn_speakers(segments, speaker_names);
+    generate_ledger_with_sources(
+        generator, evidence, &sources, &speakers, segments, speaker_names, session_id, checkpoint,
+    )
+}
+
+fn generate_ledger_with_sources(
+    generator: &dyn MeetingTextGenerator,
+    evidence: &ArtifactEvidence,
+    sources: &ReadingSources<'_>,
+    turn_speakers: &HashMap<String, &str>,
     segments: &[AnalyticsSegment],
     speaker_names: &HashMap<SpeakerId, String>,
     session_id: MeetingSessionId,
@@ -7059,9 +7055,8 @@ pub(crate) fn generate_ledger(
         .iter()
         .map(|segment| (segment.segment_id, segment.speaker_id))
         .collect();
-    let turn_speakers = turn_speakers(segments, speaker_names);
     let mut ledger =
-        complete_reading::ledger(generator, evidence, &turn_speakers, &haystack, checkpoint)
+        complete_reading::ledger(generator, evidence, sources, turn_speakers, &haystack, checkpoint)
             .map_err(reading_error_cause)?;
     let lines = segments
         .iter()
@@ -7132,7 +7127,6 @@ fn reading_error_cause(error: complete_reading::ReadingError) -> EngineFailureCa
 
 fn read_ledger_pack(
     generator: &dyn MeetingTextGenerator,
-    evidence: &ArtifactEvidence,
     haystack: &str,
     prompt: &str,
     input: &str,
@@ -7155,7 +7149,7 @@ fn read_ledger_pack(
             let mut raw: RawLedgerOutput =
                 first_json_value(&output).map_err(|()| EngineFailureCause::ReplyNotStructured)?;
             scope.restore_ledger(&mut raw)?;
-            let ledger = validate_ledger_output(&raw, &evidence.transcript)?;
+            let ledger = validate_ledger_sources(&raw, scope.sources)?;
             let written = ledger.threads.len();
             Ok((ledger, written))
         };
@@ -7201,11 +7195,19 @@ fn kept_rows(ledger: &MeetingLedger) -> (usize, usize, usize) {
     )
 }
 
+#[cfg(test)]
 pub(crate) fn validate_ledger_output(
     output: &RawLedgerOutput,
     evidence: &[MeetingEvidence],
 ) -> Result<MeetingLedger, Rejection> {
-    let index = transcript_citation_index(evidence)
+    validate_ledger_sources(output, &ReadingSources::new(evidence))
+}
+
+fn validate_ledger_sources(
+    output: &RawLedgerOutput,
+    sources: &ReadingSources<'_>,
+) -> Result<MeetingLedger, Rejection> {
+    let index = sources.citations()
         .map_err(|()| ReplyRule::UnknownCitation.on("transcript"))?;
     let mut threads = output
         .threads
@@ -7216,7 +7218,7 @@ pub(crate) fn validate_ledger_output(
                 topic: required_generated_text(&thread.topic, "threads.topic")?,
                 state: ledger_state(&thread.state)?,
                 substantive: thread.substantive,
-                receipt: validate_receipt(&thread.receipt, &index, "threads.receipt")?,
+                receipt: validate_receipt(&thread.receipt, index, "threads.receipt")?,
                 owner: bounded_generated_text(thread.owner.as_deref(), "threads.owner")?,
             })
         })
@@ -7233,7 +7235,7 @@ pub(crate) fn validate_ledger_output(
             .iter()
             .take(MAX_LEDGER_ROWS)
             .map(|item| {
-                let citations = resolve_citations(&item.citations, &index, "open_loops")?;
+                let citations = resolve_citations(&item.citations, index, "open_loops")?;
                 Ok(LedgerOpenLoop {
                     question: required_generated_text(&item.question, "open_loops.question")?,
                     instead: required_generated_text(&item.instead, "open_loops.instead")?,
@@ -7251,7 +7253,7 @@ pub(crate) fn validate_ledger_output(
                     who: required_generated_text(&item.who, "commitments.who")?,
                     what: required_generated_text(&item.what, "commitments.what")?,
                     firmness: ledger_firmness(&item.firmness)?,
-                    receipt: validate_receipt(&item.receipt, &index, "commitments.receipt")?,
+                    receipt: validate_receipt(&item.receipt, index, "commitments.receipt")?,
                 }))
             })
             .collect::<Result<Vec<_>, Rejection>>()?
@@ -7263,7 +7265,7 @@ pub(crate) fn validate_ledger_output(
             .iter()
             .take(MAX_LEDGER_ROWS)
             .map(|item| {
-                let citations = resolve_citations(&item.citations, &index, "stances")?;
+                let citations = resolve_citations(&item.citations, index, "stances")?;
                 Ok(LedgerStance {
                     from: required_generated_text(&item.from, "stances.from")?,
                     to: bounded_generated_text(item.to.as_deref(), "stances.to")?,
@@ -7391,12 +7393,14 @@ fn bounded_generated_text(
 /// Whether one of the cited segments says `phrase` as whole words. An owner
 /// or a deadline the cited words never say is the model's guess, not the
 /// meeting's, so it is left off the action rather than shown as fact.
-fn cited_words_say(citations: &[String], evidence: &[MeetingEvidence], phrase: &str) -> bool {
+fn cited_words_say(citations: &[String], sources: &ReadingSources<'_>, phrase: &str) -> bool {
     let phrase = normalized_words(phrase);
-    evidence
+    sources
+        .evidence
         .iter()
-        .filter(|evidence| citations.contains(&evidence.citation.entity_id))
-        .any(|evidence| says_words(&normalized_words(&evidence.text), &phrase))
+        .zip(sources.words())
+        .filter(|(item, _)| citations.contains(&item.citation.entity_id))
+        .any(|(_, words)| says_words(words, &phrase))
 }
 
 /// Whether one of the cited segments is `owner` committing in the first
@@ -7407,22 +7411,22 @@ fn cited_words_say(citations: &[String], evidence: &[MeetingEvidence], phrase: &
 /// "Unknown speaker" is everyone on a call nobody told apart.
 fn commits_in_first_person(
     citations: &[String],
-    evidence: &[MeetingEvidence],
+    sources: &ReadingSources<'_>,
     speakers: &HashMap<String, &str>,
     owner: &str,
 ) -> bool {
     let owner = normalized_words(owner);
-    evidence
-        .iter()
-        .filter(|line| citations.contains(&line.citation.entity_id))
-        .filter(|line| {
+    sources.evidence.iter()
+        .zip(sources.words())
+        .filter(|(line, _)| citations.contains(&line.citation.entity_id))
+        .filter(|(line, _)| {
             speakers
                 .get(&line.citation.entity_id)
                 .is_some_and(|speaker| {
                     *speaker != "Unknown speaker" && says_words(&normalized_words(speaker), &owner)
                 })
         })
-        .any(|line| commits(&normalized_words(&line.text)))
+        .any(|(_, words)| commits(words))
 }
 
 /// Whether `text` only restates `earlier`: they cite a line in common,
@@ -7546,6 +7550,15 @@ pub(crate) mod tests {
     use std::thread;
 
     const SECOND_NS: u64 = 1_000_000_000;
+
+    fn validate_artifact_output(
+        output: &RawArtifactOutput,
+        evidence: &[MeetingEvidence],
+        speakers: &HashMap<String, &str>,
+        template: &NotesTemplate,
+    ) -> Result<GeneratedMeetingArtifacts, Rejection> {
+        super::validate_artifact_output(output, &ReadingSources::new(evidence), speakers, template)
+    }
 
     #[test]
     fn live_transcript_replay_copies_only_new_turns_and_resyncs_all_in_time_order() {
@@ -8556,7 +8569,7 @@ pub(crate) mod tests {
             text: "Invented source".to_string(),
             citations: vec![TranscriptSegmentId::new().uuid().to_string()],
         };
-        assert!(validate_cited_text(&raw, &evidence, "decisions").is_err());
+        assert!(validate_cited_text(&raw, &ReadingSources::new(&evidence), "decisions").is_err());
     }
 
     /// Evidence for `count` segments, each one second long and a minute apart,
@@ -8601,7 +8614,8 @@ pub(crate) mod tests {
             },
         ];
 
-        let (summary, trace) = validate_summary_lines(&lines, &evidence).expect("traced summary");
+        let (summary, trace) =
+            validate_summary_lines(&lines, &ReadingSources::new(&evidence)).expect("traced summary");
 
         assert_eq!(
             summary.text,
@@ -8633,7 +8647,8 @@ pub(crate) mod tests {
             },
         ];
 
-        let (summary, trace) = validate_summary_lines(&lines, &evidence).expect("traced summary");
+        let (summary, trace) =
+            validate_summary_lines(&lines, &ReadingSources::new(&evidence)).expect("traced summary");
 
         let text_lines: Vec<&str> = summary.text.lines().collect();
         assert_eq!(
@@ -8662,9 +8677,10 @@ pub(crate) mod tests {
             })
             .collect();
 
-        assert!(validate_summary_lines(&[], &evidence).is_err());
-        assert!(validate_summary_lines(&[uncited], &evidence).is_err());
-        assert!(validate_summary_lines(&too_many, &evidence).is_err());
+        let sources = ReadingSources::new(&evidence);
+        assert!(validate_summary_lines(&[], &sources).is_err());
+        assert!(validate_summary_lines(&[uncited], &sources).is_err());
+        assert!(validate_summary_lines(&too_many, &sources).is_err());
     }
 
     /// A line that pastes in a stretch of the transcript, or a field of the
@@ -8697,7 +8713,8 @@ pub(crate) mod tests {
             cited("The revised timeline goes to the city council by Friday.", &[1]),
         ];
 
-        let (summary, trace) = validate_summary_lines(&lines, &evidence).expect("traced summary");
+        let sources = ReadingSources::new(&evidence);
+        let (summary, trace) = validate_summary_lines(&lines, &sources).expect("traced summary");
 
         assert_eq!(
             summary.text,
@@ -8708,7 +8725,7 @@ pub(crate) mod tests {
             .map(|entry| (entry.line, entry.anchor.segment_id))
             .collect();
         assert_eq!(anchors, [(0, segment_ids[2]), (1, segment_ids[1])]);
-        assert!(validate_summary_lines(&[pasted(), spilled()], &evidence).is_err());
+        assert!(validate_summary_lines(&[pasted(), spilled()], &sources).is_err());
     }
 
     fn live_line(session_id: MeetingSessionId, minute: u64, text: &str) -> MeetingEvidence {
@@ -9049,7 +9066,8 @@ pub(crate) mod tests {
             citations: ids.iter().map(|id| id.uuid().to_string()).collect(),
         }];
 
-        let (summary, trace) = validate_summary_lines(&lines, &evidence).expect("summary");
+        let (summary, trace) =
+            validate_summary_lines(&lines, &ReadingSources::new(&evidence)).expect("summary");
 
         assert_eq!(trace[0].anchor.segment_id, ids[1]);
         assert_eq!(summary.citations.len(), 2);
@@ -9098,7 +9116,8 @@ pub(crate) mod tests {
             generator.answer = Ok(answer.to_string());
 
             let notes = complete_reading::notes(
-                &generator, &evidence, &HashMap::new(), "notes", || Ok(())
+                &generator, &evidence, &ReadingSources::new(&evidence.transcript),
+                &HashMap::new(), "notes", || Ok(())
             ).expect("notes");
 
             let lines: Vec<_> = notes.summary.text.lines().collect();
@@ -9562,6 +9581,7 @@ pub(crate) mod tests {
         let input = complete_reading::notes(
             &generator,
             &evidence,
+            &ReadingSources::new(&evidence.transcript),
             &HashMap::new(),
             &artifact_system_prompt(&evidence.template, false, MeetingNotesLanguage::default()),
             || Ok(()),
@@ -9681,9 +9701,15 @@ pub(crate) mod tests {
         assert_eq!(generator.models(), Err(LocalEndpointError::InvalidResponse));
         let prompt =
             artifact_system_prompt(&evidence.template, false, MeetingNotesLanguage::default());
-        let notes =
-            complete_reading::notes(&generator, &evidence, &HashMap::new(), &prompt, || Ok(()))
-                .expect("configured complete reading");
+        let notes = complete_reading::notes(
+            &generator,
+            &evidence,
+            &ReadingSources::new(&evidence.transcript),
+            &HashMap::new(),
+            &prompt,
+            || Ok(()),
+        )
+        .expect("configured complete reading");
         assert_eq!(notes.summary.text, GENERATION_FIXTURE_TRANSCRIPT);
         server.handle.join().expect("override fixture");
         let requests: Vec<_> = server.requests.try_iter().collect();

@@ -85,18 +85,29 @@ impl FollowUps {
         {
             return Ok(None);
         }
-        let nudged = self.nudged.get(&item.id).copied();
-        let morning = item.due_at_ms.map(morning_of).transpose()?;
-        let at = match (morning, nudged) {
-            (Some(morning), Some(nudged)) if morning > nudged => morning,
-            (Some(morning), None) => morning,
-            (_, Some(nudged)) => nudged + FOLLOW_UP_AFTER_MS,
-            (None, None) => item.status_changed_at_ms + FOLLOW_UP_AFTER_MS,
-        };
+        let at = follow_up_moment(
+            item.due_at_ms,
+            self.nudged.get(&item.id).copied(),
+            item.status_changed_at_ms,
+        )?;
         Ok(Some(
             item.snoozed_until_ms.map_or(at, |until| at.max(until)),
         ))
     }
+}
+
+pub(super) fn follow_up_moment(
+    due_at_ms: Option<i64>,
+    nudged_at_ms: Option<i64>,
+    status_changed_at_ms: i64,
+) -> Result<i64> {
+    let morning = due_at_ms.map(morning_of).transpose()?;
+    Ok(match (morning, nudged_at_ms) {
+        (Some(morning), Some(nudged)) if morning > nudged => morning,
+        (Some(morning), None) => morning,
+        (_, Some(nudged)) => nudged + FOLLOW_UP_AFTER_MS,
+        (None, None) => status_changed_at_ms + FOLLOW_UP_AFTER_MS,
+    })
 }
 
 /// Nine in the morning of the local day `at_ms` falls on, or `at_ms`

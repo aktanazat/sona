@@ -42,10 +42,10 @@ pub struct AudioVisualiser {
     window: Vec<f32>,
     bucket_ranges: Vec<(usize, usize)>,
     fft_input: Vec<Complex32>,
-    noise_floor: Vec<f32>,
+    fft_scratch: Vec<Complex32>,
+    buckets: Vec<f32>,
     buffer: Vec<f32>,
     window_size: usize,
-    buckets: usize,
 }
 
 impl AudioVisualiser {
@@ -101,21 +101,22 @@ impl AudioVisualiser {
             bucket_ranges.push((start_bin, end_bin));
         }
 
+        let fft_scratch = vec![Complex32::new(0.0, 0.0); fft.get_inplace_scratch_len()];
         Self {
             fft,
             window,
             bucket_ranges,
             fft_input: vec![Complex32::new(0.0, 0.0); window_size],
-            noise_floor: vec![-40.0; buckets], // Initialize to reasonable noise floor
-            buffer: Vec::with_capacity(window_size * 2),
+            fft_scratch,
+            buckets: vec![0.0; buckets],
+            buffer: Vec::with_capacity(window_size),
             window_size,
-            buckets,
         }
     }
 
-    pub fn feed(&mut self, samples: &[f32]) -> Option<Vec<f32>> {
-        // Add new samples to buffer
-        self.buffer.extend_from_slice(samples);
+    pub(crate) fn feed(&mut self, samples: &[f32]) -> Option<&[f32]> {
+        let needed = self.window_size - self.buffer.len();
+        self.buffer.extend_from_slice(&samples[..needed.min(samples.len())]);
 
         // Only process if we have enough samples
         if self.buffer.len() < self.window_size {
@@ -135,10 +136,12 @@ impl AudioVisualiser {
         }
 
         // Perform FFT
-        self.fft.process(&mut self.fft_input);
+        self.fft
+            .process_with_scratch(&mut self.fft_input, &mut self.fft_scratch);
 
         // Compute power spectrum and bucket levels
-        let mut buckets = vec![0.0; self.buckets];
+        let buckets = &mut self.buckets;
+        buckets.fill(0.0);
 
         for (bucket_idx, &(start_bin, end_bin)) in self.bucket_ranges.iter().enumerate() {
             if start_bin >= end_bin || end_bin > self.fft_input.len() / 2 {
@@ -161,13 +164,6 @@ impl AudioVisualiser {
                 -80.0 // Very low floor for zero power
             };
 
-            // Only update noise floor when signal is quiet (below current floor + 10dB)
-            if db < self.noise_floor[bucket_idx] + 10.0 {
-                const NOISE_ALPHA: f32 = 0.001; // Very slow adaptation
-                self.noise_floor[bucket_idx] =
-                    NOISE_ALPHA * db + (1.0 - NOISE_ALPHA) * self.noise_floor[bucket_idx];
-            }
-
             // Map configurable dB range to 0-1 with gain and curve shaping
             let normalized = ((db - DB_MIN) / (DB_MAX - DB_MIN)).clamp(0.0, 1.0);
             buckets[bucket_idx] = (normalized * GAIN).powf(CURVE_POWER).clamp(0.0, 1.0);
@@ -184,10 +180,8 @@ impl AudioVisualiser {
         Some(buckets)
     }
 
-    pub fn reset(&mut self) {
+    pub(crate) fn reset(&mut self) {
         self.buffer.clear();
-        // Reset noise floor to initial values
-        self.noise_floor.fill(-40.0);
     }
 }
 

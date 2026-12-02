@@ -697,7 +697,8 @@ fn notes_probe() {
         .map(|settings| settings.meeting_notes_language)
         .unwrap_or_default();
     let prompt = notes_system_prompt(&evidence, settings.as_ref());
-    let scope = SourceScope::new(&evidence.transcript).expect("source scope");
+    let sources = ReadingSources::new(&evidence.transcript);
+    let scope = SourceScope::new(&sources).expect("notes source scope");
     let segments = store
         .analytics_segments(session_id)
         .expect("scratch segments");
@@ -818,6 +819,7 @@ fn notes_probe() {
 
     let haystack = ledger::fold_haystack(evidence.transcript.iter().map(|item| item.text.as_str()));
     let ledger_prompt = ledger_system_prompt();
+    let scope = SourceScope::new(&sources).expect("ledger source scope");
     let ledger_budget = part_budget(&witness, &ledger_prompt, LEDGER_MAX_TOKENS);
     let ledger_input =
         ledger_packs(&scope, &speakers, ledger_budget.evidence_bytes).expect("ledger parts");
@@ -832,7 +834,6 @@ fn notes_probe() {
         let started = Instant::now();
         match read_ledger_part(
             &witness,
-            &evidence,
             &haystack,
             &ledger_prompt,
             pack,

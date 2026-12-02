@@ -30,7 +30,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs, io,
-    os::unix::fs::PermissionsExt,
+    os::unix::fs::{MetadataExt, PermissionsExt},
     path::Path,
     sync::{Arc, LazyLock},
 };
@@ -514,6 +514,43 @@ struct SorterState {
     pending: Option<PendingCard>,
 }
 
+/// No content or permissions are cached. An atomic replacement, in-place
+/// update, or committed change to the vault's thought references wakes a scan.
+#[derive(PartialEq, Eq)]
+pub(super) struct Checkpoint {
+    reference_revision: i64,
+    state_file: (u64, u64, i64, i64, u64),
+}
+
+impl Checkpoint {
+    fn read(history: &HistoryManager, directory: &Path) -> Result<Option<Self>, CloudRuntimeError> {
+        let file = match fs::metadata(directory.join(STATE_FILE)) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(_) => return Err(CloudRuntimeError::File),
+        };
+        let reference_revision = history
+            .with_connection(|conn| {
+                Ok(conn.query_row(
+                    "SELECT sorter FROM history_phone_snapshot_revisions WHERE singleton=1",
+                    [],
+                    |row| row.get(0),
+                )?)
+            })
+            .map_err(|_| CloudRuntimeError::Storage)?;
+        Ok(Some(Self {
+            reference_revision,
+            state_file: (
+                file.dev(),
+                file.ino(),
+                file.ctime(),
+                file.ctime_nsec(),
+                file.len(),
+            ),
+        }))
+    }
+}
+
 /// What one pass reads: the thoughts due, and the board's clusters.
 struct PassPlan<'a> {
     due: Vec<&'a PhoneThoughtReference>,
@@ -870,13 +907,22 @@ impl CloudSyncRuntime {
     pub(super) async fn sort_phone_thoughts(
         &self,
         access: &CloudAccess,
+        settled: &mut Option<Checkpoint>,
     ) -> Result<(), CloudRuntimeError> {
         if !settings::get_settings(&self.app)
             .cloud_sync
             .sort_thoughts_here
         {
+            *settled = None;
             return Ok(());
         }
+        let history = Arc::clone(self.app.state::<Arc<HistoryManager>>().inner());
+        let directory = phone_sync_directory(&self.app).map_err(|_| CloudRuntimeError::File)?;
+        let observed = Checkpoint::read(&history, &directory)?;
+        if observed.is_some() && *settled == observed {
+            return Ok(());
+        }
+        *settled = None;
         let mut backfilled = false;
         self.edit_sorter(access, |state| {
             backfilled = state.cards_backfilled;
@@ -889,7 +935,6 @@ impl CloudSyncRuntime {
         let Some(generator) = self.meetings.processing().local_text_generator() else {
             return Ok(());
         };
-        let history = Arc::clone(self.app.state::<Arc<HistoryManager>>().inner());
         let references = phone_import::current_references(&history, &access.state.vault_id)
             .map_err(|_| CloudRuntimeError::Storage)?;
         let now = adjusted_now_ms(access.state.clock_offset_ms);
@@ -898,10 +943,16 @@ impl CloudSyncRuntime {
             due: Vec::new(),
             clusters: Vec::new(),
         };
+        let mut idle = false;
         self.edit_sorter(access, |state| {
             plan = state.plan(&references, now, |object_id| {
                 self.card_is_live(access, object_id)
             });
+            // Pending work and time-based retries must always get their next pass.
+            idle = state.cards_backfilled
+                && state.pending.is_none()
+                && state.attempts.is_empty()
+                && plan.due.is_empty();
             for reference in &plan.due {
                 if let Some(reading) = state.readings.get(&reference.revision_id) {
                     readings.insert(reference.revision_id.clone(), reading.clone());
@@ -910,6 +961,9 @@ impl CloudSyncRuntime {
             Ok(false)
         })?;
         if plan.due.is_empty() {
+            if idle {
+                *settled = observed;
+            }
             return Ok(());
         }
         let senses: Arc<dyn ThoughtSenses> = Arc::new(MacSenses {

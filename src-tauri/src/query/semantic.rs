@@ -28,12 +28,13 @@
 
 use crate::audio_toolkit::spoken_edits::SENTENCE_END_MARKS;
 use crate::managers::history::semantic::{
-    cosine_of_vectors, cosine_similarity, encode_vector, SemanticModel, SIMILARITY_FLOOR,
+    cosine_of_vectors, cosine_similarity, encode_vector, SIMILARITY_FLOOR,
 };
-use crate::managers::history::HistoryManager;
+use crate::managers::history::{HistoryManager, SemanticQuery};
 use crate::meeting::store::query_plane::MeetingQueryCandidate;
 use crate::meeting::store::{MeetingStore, StoreError};
 use crate::meeting::types::MeetingSessionId;
+use indexmap::IndexSet;
 use std::sync::Arc;
 use tauri::{AppHandle, Manager};
 
@@ -45,42 +46,34 @@ use tauri::{AppHandle, Manager};
 /// sentences is the granularity a person actually remembers and asks about.
 const TARGET_CHUNK_CHARS: usize = 480;
 
+// Include newly indexed meetings on the first page, without a whole-corpus rebuild.
+const INDEX_TOP_UP_PER_SEARCH: usize = 2;
+
 /// Index one session's text, replacing whatever was there.
-///
-/// Returns whether the session had anything to index — `false` means it has no
-/// current transcript revision or has been deleted, which is not a failure.
-pub(crate) fn index_session(
+/// A session that has been deleted is an ordinary no-op.
+fn index_session(
     store: &MeetingStore,
-    model: &SemanticModel,
+    model_revision: &str,
     session_id: MeetingSessionId,
-) -> Result<bool, StoreError> {
+    embed: impl Fn(&str) -> Option<Vec<f32>>,
+) -> Result<(), StoreError> {
     let Some(inputs) = store.semantic_index_inputs(session_id)? else {
-        return Ok(false);
+        return Ok(());
     };
-    let mut chunks = Vec::new();
-    // Summaries first, each on its own: the headline and the notes summary are
-    // already one distilled thought apiece, and merging them with transcript
-    // text would dilute both.
-    for text in inputs
+    // Keep first occurrence order for chunk ties. Identical text would embed
+    // to the same score and snippet, and can never win as a second chunk.
+    let texts: IndexSet<_> = inputs
         .summaries
-        .iter()
-        .cloned()
+        .into_iter()
         .chain(chunk_transcript(&inputs.transcript))
-    {
-        if let Some(vector) = model.encode(&text) {
-            chunks.push((text, encode_vector(&vector)));
-        }
-    }
+        .collect();
+    let chunks: Vec<_> = texts
+        .into_iter()
+        .filter_map(|text| embed(&text).map(|vector| (text, encode_vector(&vector))))
+        .collect();
     // Written even when `chunks` is empty. That row is what stops the backfill
     // from selecting a wordless meeting on every search for the rest of time.
-    store.replace_semantic_chunks(
-        session_id,
-        &inputs.key,
-        model.revision(),
-        utc_now_ms(),
-        &chunks,
-    )?;
-    Ok(true)
+    store.replace_semantic_chunks(session_id, &inputs.key, model_revision, utc_now_ms(), &chunks)
 }
 
 /// The artifact-completion hook.
@@ -108,16 +101,14 @@ pub fn index_after_artifact(
     let Some(model) = history.semantic_model() else {
         return;
     };
-    match index_session(store, &model, session_id) {
-        Ok(_) => {}
-        Err(error) => log::warn!("Meeting semantic index skipped {session_id:?}: {error:?}"),
+    if let Err(error) = index_session(store, model.revision(), session_id, |text| model.encode(text)) {
+        log::warn!("Meeting semantic index skipped {session_id:?}: {error:?}");
     }
 }
 
-/// Build the index for up to `limit` meetings that need it. Best effort by
-/// design: this runs inside a search, and a search must answer.
-pub(crate) fn top_up_index(store: &MeetingStore, model: &SemanticModel, limit: usize) {
-    let targets = match store.semantic_index_targets(model.revision(), limit) {
+/// Backfill the newest stale meetings, best effort, before the first scan.
+fn top_up_index(store: &MeetingStore, model_revision: &str, embed: impl Fn(&str) -> Option<Vec<f32>>) {
+    let targets = match store.semantic_index_targets(model_revision, INDEX_TOP_UP_PER_SEARCH) {
         Ok(targets) => targets,
         Err(error) => {
             log::warn!("Meeting semantic backfill could not list targets: {error:?}");
@@ -125,7 +116,7 @@ pub(crate) fn top_up_index(store: &MeetingStore, model: &SemanticModel, limit: u
         }
     };
     for session_id in targets {
-        if let Err(error) = index_session(store, model, session_id) {
+        if let Err(error) = index_session(store, model_revision, session_id, &embed) {
             log::warn!("Meeting semantic backfill skipped {session_id:?}: {error:?}");
         }
     }
@@ -144,30 +135,32 @@ pub(crate) fn top_up_index(store: &MeetingStore, model: &SemanticModel, limit: u
 /// of which one clause is the reason the row is there. So the winning chunk is
 /// re-scored sentence by sentence, against the same query vector, and the
 /// nearest sentence becomes the snippet.
+///
+/// A caller narrows only the snippets whose meeting survives lexical dedupe
+/// and the audience's visibility filter.
 pub(crate) fn meeting_matches(
     store: &MeetingStore,
-    model: &SemanticModel,
-    query: &str,
+    query: &SemanticQuery<'_>,
     before_utc_ms: Option<i64>,
     limit: usize,
 ) -> Result<Vec<MeetingQueryCandidate>, StoreError> {
-    let Some(vector) = model.encode(query) else {
+    // Preserve progress even on queries that cannot embed: their pass can
+    // prepare rows for the next search.
+    top_up_index(store, query.model().revision(), |text| query.model().encode(text));
+    let Some(vector) = query.vector() else {
         return Ok(Vec::new());
     };
-    let mut candidates =
-        store.query_meetings_semantic(model.revision(), before_utc_ms, limit, |embedding| {
-            cosine_similarity(embedding, &vector).filter(|score| *score >= SIMILARITY_FLOOR)
-        })?;
-    for candidate in &mut candidates {
-        // Bounded by construction: only the chunks that reached the page are
-        // split, and a chunk is at most a handful of sentences.
-        let sentence = best_sentence(&candidate.snippet, &vector, |text| model.encode(text))
-            .map(str::to_owned);
-        if let Some(sentence) = sentence {
-            candidate.snippet = sentence;
-        }
+    store.query_meetings_semantic(query.model().revision(), before_utc_ms, limit, |embedding| {
+        cosine_similarity(embedding, vector).filter(|score| *score >= SIMILARITY_FLOOR)
+    })
+}
+
+pub(super) fn narrow_snippet(candidate: &mut MeetingQueryCandidate, query: &SemanticQuery<'_>) {
+    if let Some(sentence) = query.vector().and_then(|vector| {
+        best_sentence(&candidate.snippet, vector, |text| query.model().encode(text))
+    }) {
+        candidate.snippet = sentence.to_owned();
     }
-    Ok(candidates)
 }
 
 /// Consecutive transcript segments joined up to [`TARGET_CHUNK_CHARS`].
@@ -177,19 +170,23 @@ pub(crate) fn meeting_matches(
 fn chunk_transcript(segments: &[String]) -> Vec<String> {
     let mut chunks = Vec::new();
     let mut current = String::new();
+    let mut current_chars = 0;
     for segment in segments {
         let segment = segment.trim();
         if segment.is_empty() {
             continue;
         }
         if !current.is_empty() {
-            if current.chars().count() >= TARGET_CHUNK_CHARS {
+            if current_chars >= TARGET_CHUNK_CHARS {
                 chunks.push(std::mem::take(&mut current));
+                current_chars = 0;
             } else {
                 current.push(' ');
+                current_chars += 1;
             }
         }
         current.push_str(segment);
+        current_chars += segment.chars().count();
     }
     if !current.is_empty() {
         chunks.push(current);
@@ -297,6 +294,59 @@ mod tests {
             "a segment that overshoots the target still lands whole"
         );
         assert_eq!(chunks[1], "b".repeat(TARGET_CHUNK_CHARS));
+    }
+
+    #[test]
+    fn the_first_semantic_scan_can_find_newly_indexed_meetings_with_bounded_backfill() {
+        use crate::meeting::store::workflow_core_tests::{meeting, store, transcript};
+
+        let (_directory, store) = store();
+        let older = meeting(&store, "Old meeting", 1000);
+        transcript(&store, older, "The beef supplier was confirmed.");
+        let newest = meeting(&store, "Newest meeting", 3000);
+        transcript(&store, newest, "The supplier confirmed the price.");
+        let middle = meeting(&store, "Middle meeting", 2000);
+        transcript(&store, middle, "The deck goes out on Friday.");
+
+        let revision = "synthetic-backfill-test";
+        top_up_index(&store, revision, embed);
+        let question = embed("supplier price").expect("known vocabulary");
+        let matches = store
+            .query_meetings_semantic(revision, None, 10, |blob| {
+                cosine_similarity(blob, &question).filter(|score| *score >= SIMILARITY_FLOOR)
+            })
+            .expect("first query scans fresh vectors");
+        assert_eq!(
+            matches.iter().map(|row| row.session_id).collect::<Vec<_>>(),
+            [newest]
+        );
+        assert_eq!(
+            store.semantic_index_targets(revision, 3).expect("pending index targets"),
+            [older]
+        );
+    }
+
+    #[test]
+    fn repeated_meeting_chunks_are_scored_once_without_losing_the_match() {
+        use crate::meeting::store::workflow_core_tests::{meeting, store, transcript_segments};
+
+        let (_directory, store) = store();
+        let session_id = meeting(&store, "Repeated discussion", 1000);
+        let repeated = "The beef supplier raised the price. ".repeat(20);
+        transcript_segments(&store, session_id, &[&repeated, &repeated]);
+
+        let revision = "synthetic-repeat-test";
+        index_session(&store, revision, session_id, embed).expect("index repeated discussion");
+        let question = embed("beef supplier price").expect("known vocabulary");
+        let mut chunks_scored = 0;
+        let matches = store
+            .query_meetings_semantic(revision, None, 1, |blob| {
+                chunks_scored += 1;
+                cosine_similarity(blob, &question).filter(|score| *score >= SIMILARITY_FLOOR)
+            })
+            .expect("search repeated discussion");
+        assert_eq!(matches[0].snippet, repeated.trim());
+        assert_eq!(chunks_scored, 1);
     }
 
     #[test]

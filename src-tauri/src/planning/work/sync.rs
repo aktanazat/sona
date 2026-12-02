@@ -43,6 +43,7 @@ pub(crate) fn meeting_rows(
 struct ReadMeeting {
     rows: MeetingLedgerRows,
     retained: bool,
+    retained_words: HashMap<usize, bool>,
 }
 
 /// A commitment as its meeting holds it, and whether its words may still
@@ -59,6 +60,7 @@ pub(crate) struct MeetingReader<'a> {
     conn: Option<&'a Connection>,
     user_name: Option<&'a str>,
     meetings: HashMap<MeetingSessionId, Option<ReadMeeting>>,
+    reuse_words: bool,
     pub(super) hints: Option<super::triage_hints::Pool>,
 }
 
@@ -68,8 +70,17 @@ impl<'a> MeetingReader<'a> {
             conn,
             user_name,
             meetings: HashMap::new(),
+            reuse_words: false,
             hints: None,
         }
+    }
+
+    /// Only a read-only projection inside a pinned snapshot may reuse a
+    /// positive citation check. Detached and mutation readers always recheck.
+    pub(super) fn for_projection(conn: Option<&'a Connection>, user_name: Option<&'a str>) -> Self {
+        let mut reader = Self::new(conn, user_name);
+        reader.reuse_words = conn.is_some_and(|conn| !conn.is_autocommit());
+        reader
     }
 
     pub(crate) const fn conn(&self) -> Option<&'a Connection> {
@@ -80,18 +91,19 @@ impl<'a> MeetingReader<'a> {
         &mut self,
         conn: &Connection,
         session_id: MeetingSessionId,
-    ) -> Result<Option<&ReadMeeting>> {
+    ) -> Result<Option<&mut ReadMeeting>> {
         if !self.meetings.contains_key(&session_id) {
             let read = match meeting_rows(conn, session_id, self.user_name)? {
                 Some(rows) => Some(ReadMeeting {
                     retained: sources::meeting_retained(conn, &session_id.uuid().to_string())?,
                     rows,
+                    retained_words: HashMap::new(),
                 }),
                 None => None,
             };
             self.meetings.insert(session_id, read);
         }
-        Ok(self.meetings.get(&session_id).and_then(Option::as_ref))
+        Ok(self.meetings.get_mut(&session_id).and_then(Option::as_mut))
     }
 
     /// The meeting a commitment was said in and its row, while the meeting's
@@ -103,24 +115,35 @@ impl<'a> MeetingReader<'a> {
         let Some(session_id) = MeetingLoopId(loop_id.to_owned()).session_id() else {
             return Ok(None);
         };
+        let reuse_words = self.reuse_words;
         let Some(meeting) = self.meeting(conn, session_id)? else {
             return Ok(None);
         };
-        let Some(row) = meeting
+        let Some((index, row)) = meeting
             .rows
             .rows
             .iter()
-            .find(|row| row.loop_id.as_str() == loop_id)
+            .enumerate()
+            .find(|(_, row)| row.loop_id.as_str() == loop_id)
         else {
             return Ok(None);
         };
-        let retained = meeting.retained
-            && sources::words_retained(
+        let retained = if !meeting.retained {
+            false
+        } else if let Some(&retained) = meeting.retained_words.get(&index) {
+            retained
+        } else {
+            let retained = sources::words_retained(
                 conn,
                 &session_id.uuid().to_string(),
                 &row.citations,
                 row.at_ms,
             )?;
+            if reuse_words {
+                meeting.retained_words.insert(index, retained);
+            }
+            retained
+        };
         Ok(Some(Source {
             meeting: &meeting.rows,
             row,

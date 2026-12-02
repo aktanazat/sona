@@ -6,9 +6,9 @@
 use super::super::store::{self, Refusal};
 use super::parse;
 use super::types::{
-    WorkActivity, WorkActivityKind, WorkActor, WorkCounts, WorkDay, WorkDue, WorkItem, WorkItemRef,
-    WorkLabel, WorkOwner, WorkPatch, WorkPlace, WorkProgress, WorkRelation, WorkRelationKind,
-    WorkStatus, WorkView, WorkViewInput,
+    WorkActivity, WorkActivityKind, WorkActor, WorkCounts, WorkDay, WorkDirection, WorkDue,
+    WorkItem, WorkItemRef, WorkLabel, WorkOwner, WorkPatch, WorkPlace, WorkProgress, WorkRelation,
+    WorkRelationKind, WorkStatus, WorkView, WorkViewInput,
 };
 use anyhow::Result;
 use chrono::{Datelike, Days, Local, NaiveDate, TimeZone};
@@ -43,7 +43,7 @@ fn read_item(row: &Row<'_>) -> rusqlite::Result<WorkItem> {
         priority: row.get(5)?,
         project_id: row.get(6)?,
         milestone_id: row.get(7)?,
-        direction: WorkOwner::of(owner_is_self, owner_person_id.as_deref()).direction(),
+        direction: owner_direction(owner_is_self, owner_person_id.is_some()),
         owner_person_id,
         owner_is_self,
         due_at_ms: row.get(10)?,
@@ -1924,49 +1924,123 @@ pub(crate) fn snoozed(item: &WorkItem, now_ms: i64) -> bool {
     item.snoozed_until_ms.is_some_and(|until| until > now_ms)
 }
 
-/// The sidebar's numbers, from each item, its follow-up moment and whether
-/// an agent holds it. Archived and snoozed items count nowhere; work is
-/// overdue once its due day has ended, and a wait is stale once its
-/// follow-up moment has come.
+/// Count the visible sidebar categories without reading task text or labels.
+pub(super) fn sidebar_counts(conn: &Connection, now_ms: i64) -> Result<WorkCounts> {
+    let mut tally = CountTally::new(now_ms)?;
+    let mut stmt = conn.prepare_cached(
+        "SELECT t.status, t.owner_is_self, t.owner_person_id IS NOT NULL,
+                t.due_at_ms, t.status_changed_at_ms, n.nudged_at_ms,
+                EXISTS (SELECT 1 FROM planning_task_doers d WHERE d.task_id = t.id)
+         FROM planning_tasks t
+         LEFT JOIN planning_nudges n ON n.task_id = t.id
+         WHERE t.archived_at_ms IS NULL AND t.trashed_at_ms IS NULL
+           AND (t.snoozed_until_ms IS NULL OR t.snoozed_until_ms <= ?1)",
+    )?;
+    let mut rows = stmt.query([now_ms])?;
+    while let Some(row) = rows.next()? {
+        let item = CountInput {
+            status: row.get(0)?,
+            direction: owner_direction(row.get(1)?, row.get(2)?),
+            due_at_ms: row.get(3)?,
+            held_by_agent: row.get(6)?,
+        };
+        tally.add(item, || {
+            Ok(Some(super::follow::follow_up_moment(
+                item.due_at_ms,
+                row.get(5)?,
+                row.get(4)?,
+            )?))
+        })?;
+    }
+    Ok(tally.value)
+}
+
+/// Count only the tasks the external reader has already authorized.
 pub(crate) fn counts<'a>(
     items: impl IntoIterator<Item = (&'a WorkItem, Option<i64>, bool)>,
     now_ms: i64,
 ) -> Result<WorkCounts> {
-    let (today_ms, tomorrow_ms) = today_bounds(now_ms)?;
-    let mut counts = WorkCounts::default();
+    let mut tally = CountTally::new(now_ms)?;
     for (item, follow_up_at_ms, held_by_agent) in items {
         if item.archived_at_ms.is_some() || snoozed(item, now_ms) {
             continue;
         }
+        tally.add(
+            CountInput {
+                status: item.status,
+                direction: owner_direction(item.owner_is_self, item.owner_person_id.is_some()),
+                due_at_ms: item.due_at_ms,
+                held_by_agent,
+            },
+            || Ok(follow_up_at_ms),
+        )?;
+    }
+    Ok(tally.value)
+}
+
+fn owner_direction(owner_is_self: bool, has_person: bool) -> WorkDirection {
+    match (owner_is_self, has_person) {
+        (true, _) => WorkDirection::Mine,
+        (false, true) => WorkDirection::WaitingOn,
+        (false, false) => WorkDirection::Unattributed,
+    }
+}
+
+#[derive(Clone, Copy)]
+struct CountInput {
+    status: WorkStatus,
+    direction: WorkDirection,
+    due_at_ms: Option<i64>,
+    held_by_agent: bool,
+}
+
+struct CountTally {
+    now_ms: i64,
+    today_ms: i64,
+    tomorrow_ms: i64,
+    value: WorkCounts,
+}
+
+impl CountTally {
+    fn new(now_ms: i64) -> Result<Self> {
+        let (today_ms, tomorrow_ms) = today_bounds(now_ms)?;
+        Ok(Self { now_ms, today_ms, tomorrow_ms, value: WorkCounts::default() })
+    }
+
+    fn add(
+        &mut self,
+        item: CountInput,
+        follow_up: impl FnOnce() -> Result<Option<i64>>,
+    ) -> Result<()> {
         if item.status == WorkStatus::Triage {
-            counts.triage += 1;
-            continue;
+            self.value.triage += 1;
+            return Ok(());
         }
         if !item.status.is_open() {
-            continue;
+            return Ok(());
         }
-        if held_by_agent {
-            counts.agents_open += 1;
+        if item.held_by_agent {
+            self.value.agents_open += 1;
         }
-        match item.owner() {
-            WorkOwner::Myself => {
-                counts.mine_open += 1;
+        match item.direction {
+            WorkDirection::Mine => {
+                self.value.mine_open += 1;
                 match item.due_at_ms {
-                    Some(due) if due < today_ms => counts.mine_overdue += 1,
-                    Some(due) if due < tomorrow_ms => counts.mine_due_today += 1,
+                    Some(due) if due < self.today_ms => self.value.mine_overdue += 1,
+                    Some(due) if due < self.tomorrow_ms => self.value.mine_due_today += 1,
                     _ => {}
                 }
             }
-            WorkOwner::Person { .. } => {
-                counts.waiting_on += 1;
-                if follow_up_at_ms.is_some_and(|at| at <= now_ms) {
-                    counts.waiting_on_stale += 1;
+            WorkDirection::WaitingOn => {
+                self.value.waiting_on += 1;
+                if follow_up()?.is_some_and(|at| at <= self.now_ms) {
+                    self.value.waiting_on_stale += 1;
                 }
             }
-            WorkOwner::Nobody => {}
+            WorkDirection::Unattributed => {}
         }
+        Ok(())
     }
-    Ok(counts)
 }
 
 #[cfg(test)]

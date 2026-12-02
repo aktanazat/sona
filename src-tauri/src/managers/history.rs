@@ -14,7 +14,7 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use tauri::{AppHandle, Emitter, Manager};
 use tauri_specta::Event;
 
@@ -401,6 +401,13 @@ pub(crate) static MIGRATIONS: &[M] = &[
     M::up("CREATE INDEX planning_agent_activity_order ON planning_agent_activities(session_id);"),
     M::up("ALTER TABLE delivery_attempts ADD COLUMN observation_ms INTEGER;"),
     M::up(include_str!("history/phone_snapshot_revisions.sql")),
+    M::up("ALTER TABLE history_phone_snapshot_revisions ADD COLUMN sorter INTEGER NOT NULL DEFAULT 0;
+        CREATE TRIGGER sorter_thought_insert AFTER INSERT ON scratch_phone_thoughts BEGIN UPDATE history_phone_snapshot_revisions SET sorter=sorter+1; END;
+        CREATE TRIGGER sorter_thought_update AFTER UPDATE ON scratch_phone_thoughts BEGIN UPDATE history_phone_snapshot_revisions SET sorter=sorter+1; END;
+        CREATE TRIGGER sorter_thought_delete AFTER DELETE ON scratch_phone_thoughts BEGIN UPDATE history_phone_snapshot_revisions SET sorter=sorter+1; END;
+        CREATE TRIGGER sorter_deletion_insert AFTER INSERT ON scratch_phone_thought_deletions BEGIN UPDATE history_phone_snapshot_revisions SET sorter=sorter+1; END;
+        CREATE TRIGGER sorter_deletion_update AFTER UPDATE ON scratch_phone_thought_deletions BEGIN UPDATE history_phone_snapshot_revisions SET sorter=sorter+1; END;
+        CREATE TRIGGER sorter_deletion_delete AFTER DELETE ON scratch_phone_thought_deletions BEGIN UPDATE history_phone_snapshot_revisions SET sorter=sorter+1; END;"),
 ];
 
 const MAX_HISTORY_PAGE_SIZE: usize = 100;
@@ -418,6 +425,39 @@ pub struct PaginatedHistory {
 pub enum HistoryPage {
     Entries(PaginatedHistory),
     CursorGone,
+}
+
+/// One search's raw text and vector, bound to the model that produced it.
+pub(crate) struct SemanticQuery<'a> {
+    text: &'a str,
+    model: Arc<SemanticModel>,
+    vector: OnceLock<Option<Vec<f32>>>,
+}
+
+impl<'a> SemanticQuery<'a> {
+    pub(crate) fn new(text: &'a str, model: Arc<SemanticModel>) -> Self {
+        Self {
+            text,
+            model,
+            vector: OnceLock::new(),
+        }
+    }
+
+    pub(crate) fn model(&self) -> &SemanticModel {
+        &self.model
+    }
+
+    pub(crate) fn vector(&self) -> Option<&[f32]> {
+        embed_query(&self.vector, &self.model, self.text)
+    }
+}
+
+fn embed_query<'a>(
+    vector: &'a OnceLock<Option<Vec<f32>>>,
+    model: &SemanticModel,
+    query: &str,
+) -> Option<&'a [f32]> {
+    vector.get_or_init(|| model.encode(query)).as_deref()
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, Type, tauri_specta::Event)]
@@ -3071,27 +3111,38 @@ impl HistoryManager {
         cursor: Option<i64>,
         limit: Option<usize>,
     ) -> Result<HistoryPage> {
+        self.search_history_entries_with_semantic_query(query, cursor, limit)
+            .await
+            .map(|(page, _)| page)
+    }
+
+    pub(crate) async fn search_history_entries_with_semantic_query<'query>(
+        &self,
+        query: &'query str,
+        cursor: Option<i64>,
+        limit: Option<usize>,
+    ) -> Result<(HistoryPage, Option<SemanticQuery<'query>>)> {
         self.ensure_storage_unlocked().await;
-        let model = self.semantic.model();
+        let semantic = self.semantic.model().map(|model| SemanticQuery::new(query, model));
         let page = self.storage.with_connection(|conn| {
             Self::page_or_gone_with_connection(conn, cursor, |conn| {
-                Self::search_history_entries_with_connection(
+                Self::search_history_entries_for_query(
                     conn,
                     query,
                     cursor,
                     limit,
-                    model.as_deref(),
+                    semantic.as_ref().map(|query| (query.model(), &query.vector)),
                 )
             })
         })?;
         // Demand-driven: only a search that ran out of lexical matches is
         // evidence that this user would benefit from the recall model.
-        if model.is_none()
+        if semantic.is_none()
             && matches!(&page, HistoryPage::Entries(found) if found.entries.is_empty())
         {
             self.semantic.ensure_fetch_started();
         }
-        Ok(page)
+        Ok((page, semantic))
     }
 
     /// The recall model, when it is already on disk and loaded.
@@ -3128,12 +3179,26 @@ impl HistoryManager {
     /// because the cursor has already moved past it. Recency is the list's only
     /// order, and a query that already returns a full page of literal matches
     /// is not the query this feature exists for.
+    #[cfg(test)]
     fn search_history_entries_with_connection(
         conn: &Connection,
         query: &str,
         cursor: Option<i64>,
         limit: Option<usize>,
         semantic_model: Option<&SemanticModel>,
+    ) -> Result<PaginatedHistory> {
+        let vector = OnceLock::new();
+        Self::search_history_entries_for_query(
+            conn, query, cursor, limit, semantic_model.map(|model| (model, &vector)),
+        )
+    }
+
+    fn search_history_entries_for_query(
+        conn: &Connection,
+        query: &str,
+        cursor: Option<i64>,
+        limit: Option<usize>,
+        semantic: Option<(&SemanticModel, &OnceLock<Option<Vec<f32>>>)>,
     ) -> Result<PaginatedHistory> {
         let Some(match_query) = fts_match_query(query) else {
             return Ok(PaginatedHistory {
@@ -3211,12 +3276,11 @@ impl HistoryManager {
         // A full lexical page means there is no room to fill, and the next page
         // will re-decide with its own cursor.
         let lexical_filled_the_page = entries.len() > limit;
-        if let (Some(model), false) = (semantic_model, lexical_filled_the_page) {
-            let matched: HashSet<i64> = entries.iter().map(|entry| entry.id).collect();
-            if let Some(vector) = model.encode(query) {
-                let recalled = semantic_candidates_with_connection(
-                    conn, model, &vector, position, limit, &matched,
-                )?;
+        if let (Some((model, cached_vector)), false) = (semantic, lexical_filled_the_page) {
+            if let Some(vector) = embed_query(cached_vector, model, query) {
+                let matched: HashSet<i64> = entries.iter().map(|entry| entry.id).collect();
+                let recalled =
+                    semantic_candidates_with_connection(conn, model, vector, position, limit, &matched)?;
                 if !recalled.is_empty() {
                     entries.extend(recalled);
                     entries.sort_unstable_by_key(|entry| {
@@ -5683,6 +5747,10 @@ mod tests {
             start_to_first_partial_ms: Some(117),
             stop_to_final_recognition_ms: Some(238),
             cleanup_attempt_ms: Some(604),
+            engine_wait_ms: Some(2),
+            model_load_ms: Some(39),
+            local_decode_ms: Some(84),
+            recording_write_and_verify_ms: Some(5),
         };
         let run = HistoryManager::insert_run_receipt(&conn, history_id, None, &original)
             .expect("insert capture receipt");
@@ -5711,6 +5779,10 @@ mod tests {
                 "start_to_first_partial_ms": 117,
                 "stop_to_final_recognition_ms": 238,
                 "cleanup_attempt_ms": 604,
+                "engine_wait_ms": 2,
+                "model_load_ms": 39,
+                "local_decode_ms": 84,
+                "recording_write_and_verify_ms": 5,
             })
         );
         let delivery = &capture["delivery_attempts"][0]["delivery"];
@@ -5724,9 +5796,12 @@ mod tests {
     #[test]
     fn capture_timing_migration_leaves_old_capture_and_delivery_unmeasured() {
         let mut conn = Connection::open_in_memory().expect("history");
-        Migrations::new(MIGRATIONS[..MIGRATIONS.len() - 1].to_vec())
+        // Version 116 is the last schema without delivery observation timing.
+        Migrations::new(MIGRATIONS[..116].to_vec())
             .to_latest(&mut conn)
             .expect("prior history schema");
+        let timed: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM pragma_table_info('delivery_attempts') WHERE name='observation_ms')", [], |row| row.get(0)).unwrap();
+        assert!(!timed, "the fixture must actually predate capture timing");
         let history_id = insert_entry(&conn, 100, "old dictation", None);
         let run = HistoryManager::insert_run_receipt(&conn, history_id, None, &new_run_receipt(41))
             .expect("insert old run");

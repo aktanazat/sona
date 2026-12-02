@@ -109,11 +109,11 @@ export function runSona(argv: readonly string[]): Promise<SonaAnswer> {
   let stderr = "";
   const abandon = setTimeout(() => child.kill("SIGKILL"), TIMEOUT_MS);
 
-  child.stdout.on("data", (chunk: Buffer) => {
-    stdout += chunk.toString();
+  child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
+    stdout += chunk;
   });
-  child.stderr.on("data", (chunk: Buffer) => {
-    stderr += chunk.toString();
+  child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
+    stderr += chunk;
   });
   child.on("error", (error: NodeJS.ErrnoException) => {
     clearTimeout(abandon);

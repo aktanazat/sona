@@ -1,41 +1,115 @@
 use super::{
-    ArtifactCitation, MeetingEvidence, RawArtifactOutput, RawCitedText, RawLedgerOutput, Rejection,
-    ReplyRule, TranscriptSegmentId,
+    normalized_words, ArtifactCitation, CitationKind, MeetingEvidence, RawArtifactOutput,
+    RawCitedText, RawLedgerOutput, Rejection, ReplyRule, TranscriptSegmentId,
 };
 use indexmap::IndexSet;
 use serde::ser::{SerializeMap, SerializeSeq};
 use serde::{Serialize, Serializer};
-use std::{borrow::Cow, cell::RefCell, collections::HashMap, fmt, ops::Range};
+use std::{
+    borrow::Cow,
+    cell::{OnceCell, RefCell},
+    collections::{BTreeMap, HashMap},
+    fmt,
+    ops::Range,
+};
+
+/// Read-only indexes of the transcript actually sent to the two readings.
+pub(in crate::meeting::processing) struct ReadingSources<'a> {
+    pub(in crate::meeting::processing) evidence: &'a [MeetingEvidence],
+    indexes: HashMap<TranscriptSegmentId, usize>,
+    valid_ids: bool,
+    citations: Result<BTreeMap<&'a str, ArtifactCitation>, ()>,
+    words: OnceCell<Vec<Vec<String>>>,
+}
+
+impl<'a> ReadingSources<'a> {
+    pub(in crate::meeting::processing) fn new(evidence: &'a [MeetingEvidence]) -> Self {
+        let mut indexes = HashMap::with_capacity(evidence.len());
+        let mut citations = BTreeMap::new();
+        let mut valid_ids = true;
+        let mut valid_citations = true;
+        for (position, item) in evidence.iter().enumerate() {
+            let citation = &item.citation;
+            let source = match (citation.kind, citation.start_offset_ns, citation.end_offset_ns) {
+                (CitationKind::Transcript, Some(start), Some(end)) => Some((start, end)),
+                _ => None,
+            };
+            let Ok(id) = uuid::Uuid::parse_str(&citation.entity_id) else {
+                valid_ids = false;
+                valid_citations &= source.is_none();
+                continue;
+            };
+            let segment_id = TranscriptSegmentId::from_uuid(id);
+            indexes.insert(segment_id, position);
+            if let Some((start_offset_ns, end_offset_ns)) = source {
+                citations.insert(
+                    citation.entity_id.as_str(),
+                    ArtifactCitation {
+                        segment_id,
+                        start_offset_ns,
+                        end_offset_ns,
+                    },
+                );
+            }
+        }
+        Self {
+            evidence,
+            indexes,
+            valid_ids,
+            citations: valid_citations.then_some(citations).ok_or(()),
+            words: OnceCell::new(),
+        }
+    }
+
+    pub(in crate::meeting::processing) fn citations(
+        &self,
+    ) -> Result<&BTreeMap<&'a str, ArtifactCitation>, ()> {
+        self.citations.as_ref().map_err(|()| ())
+    }
+
+    pub(in crate::meeting::processing) fn words(&self) -> &[Vec<String>] {
+        self.words.get_or_init(|| {
+            self.evidence
+                .iter()
+                .map(|item| normalized_words(&item.text))
+                .collect()
+        })
+    }
+
+    pub(in crate::meeting::processing) fn release_notes_words(&mut self) {
+        drop(self.words.take());
+    }
+
+    pub(in crate::meeting::processing) fn position(&self, id: TranscriptSegmentId) -> Option<usize> {
+        self.indexes.get(&id).copied()
+    }
+}
 
 pub(in crate::meeting::processing) struct SourceScope<'a> {
-    evidence: &'a [MeetingEvidence],
-    indexes: HashMap<TranscriptSegmentId, usize>,
+    pub(in crate::meeting::processing) sources: &'a ReadingSources<'a>,
     groups: RefCell<IndexSet<Vec<usize>>>,
 }
 
 impl<'a> SourceScope<'a> {
-    pub(super) fn new(evidence: &'a [MeetingEvidence]) -> Result<Self, ()> {
-        let mut indexes = HashMap::with_capacity(evidence.len());
-        for (index, item) in evidence.iter().enumerate() {
-            let id = uuid::Uuid::parse_str(&item.citation.entity_id).map_err(|_| ())?;
-            indexes.insert(TranscriptSegmentId::from_uuid(id), index);
+    pub(super) fn new(sources: &'a ReadingSources<'a>) -> Result<Self, ()> {
+        if !sources.valid_ids {
+            return Err(());
         }
         Ok(Self {
-            evidence,
-            indexes,
+            sources,
             groups: RefCell::new(IndexSet::new()),
         })
     }
 
     pub(super) fn evidence(&self) -> &'a [MeetingEvidence] {
-        self.evidence
+        self.sources.evidence
     }
 
     pub(super) fn raw_run_end(&self, start: usize, speakers: &HashMap<String, &str>) -> usize {
-        let first = &self.evidence[start];
+        let first = &self.evidence()[start];
         let speaker = |item: &MeetingEvidence| speakers.get(&item.citation.entity_id);
         let mut end = start + 1;
-        while let Some(next) = self.evidence.get(end) {
+        while let Some(next) = self.evidence().get(end) {
             if first.text != next.text
                 || first.citation.kind != next.citation.kind
                 || first.citation.session_id != next.citation.session_id
@@ -55,7 +129,7 @@ impl<'a> SourceScope<'a> {
     ) -> (Cow<'_, str>, Option<SourceOccurrences<'_, 'a>>) {
         if range.len() == 1 {
             return (
-                Cow::Borrowed(&self.evidence[range.start].citation.entity_id),
+                Cow::Borrowed(&self.evidence()[range.start].citation.entity_id),
                 None,
             );
         }
@@ -74,16 +148,16 @@ impl<'a> SourceScope<'a> {
         if reference.starts_with('S') {
             reference_index(reference)
         } else {
-            let id = uuid::Uuid::parse_str(reference).map_err(|_| ())?;
-            self.indexes
-                .get(&TranscriptSegmentId::from_uuid(id))
-                .copied()
+            self.sources
+                .position(reference.source_id(self.sources)?)
                 .ok_or(())
         }
     }
 
     fn source_index<T: SourceIdentity>(&self, source: &T) -> Result<usize, ()> {
-        self.indexes.get(&source.source_id()?).copied().ok_or(())
+        self.sources
+            .position(source.source_id(self.sources)?)
+            .ok_or(())
     }
 
     pub(super) fn extend_sources<T: SourceIdentity>(
@@ -104,7 +178,7 @@ impl<'a> SourceScope<'a> {
             indexes[0]
         } else {
             let (group, _) = self.groups.borrow_mut().insert_full(indexes);
-            self.evidence.len() + group
+            self.evidence().len() + group
         }
     }
 
@@ -112,11 +186,11 @@ impl<'a> SourceScope<'a> {
         let groups = self.groups.borrow();
         let expanded_len = ids.iter().try_fold(0usize, |total, id| {
             let index = self.reference_index(id)?;
-            let count = if index < self.evidence.len() {
+            let count = if index < self.evidence().len() {
                 1
             } else {
                 groups
-                    .get_index(index - self.evidence.len())
+                    .get_index(index - self.evidence().len())
                     .ok_or(())?
                     .len()
             };
@@ -124,7 +198,7 @@ impl<'a> SourceScope<'a> {
         })?;
         if expanded_len == ids.len() {
             for id in ids {
-                let source = self.evidence.get(self.reference_index(id)?).ok_or(())?;
+                let source = self.evidence().get(self.reference_index(id)?).ok_or(())?;
                 id.clone_from(&source.citation.entity_id);
             }
             return Ok(());
@@ -132,11 +206,11 @@ impl<'a> SourceScope<'a> {
         let mut expanded = Vec::with_capacity(expanded_len);
         for id in ids.iter() {
             let index = self.reference_index(id)?;
-            if index < self.evidence.len() {
-                expanded.push(self.evidence[index].citation.entity_id.clone());
+            if index < self.evidence().len() {
+                expanded.push(self.evidence()[index].citation.entity_id.clone());
             } else {
-                for source in groups.get_index(index - self.evidence.len()).ok_or(())? {
-                    expanded.push(self.evidence[*source].citation.entity_id.clone());
+                for source in groups.get_index(index - self.evidence().len()).ok_or(())? {
+                    expanded.push(self.evidence()[*source].citation.entity_id.clone());
                 }
             }
         }
@@ -217,8 +291,8 @@ struct RegularOccurrences {
 
 impl SourceOccurrences<'_, '_> {
     fn regular_timing(&self) -> Option<RegularOccurrences> {
-        let first = &self.scope.evidence[self.range.start].citation;
-        let second = &self.scope.evidence[self.range.start + 1].citation;
+        let first = &self.scope.evidence()[self.range.start].citation;
+        let second = &self.scope.evidence()[self.range.start + 1].citation;
         let start_offset_ns = first.start_offset_ns?;
         let end_offset_ns = first.end_offset_ns?;
         let step_ns = second.start_offset_ns?.checked_sub(start_offset_ns)?;
@@ -229,7 +303,7 @@ impl SourceOccurrences<'_, '_> {
             else {
                 return false;
             };
-            let citation = &self.scope.evidence[index].citation;
+            let citation = &self.scope.evidence()[index].citation;
             citation.start_offset_ns == start_offset_ns.checked_add(delta)
                 && citation.end_offset_ns == end_offset_ns.checked_add(delta)
         });
@@ -271,7 +345,7 @@ impl Serialize for SourceOccurrences<'_, '_> {
         let mut sequence = serializer.serialize_seq(Some(self.range.len()))?;
         for index in self.range.clone() {
             sequence.serialize_element(&Occurrence {
-                item: &self.scope.evidence[index],
+                item: &self.scope.evidence()[index],
                 ledger: self.ledger,
             })?;
         }
@@ -302,20 +376,29 @@ impl Serialize for SourceLabel {
 }
 
 pub(super) trait SourceIdentity {
-    fn source_id(&self) -> Result<TranscriptSegmentId, ()>;
+    fn source_id(&self, sources: &ReadingSources<'_>) -> Result<TranscriptSegmentId, ()>;
 }
 
 impl SourceIdentity for ArtifactCitation {
-    fn source_id(&self) -> Result<TranscriptSegmentId, ()> {
+    fn source_id(&self, _: &ReadingSources<'_>) -> Result<TranscriptSegmentId, ()> {
         Ok(self.segment_id)
     }
 }
 
-impl SourceIdentity for String {
-    fn source_id(&self) -> Result<TranscriptSegmentId, ()> {
+impl SourceIdentity for str {
+    fn source_id(&self, sources: &ReadingSources<'_>) -> Result<TranscriptSegmentId, ()> {
+        if let Some(citation) = sources.citations()?.get(self) {
+            return Ok(citation.segment_id);
+        }
         uuid::Uuid::parse_str(self)
             .map(TranscriptSegmentId::from_uuid)
             .map_err(|_| ())
+    }
+}
+
+impl SourceIdentity for String {
+    fn source_id(&self, sources: &ReadingSources<'_>) -> Result<TranscriptSegmentId, ()> {
+        self.as_str().source_id(sources)
     }
 }
 

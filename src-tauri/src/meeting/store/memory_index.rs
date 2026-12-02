@@ -1,6 +1,5 @@
-use super::{conversation_review, parse_uuid, MeetingStore, StoreError};
+use super::{conversation_review, MeetingStore, StoreError};
 use crate::meeting::people_types::PersonPhotoProvenance;
-use crate::meeting::types::MeetingSessionId;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -81,11 +80,17 @@ fn people_in(connection: &Connection) -> Result<Vec<MemoryPerson>, StoreError> {
     let mut rows = statement.query([MAX_PHOTO_BYTES])?;
     let mut people = Vec::new();
     while let Some(row) = rows.next()? {
-        let png: Option<Vec<u8>> = row.get(2)?;
-        let provenance: Option<String> = row.get(3)?;
+        let png = row
+            .get_ref(2)?
+            .as_blob_or_null()
+            .map_err(|_| StoreError::Corrupt)?;
+        let provenance = row
+            .get_ref(3)?
+            .as_str_or_null()
+            .map_err(|_| StoreError::Corrupt)?;
         let photo_png_base64 = match (png, provenance) {
             (Some(png), Some(provenance)) => {
-                serde_json::from_str::<PersonPhotoProvenance>(&provenance)
+                serde_json::from_str::<PersonPhotoProvenance>(provenance)
                     .map_err(|_| StoreError::Corrupt)?;
                 Some(STANDARD.encode(png))
             }
@@ -126,22 +131,19 @@ fn attributions_in(connection: &Connection) -> Result<Vec<MemoryAttribution>, St
 
 fn bookmarks_in(connection: &Connection) -> Result<Vec<MemoryBookmark>, StoreError> {
     let mut statement = connection.prepare(
-        "SELECT DISTINCT session.id FROM conversation_bookmarks bookmark
-           JOIN meeting_sessions session ON session.id = bookmark.session_id
-          WHERE session.phase != 'deleting' ORDER BY session.id",
+        "SELECT b.bookmark_id, b.session_id, b.start_offset_ns, b.label, b.kind, b.created_at_utc_ms
+           FROM conversation_bookmarks b JOIN meeting_sessions s ON s.id = b.session_id
+          WHERE s.phase != 'deleting' ORDER BY s.id, b.start_offset_ns, b.bookmark_id",
     )?;
     let mut rows = statement.query([])?;
     let mut bookmarks = Vec::new();
     while let Some(row) = rows.next()? {
-        let meeting_id: String = row.get(0)?;
-        let session_id = MeetingSessionId::from_uuid(parse_uuid(&meeting_id)?);
-        for bookmark in conversation_review::export_bookmarks_in(connection, session_id)? {
-            bookmarks.push(MemoryBookmark {
-                meeting_id: bookmark.session_id.uuid().to_string(),
-                start_offset_ns: bookmark.start_offset_ns,
-                label: bookmark.label,
-            });
-        }
+        let bookmark = conversation_review::bookmark_from_row(row)?;
+        bookmarks.push(MemoryBookmark {
+            meeting_id: bookmark.session_id.uuid().to_string(),
+            start_offset_ns: bookmark.start_offset_ns,
+            label: bookmark.label,
+        });
     }
     Ok(bookmarks)
 }

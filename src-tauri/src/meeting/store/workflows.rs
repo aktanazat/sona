@@ -15,7 +15,7 @@ use crate::meeting::workflow_types::{
 use chrono::{DateTime, Local, NaiveDate, TimeZone};
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension, TransactionBehavior};
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
 const SCHEMA_VERSION: u32 = 1;
@@ -579,29 +579,48 @@ pub(in crate::meeting::store) fn workflow_succeeded_for_session_in(
     workflow_id: WorkflowId,
     session_id: MeetingSessionId,
 ) -> Result<bool, StoreError> {
+    any_successful_session_in(connection, workflow_id, |id| id == session_id)
+}
+
+pub(in crate::meeting::store) fn successful_workflow_sessions_in(
+    connection: &Connection,
+    workflow_id: WorkflowId,
+) -> Result<HashSet<MeetingSessionId>, StoreError> {
+    let mut ids = HashSet::new();
+    any_successful_session_in(connection, workflow_id, |id| {
+        ids.insert(id);
+        false
+    })?;
+    Ok(ids)
+}
+
+fn any_successful_session_in(
+    connection: &Connection,
+    workflow_id: WorkflowId,
+    mut visit: impl FnMut(MeetingSessionId) -> bool,
+) -> Result<bool, StoreError> {
     if !workflow_enabled_in(connection, workflow_id)? {
         return Ok(false);
     }
     let mut statement = connection.prepare(
         "SELECT e.payload_json
-           FROM workflow_runs r
-           JOIN workflow_events e ON e.id = r.event_id
+           FROM workflow_runs r JOIN workflow_events e ON e.id = r.event_id
           WHERE r.workflow_id = ?1 AND r.status = 'ok'",
     )?;
-    let payloads = statement
-        .query_map([workflow_id.as_str()], |row| row.get::<_, String>(0))?
-        .collect::<Result<Vec<_>, _>>()?;
-    Ok(payloads.into_iter().any(|payload| {
-        serde_json::from_str::<Value>(&payload)
+    let mut rows = statement.query([workflow_id.as_str()])?;
+    while let Some(row) = rows.next()? {
+        let payload = row.get_ref(0)?.as_str().map_err(|_| StoreError::Corrupt)?;
+        let session = serde_json::from_str::<Value>(payload)
             .ok()
-            .and_then(|payload| {
-                payload
-                    .get("session_id")
-                    .and_then(Value::as_str)
-                    .and_then(|value| Uuid::parse_str(value).ok())
-            })
-            .is_some_and(|value| value == session_id.uuid())
-    }))
+            .and_then(|value| Uuid::parse_str(value.get("session_id")?.as_str()?).ok());
+        if session
+            .map(MeetingSessionId::from_uuid)
+            .is_some_and(&mut visit)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 pub(in crate::meeting::store) fn workflow_succeeded_for_calendar_event_in(

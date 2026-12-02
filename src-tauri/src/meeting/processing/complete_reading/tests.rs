@@ -4,6 +4,31 @@ mod tests {
     use serde_json::{json, Value};
     use std::sync::atomic::AtomicUsize;
 
+    fn notes(
+        generator: &dyn MeetingTextGenerator,
+        evidence: &ArtifactEvidence,
+        speakers: &HashMap<String, &str>,
+        prompt: &str,
+        check: impl Fn() -> Result<(), RunFailure>,
+    ) -> Result<GeneratedMeetingArtifacts, ReadingError> {
+        super::super::notes(
+            generator, evidence, &ReadingSources::new(&evidence.transcript), speakers, prompt, check,
+        )
+    }
+
+    fn ledger(
+        generator: &dyn MeetingTextGenerator,
+        evidence: &ArtifactEvidence,
+        speakers: &HashMap<String, &str>,
+        haystack: &str,
+        check: impl Fn() -> Result<(), RunFailure>,
+    ) -> Result<MeetingLedger, ReadingError> {
+        super::super::ledger(
+            generator, evidence, &ReadingSources::new(&evidence.transcript), speakers, haystack,
+            check,
+        )
+    }
+
     /// The reply to a request grouping an outline's topics: every topic is a
     /// subject of its own.
     fn no_topic_groups(pack: &str) -> Option<String> {
@@ -484,7 +509,9 @@ mod tests {
         );
         let prompt =
             artifact_system_prompt(&evidence.template, false, MeetingNotesLanguage::default());
-        let notes = notes(&generator, &evidence, &HashMap::new(), &prompt, || Ok(()))
+        let sources = ReadingSources::new(&evidence.transcript);
+        let speakers = HashMap::new();
+        let notes = super::super::notes(&generator, &evidence, &sources, &speakers, &prompt, || Ok(()))
             .expect("complete notes");
         assert_eq!(notes.decisions.len(), 3);
         assert_eq!(
@@ -503,8 +530,10 @@ mod tests {
         assert!(notes.action_items[0].text.text.contains("Monday"));
         let haystack =
             ledger::fold_haystack(evidence.transcript.iter().map(|item| item.text.as_str()));
-        let ledger = ledger(&generator, &evidence, &HashMap::new(), &haystack, || Ok(()))
-            .expect("complete ledger");
+        let ledger = super::super::ledger(
+            &generator, &evidence, &sources, &speakers, &haystack, || Ok(()),
+        )
+        .expect("complete ledger");
         assert_eq!(
             ledger
                 .threads
@@ -619,7 +648,8 @@ mod tests {
         let mut evidence = evidence();
         evidence.transcript.truncate(1);
         evidence.transcript[0].text = "会話 quoted \"speech\"\n".repeat(2_000);
-        let scope = SourceScope::new(&evidence.transcript).expect("original unicode source");
+        let sources = ReadingSources::new(&evidence.transcript);
+        let scope = SourceScope::new(&sources).expect("original unicode source");
         let packs =
             notes_packs(&evidence, &scope, &HashMap::new(), 700).expect("sectioned unicode turn");
         let mut recovered = String::new();
@@ -958,7 +988,8 @@ mod tests {
     #[test]
     fn cited_summary_lines_can_be_reconciled_without_an_oversized_indivisible_block() {
         let evidence = evidence();
-        let scope = SourceScope::new(&evidence.transcript).expect("original source identities");
+        let sources = ReadingSources::new(&evidence.transcript);
+        let scope = SourceScope::new(&sources).expect("original source identities");
         let raw = RawArtifactOutput {
             summary: (0..12)
                 .map(|index| RawCitedText {
@@ -982,7 +1013,7 @@ mod tests {
         };
         let section = validate_artifact_output(
             &raw,
-            &evidence.transcript,
+            &sources,
             &HashMap::new(),
             &evidence.template,
         )
@@ -1970,7 +2001,7 @@ mod tests {
         .expect("joined notes");
         let content = validate_artifact_output(
             &raw,
-            &evidence.transcript,
+            &ReadingSources::new(&evidence.transcript),
             &HashMap::new(),
             &evidence.template,
         )
@@ -2013,6 +2044,7 @@ mod tests {
     fn notes_joined_as_written_hold_an_item_parts_repeat_once() {
         let evidence = evidence();
         let cited = |index: usize, text: &str| json!({"text": text, "citations": [evidence.transcript[index].citation.entity_id]});
+        let sources = ReadingSources::new(&evidence.transcript);
         let section = |decisions: Vec<Value>, risks: Vec<Value>| {
             let raw: RawArtifactOutput = serde_json::from_value(json!({
                 "summary": [cited(0, "The release was planned.")], "outline": [],
@@ -2022,7 +2054,7 @@ mod tests {
             .expect("section notes");
             let content = validate_artifact_output(
                 &raw,
-                &evidence.transcript,
+                &sources,
                 &HashMap::new(),
                 &evidence.template,
             )
@@ -2038,6 +2070,7 @@ mod tests {
             ],
             Vec::new(),
             &evidence,
+            &sources,
         )
         .expect("notes joined as written");
         let decisions: Vec<_> = content
@@ -2061,6 +2094,7 @@ mod tests {
         evidence
             .template
             .use_handwritten_outline("# Release choices\n# Open items");
+        let sources = ReadingSources::new(&evidence.transcript);
         let section = |index: usize, title: &str| {
             let id = &evidence.transcript[index].citation.entity_id;
             let raw: RawArtifactOutput = serde_json::from_value(json!({
@@ -2072,7 +2106,7 @@ mod tests {
             .expect("section notes");
             let content = validate_artifact_output(
                 &raw,
-                &evidence.transcript,
+                &sources,
                 &HashMap::new(),
                 &evidence.template,
             )
@@ -2087,6 +2121,7 @@ mod tests {
             ],
             Vec::new(),
             &evidence,
+            &sources,
         )
         .expect("notes joined as written");
         let headings: Vec<_> = content
@@ -2101,7 +2136,8 @@ mod tests {
     fn a_notes_row_names_its_speaker_and_not_its_meeting() {
         let mut evidence = evidence();
         evidence.transcript.truncate(2);
-        let scope = SourceScope::new(&evidence.transcript).expect("original sources");
+        let sources = ReadingSources::new(&evidence.transcript);
+        let scope = SourceScope::new(&sources).expect("original sources");
         let speakers =
             HashMap::from([(evidence.transcript[1].citation.entity_id.clone(), "Casey")]);
         let packs = notes_packs(&evidence, &scope, &speakers, 6_000).expect("one notes part");
@@ -2116,7 +2152,8 @@ mod tests {
     #[test]
     fn a_meeting_longer_than_one_notes_part_is_cut_into_even_parts() {
         let evidence = evidence();
-        let scope = SourceScope::new(&evidence.transcript).expect("original sources");
+        let sources = ReadingSources::new(&evidence.transcript);
+        let scope = SourceScope::new(&sources).expect("original sources");
         let speakers = HashMap::new();
         let whole = notes_packs(&evidence, &scope, &speakers, usize::MAX).expect("one part");
         assert_eq!(whole.len(), 1);
@@ -2524,14 +2561,15 @@ mod tests {
             "key_questions": [], "risks": [], "follow_up_draft": cited(159)
         }))
         .expect("returning decision fixture");
+        let sources = ReadingSources::new(&evidence.transcript);
         let section = validate_artifact_output(
             &raw,
-            &evidence.transcript,
+            &sources,
             &HashMap::new(),
             &evidence.template,
         )
         .expect("cited returning decisions");
-        let scope = SourceScope::new(&evidence.transcript).expect("original sources");
+        let scope = SourceScope::new(&sources).expect("original sources");
         let decisions: Vec<Value> = notes_facts(&raw.summary, &section, &scope)
             .expect("chronological note facts")
             .iter()
@@ -2576,14 +2614,15 @@ mod tests {
             "follow_up_draft": cited("No follow-up was agreed.", 0)
         }))
         .expect("separately cited narrative fixture");
+        let sources = ReadingSources::new(&evidence.transcript);
         let section = validate_artifact_output(
             &raw,
-            &evidence.transcript,
+            &sources,
             &HashMap::new(),
             &evidence.template,
         )
         .expect("valid narrative");
-        let scope = SourceScope::new(&evidence.transcript).expect("original sources");
+        let scope = SourceScope::new(&sources).expect("original sources");
         let rows: Vec<Value> = notes_facts(&raw.summary, &section, &scope)
             .expect("compacted narrative facts")
             .iter()
@@ -3019,6 +3058,33 @@ mod tests {
     }
 
     #[test]
+    fn a_ledger_rejects_a_group_citation_created_only_for_notes() {
+        let mut evidence = evidence();
+        evidence.transcript.truncate(2);
+        let sources = ReadingSources::new(&evidence.transcript);
+        let notes = SourceScope::new(&sources).expect("notes source scope");
+        let ledger = SourceScope::new(&sources).expect("ledger source scope");
+        let positions = [0, 1].into_iter().collect();
+        let notes_ids = serde_json::to_value(SourceIndexes(&notes, &positions)).unwrap();
+        let mut restored = citation_ids(&notes_ids);
+        notes.restore_ids(&mut restored).expect("notes group exists");
+        assert_eq!(restored, source_ids(&evidence));
+
+        let mut reply: RawLedgerOutput = serde_json::from_value(json!({
+            "headline": "A decision was made.", "threads": [{
+                "topic": "Decision", "state": "decided", "substantive": true, "owner": null,
+                "receipt": {"quote": evidence.transcript[0].text, "speaker": null, "citations": notes_ids}
+            }],
+            "open_loops": [], "commitments": [], "stances": [], "caveats": []
+        }))
+        .expect("well-formed ledger");
+        assert_eq!(
+            ledger.restore_ledger(&mut reply),
+            Err(ReplyRule::UnknownCitation.on("threads.receipt"))
+        );
+    }
+
+    #[test]
     fn a_grouped_ledger_receipt_keeps_all_sources_beyond_the_thread_row_limit() {
         let mut evidence = evidence();
         evidence.transcript.truncate(96);
@@ -3059,9 +3125,10 @@ mod tests {
             .map(|turn| turn.citation.entity_id.clone())
             .collect();
         ids.push(uuid::Uuid::from_u128(9001).to_string());
-        let index = transcript_citation_index(&evidence.transcript).expect("all original sources");
+        let sources = ReadingSources::new(&evidence.transcript);
+        let index = sources.citations().expect("all original sources");
         assert!(
-            resolve_citations(&ids, &index, "threads.receipt").is_err(),
+            resolve_citations(&ids, index, "threads.receipt").is_err(),
             "a foreign source after the first page is still rejected"
         );
     }
