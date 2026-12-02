@@ -41,10 +41,13 @@ final class MeetingLiveTests: XCTestCase {
         XCTAssertEqual(reading.segments.map(\.text), ["turn 0", "turn 3", "turn 1", "turn 2", "turn 4"])
 
         let request = try JSONEncoder().encode(MeetingProvisionalRequest(sessionId: "fixture", after: reading.cursor))
-        let decoded = try XCTUnwrap(JSONSerialization.jsonObject(with: request) as? [String: Any])
-        let after = try XCTUnwrap(decoded["after"] as? [String: Any])
-        XCTAssertEqual((after["stream_id"] as? String)?.lowercased(), stream)
-        XCTAssertEqual(after["next_ordinal"] as? Int, 5)
+        struct Wire: Decodable {
+            struct Cursor: Decodable { let stream_id: String; let next_ordinal: Int }
+            let after: Cursor
+        }
+        let after = try JSONDecoder().decode(Wire.self, from: request).after
+        XCTAssertEqual(after.stream_id.lowercased(), stream)
+        XCTAssertEqual(after.next_ordinal, 5)
     }
 
     func testReplacementDropsOldWordsAndStopLeavesNoReplayCursor() throws {

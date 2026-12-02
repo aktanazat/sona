@@ -262,7 +262,13 @@ pub(crate) fn read<Tz: TimeZone>(
     lexicon: &Lexicon,
     now: &DateTime<Tz>,
 ) -> Option<Reading> {
-    let all = words(text.trim().trim_end_matches(['.', '!', '?']));
+    let text = text.trim().trim_end_matches(['.', '!', '?']);
+    let all = words(text);
+    let (start, verb) = command_start(&all)?;
+    read_command(text, &all[start + 1..], verb, lexicon, now)
+}
+
+fn command_start(all: &[Word<'_>]) -> Option<(usize, Verb)> {
     let start = all
         .iter()
         .position(|word| !LEAD_INS.contains(&word.key.as_str()))?;
@@ -270,7 +276,16 @@ pub(crate) fn read<Tz: TimeZone>(
         .iter()
         .find(|(said, _)| all[start].key == *said)
         .map(|(_, verb)| *verb)?;
-    let rest = &all[start + 1..];
+    Some((start, verb))
+}
+
+fn read_command<Tz: TimeZone>(
+    text: &str,
+    rest: &[Word<'_>],
+    verb: Verb,
+    lexicon: &Lexicon,
+    now: &DateTime<Tz>,
+) -> Option<Reading> {
     let (selection, change, summary, due_at) = target(verb, rest, text, lexicon, now)?;
     let mut reading = select(selection, lexicon)?;
     if matches!(verb, Verb::Push) {
@@ -769,11 +784,16 @@ pub(crate) async fn command_preview(
     text: &str,
     selection: &[String],
 ) -> Result<Option<WorkCommand>, String> {
+    let command_text = text.trim().trim_end_matches(['.', '!', '?']);
+    let all = words(command_text);
+    let Some((start, verb)) = command_start(&all) else {
+        return Ok(None);
+    };
     let user_name = meetings.user_name();
     let now = Local::now();
     with_meetings(history, meetings, |history, meeting_conn| {
         let lexicon = Lexicon::read(history, meeting_conn)?;
-        read(text, &lexicon, &now)
+        read_command(command_text, &all[start + 1..], verb, &lexicon, &now)
             .map(|reading| {
                 preview(
                     history,
