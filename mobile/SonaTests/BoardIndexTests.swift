@@ -99,6 +99,94 @@ final class BoardIndexTests: XCTestCase {
         XCTAssertEqual(index.sections()[0].tiles[0].card, user)
     }
 
+    func testRetryExposesDurableProfileWithoutPublishingPartialBoard() async throws {
+        let root = FileManager.default.temporaryDirectory.appending(path: "board-\(UUID())")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let vaultId = "vault_board"
+        let vaultRoot = Data(repeating: 7, count: 32)
+        let indexFile = root.appending(path: "index.json")
+        var initial = BoardIndex(vaultId: vaultId, cursor: "cursor_before")
+        initial.heads["t-visible"] = head(.thought(thought(capturedAt: 123)))
+        initial.heads["profile"] = head(.dictationProfile(.empty))
+        try JSONEncoder().encode(initial).write(to: indexFile)
+
+        var profile = DictationProfile.empty
+        profile.vocabulary = [.init(spoken: "project east", written: "Project EAST")]
+        let plaintext = try JSONEncoder().encode(profile)
+        func seal(_ bytes: Data, as kind: ObjectContentKind) throws -> Data {
+            try sealObjectRevisionPayload(
+                vaultRoot: vaultRoot,
+                context: ObjectRevisionCryptoContext(
+                    vaultId: vaultId, objectId: "profile", revisionId: "rev_new",
+                    index: 0, total: 1, contentKind: kind, sourceFormat: DictationProfile.sourceFormat
+                ),
+                nonce: Data(repeating: 0, count: 12),
+                plaintext: bytes
+            )
+        }
+        let chunk = try seal(plaintext, as: .chunk)
+        let manifest = try seal(JSONSerialization.data(withJSONObject: [
+            "version": 1, "source_format": DictationProfile.sourceFormat, "chunk_count": 1,
+            "plaintext_bytes": plaintext.count, "plaintext_sha256": sha256Base64URL(plaintext),
+        ]), as: .manifest)
+        let manifestResponse = try JSONSerialization.data(withJSONObject: [
+            "manifest": Base64URL.encode(manifest),
+            "envelope": [
+                "object_id": "profile", "revision_id": "rev_new", "chunk_count": 1,
+                "crypto_version": 1, "manifest_sha256": sha256Base64URL(manifest),
+                "total_bytes": chunk.count, "writer_device_id": "fixture_mac",
+            ],
+        ])
+        let page = Data("""
+            {"changes":[
+              {"object_id":"profile","revision_id":"rev_new","sequence":1,"tombstone":false},
+              {"object_id":"t-visible","revision_id":"rev_deleted","sequence":2,"tombstone":true}
+            ],"has_more":true,"next_cursor":"cursor_partial"}
+            """.utf8)
+        let worker = try await FakeWorker.start { target in
+            switch target {
+            case "/v1/objects/profile/revisions/rev_new/manifest": return (200, manifestResponse)
+            case "/v1/objects/profile/revisions/rev_new/chunks/0": return (200, chunk)
+            default:
+                if target.hasPrefix("/v1/changes?"), target.contains("cursor=cursor_before") { return (200, page) }
+                if target.hasPrefix("/v1/changes?"), target.contains("cursor=cursor_partial") {
+                    return (503, Data(#"{"code":"dependency_unavailable"}"#.utf8))
+                }
+                return (404, Data(#"{"code":"not_found"}"#.utf8))
+            }
+        }
+        defer { worker.stop() }
+        let credentials = VaultCredentials(
+            endpoint: "http://127.0.0.1:\(worker.port)",
+            vaultId: vaultId,
+            vaultRootBase64URL: Base64URL.encode(vaultRoot)
+        )
+        let reader = VaultReader(root: root, identity: .mint(), credentials: credentials)
+        await assertNextPageUnavailable(reader)
+        let durable = try JSONDecoder().decode(BoardIndex.self, from: Data(contentsOf: indexFile))
+        XCTAssertEqual(durable.cursor, "cursor_partial")
+        XCTAssertEqual(durable.dictationProfile, profile)
+        let retry = await reader.resumeState()
+        XCTAssertEqual(retry.profile?.apply(to: "project east"), "Project EAST")
+        XCTAssertEqual(retry.board?.sections().flatMap(\.tiles).map(\.id), ["t-visible"])
+        await assertNextPageUnavailable(reader)
+        let board = await reader.current()
+        XCTAssertEqual(board?.sections().flatMap(\.tiles).map(\.id), ["t-visible"])
+    }
+
+    private func assertNextPageUnavailable(
+        _ reader: VaultReader, file: StaticString = #filePath, line: UInt = #line
+    ) async {
+        do {
+            _ = try await reader.sync()
+            XCTFail("The next page should fail", file: file, line: line)
+        } catch {
+            XCTAssertEqual(error as? CompanionError, .api(code: "dependency_unavailable", status: 503),
+                           file: file, line: line)
+        }
+    }
+
     // MARK: - Fixtures
 
     private func head(_ object: BoardObject) -> BoardHead {

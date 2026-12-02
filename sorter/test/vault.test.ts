@@ -55,7 +55,7 @@ let root: string | null = null;
 
 test("an empty unchanged page leaves the feed file alone, but an advanced cursor is durable", async () => {
   let cursor = "cursor_one";
-  server = Bun.serve({ port: 0, fetch: () => Response.json({
+  server = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: () => Response.json({
     changes: [], has_more: false, high_water: 1, next_cursor: cursor,
   }) });
   root = await mkdtemp(join("/private/var/tmp", "sona-sorter-test-"));
@@ -86,6 +86,7 @@ test("a manifest read that fails in transit leaves the card unread, not indexed 
   let manifestReads = 0;
   server = Bun.serve({
     port: 0,
+    hostname: "127.0.0.1",
     fetch: (request) => {
       const path = new URL(request.url).pathname;
       if (path === "/v1/changes") {
@@ -157,33 +158,12 @@ test("a manifest read that fails in transit leaves the card unread, not indexed 
 test("a card another sorter committed first is taken as filed, not retried", async () => {
   const thoughtId = "thought_voice_01";
   const thoughtRevision = "thought_rev_voice_01";
-  const plaintext = canonicalJson({
-    audio: null,
-    captured_at_utc_ms: 1_700_000_000_000,
-    device_id: "phone_device_01",
-    format_version: 1,
-    images: [],
-    kind: "thought",
-    link: null,
-    origin: "voice",
-    text: "",
-  });
-  const manifest = await encryptObjectRevisionPayload({
-    contentKind: "manifest",
-    index: 0,
-    nonce: new Uint8Array(12).fill(3),
-    objectId: thoughtId,
-    plaintext,
-    revisionId: thoughtRevision,
-    sourceFormat: THOUGHT_SOURCE_FORMAT,
-    total: 1,
-    vaultId: KEYS.vaultId,
-    vaultRoot: KEYS.vaultRoot,
-  });
+  const manifest = await thoughtReply(thoughtId, thoughtRevision, "", null);
   const committed: string[] = [];
   let cancellations = 0;
   server = Bun.serve({
     port: 0,
+    hostname: "127.0.0.1",
     fetch: async (request) => {
       const path = new URL(request.url).pathname;
       if (request.method === "DELETE") {
@@ -208,22 +188,7 @@ test("a card another sorter committed first is taken as filed, not retried", asy
           next_cursor: "cursor_after_1",
         });
       }
-      if (path.endsWith("/manifest")) {
-        return Response.json({
-          envelope: {
-            chunk_count: 1,
-            crypto_version: 1,
-            manifest_sha256: await sha256Base64Url(manifest),
-            object_id: thoughtId,
-            parent_revision_id: null,
-            revision_id: thoughtRevision,
-            total_bytes: 0,
-            writer_device_id: "phone_device_01",
-            writer_signature: "unused",
-          },
-          manifest: base64UrlEncode(manifest),
-        });
-      }
+      if (path.endsWith("/manifest")) return Response.json(manifest);
       if (path === "/v1/uploads") {
         const plan = z
           .object({
@@ -271,6 +236,120 @@ test("a card another sorter committed first is taken as filed, not retried", asy
   expect(cancellations).toBe(1);
   expect((await state.feed()).attempts).toStrictEqual({});
 });
+
+test("a thought tombstoned after it was folded is not sent to the model", async () => {
+  const thoughtId = "thought_deleted_01";
+  const thoughtRevision = "thought_rev_deleted_01";
+  const manifest = await thoughtReply(
+    thoughtId,
+    thoughtRevision,
+    "Fixture text to keep private",
+    "https://example.invalid/private-note",
+  );
+  const manifestPath = `/v1/objects/${thoughtId}/revisions/${thoughtRevision}/manifest`;
+  const prompts: string[] = [];
+  let deleted = false;
+  server = Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    fetch: async (request) => {
+      const url = new URL(request.url);
+      if (url.pathname === "/v1/changes") {
+        const cursor = url.searchParams.get("cursor");
+        const first = cursor === null;
+        // The phone deletes the thought after this last page was sampled.
+        if (cursor === "cursor_after_1") deleted = true;
+        return Response.json({
+          changes: first
+            ? [
+                {
+                  object_id: thoughtId,
+                  revision_id: thoughtRevision,
+                  sequence: 1,
+                  tombstone: false,
+                },
+              ]
+            : [],
+          has_more: first,
+          high_water: 1,
+          next_cursor: "cursor_after_1",
+        });
+      }
+      if (url.pathname === manifestPath) {
+        return deleted
+          ? Response.json({ code: "not_found" }, { status: 404 })
+          : Response.json(manifest);
+      }
+      if (url.pathname === "/chat/completions") {
+        prompts.push(await request.text());
+        return new Response(null, { status: 500 });
+      }
+      return new Response(null, { status: 404 });
+    },
+  });
+  root = await mkdtemp(join("/private/var/tmp", "sona-sorter-test-"));
+  const state = new StateDir(root);
+  const endpoint = `http://localhost:${server.port}`;
+  const sorter = new Sorter({
+    client: new CompanionClient(endpoint, IDENTITY, KEYS.vaultId),
+    identity: IDENTITY,
+    keys: KEYS,
+    log: () => undefined,
+    model: { apiKey: "test-key", baseUrl: endpoint, model: "m" },
+    state,
+  });
+
+  expect(await sorter.pass()).toStrictEqual({ sorted: 0, synced: 1 });
+  expect(prompts).toStrictEqual([]);
+  const feed = await state.feed();
+  expect(feed.objects[thoughtId]).toBeUndefined();
+  expect(feed.attempts[thoughtId]).toBeUndefined();
+});
+
+async function thoughtReply(
+  thoughtId: string,
+  thoughtRevision: string,
+  text: string,
+  link: string | null,
+) {
+  const plaintext = canonicalJson({
+    audio: null,
+    captured_at_utc_ms: 1_700_000_000_000,
+    device_id: "phone_device_01",
+    format_version: 1,
+    images: [],
+    kind: "thought",
+    link: link === null ? null : { url: link },
+    origin: "voice",
+    text,
+  });
+  const manifest = await encryptObjectRevisionPayload({
+    contentKind: "manifest",
+    index: 0,
+    nonce: new Uint8Array(12).fill(3),
+    objectId: thoughtId,
+    plaintext,
+    revisionId: thoughtRevision,
+    sourceFormat: THOUGHT_SOURCE_FORMAT,
+    total: 1,
+    vaultId: KEYS.vaultId,
+    vaultRoot: KEYS.vaultRoot,
+  });
+  return {
+    envelope: {
+      chunk_count: 1,
+      crypto_version: 1,
+      manifest_sha256: await sha256Base64Url(manifest),
+      object_id: thoughtId,
+      parent_revision_id: null,
+      revision_id: thoughtRevision,
+      total_bytes: 0,
+      writer_device_id: "phone_device_01",
+      writer_signature: "unused",
+    },
+    manifest: base64UrlEncode(manifest),
+  };
+}
 
 test("a thought's card object id is the one the Mac derives", async () => {
   expect(await cardObjectId("thought_01")).toBe(

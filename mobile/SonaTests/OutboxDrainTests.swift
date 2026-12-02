@@ -316,7 +316,7 @@ final class OutboxDrainTests: XCTestCase {
 
 /// Idempotency keys replay their first body and refuse another, a chunk must match the
 /// digest its plan named, and a purged upload answers `upload_incomplete`.
-private final class FakeWorker: @unchecked Sendable {
+final class FakeWorker: @unchecked Sendable {
     let port: UInt16
     var purgeFirstUpload: Bool {
         get { lock.withLock { purgesFirstUpload } }
@@ -344,6 +344,7 @@ private final class FakeWorker: @unchecked Sendable {
     }
 
     private let listener: NWListener
+    private let get: (@Sendable (String) -> (Int, Data))?
     private let lock = NSLock()
     private var chunkDigests: [String: [Int: String]] = [:]
     private var keyedBodies: [String: String] = [:]
@@ -359,12 +360,13 @@ private final class FakeWorker: @unchecked Sendable {
     private var chunksInFlight = 0
     private var mostChunks = 0
 
-    private init(listener: NWListener, port: UInt16) {
+    private init(listener: NWListener, port: UInt16, get: (@Sendable (String) -> (Int, Data))?) {
         self.listener = listener
         self.port = port
+        self.get = get
     }
 
-    static func start() async throws -> FakeWorker {
+    static func start(get: (@Sendable (String) -> (Int, Data))? = nil) async throws -> FakeWorker {
         let parameters = NWParameters.tcp
         parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
         let listener = try NWListener(using: parameters)
@@ -385,7 +387,7 @@ private final class FakeWorker: @unchecked Sendable {
             listener.newConnectionHandler = { _ in }
             listener.start(queue: queue)
         }
-        let worker = FakeWorker(listener: listener, port: port)
+        let worker = FakeWorker(listener: listener, port: port, get: get)
         listener.newConnectionHandler = { [worker] connection in
             connection.start(queue: queue)
             worker.read(connection, buffer: Data())
@@ -408,6 +410,13 @@ private final class FakeWorker: @unchecked Sendable {
             var buffer = buffer
             if let data { buffer.append(data) }
             if let request = Request(buffer) {
+                if request.method == "GET", let get {
+                    let (status, body) = get(request.target)
+                    connection.send(content: Self.response(status, body), completion: .contentProcessed { _ in
+                        connection.cancel()
+                    })
+                    return
+                }
                 let drop = lock.withLock {
                     guard request.method == "PUT", dropsFirstChunk else { return false }
                     dropsFirstChunk = false
@@ -427,7 +436,7 @@ private final class FakeWorker: @unchecked Sendable {
                 }
                 let respond = {
                     if chunk { self.lock.withLock { self.chunksInFlight -= 1 } }
-                    connection.send(content: Self.response(status, body), completion: .contentProcessed { _ in
+                    connection.send(content: Self.response(status, Data(body.utf8)), completion: .contentProcessed { _ in
                         connection.cancel()
                     })
                 }
@@ -495,8 +504,7 @@ private final class FakeWorker: @unchecked Sendable {
         return (status, #"{"code":"\#(code)","request_id":"request","retryable":false}"#)
     }
 
-    private static func response(_ status: Int, _ body: String) -> Data {
-        let bytes = Data(body.utf8)
+    private static func response(_ status: Int, _ bytes: Data) -> Data {
         let head = "HTTP/1.1 \(status) Status\r\nContent-Type: application/json\r\n"
             + "Content-Length: \(bytes.count)\r\nConnection: close\r\n\r\n"
         return Data(head.utf8) + bytes
@@ -516,7 +524,8 @@ private final class FakeWorker: @unchecked Sendable {
 
     private struct Request {
         let method: String
-        let path: String
+        let target: String
+        var path: String { String(target.prefix { $0 != "?" }) }
         let idempotencyKey: String?
         let body: Data
 
@@ -537,7 +546,7 @@ private final class FakeWorker: @unchecked Sendable {
             let length = Int(headers["content-length"] ?? "0") ?? 0
             guard buffer.count - end.upperBound >= length else { return nil }
             method = String(start[0])
-            path = String(start[1].split(separator: "?")[0])
+            target = String(start[1])
             idempotencyKey = headers["x-sona-idempotency-key"]
             body = Data(buffer[end.upperBound..<(end.upperBound + length)])
         }

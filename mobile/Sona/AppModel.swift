@@ -1086,13 +1086,23 @@ final class AppModel: NSObject, ObservableObject {
         guard isPaired, boardState != .syncing else { return }
         boardState = .syncing
         do {
-            if board == nil { updateBoard(await reader.current()) }
-            updateBoard(try await reader.sync())
+            _ = try await syncBoard()
             boardState = .idle
             await settleToday()
         } catch {
             boardState = .offline
         }
+    }
+
+    private func syncBoard() async throws -> BoardIndex {
+        let cached = await reader.resumeState()
+        if board == nil { updateBoard(cached.board) }
+        // A saved page can carry a newer profile even when the Board cannot refresh.
+        if let profile = cached.profile { adopt(profile) }
+        let next = try await reader.sync()
+        updateBoard(next)
+        adopt(next.dictationProfile ?? .empty)
+        return next
     }
 
     /// Reads what the Mac's newest Today says about the decisions on their way, and hands
@@ -1125,16 +1135,11 @@ final class AppModel: NSObject, ObservableObject {
     }
 
     private func updateBoard(_ next: BoardIndex?) {
-        let changed = board != next
-        if changed {
-            boardSections = next?.sections() ?? []
-            boardToday = next?.workToday
-            board = next
-            updateThoughtProgress()
-        }
-        if let next, changed || keyboardProfile == nil || keyboardProfile != dictation.profile {
-            adopt(next.dictationProfile ?? .empty)
-        }
+        guard board != next else { return }
+        boardSections = next?.sections() ?? []
+        boardToday = next?.workToday
+        board = next
+        updateThoughtProgress()
     }
 
     /// The keyboard keeps the vocabulary's written forms as typed, so they reach the app
@@ -1277,9 +1282,7 @@ extension AppModel: AgentTransport {
     }
 
     func replies() async throws -> [String: AgentReplyManifest] {
-        let index = try await reader.sync()
-        updateBoard(index)
-        return index.agentReplies
+        try await syncBoard().agentReplies
     }
 
     func deleteAsk(_ askObjectId: String) async throws {
