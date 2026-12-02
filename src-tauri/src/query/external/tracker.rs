@@ -3927,6 +3927,7 @@ struct Tracker<'a> {
 /// Every task an outside caller may see, with the names to show beside them.
 struct Board {
     rows: Vec<WorkItemRow>,
+    parents: HashMap<String, ExternalWorkRef>,
     labels: Vec<WorkLabel>,
     projects: Vec<WorkProjectChoice>,
     people: Vec<WorkPersonChoice>,
@@ -3958,6 +3959,7 @@ impl Tracker<'_> {
         })
         .map_err(|message| refusal(self.history, message))?;
         Ok(Board {
+            parents: HashMap::new(),
             rows: list.items,
             labels: list.labels,
             projects: list.projects,
@@ -3977,8 +3979,7 @@ impl Tracker<'_> {
         let hidden = planning::history(self.history, |history| fence.hidden_tasks(history))
             .map_err(|message| refusal(self.history, message))?;
         list.items.retain(|row| !hidden.contains(&row.item.id));
-        list.suggestions
-            .retain(|id, _| list.items.iter().any(|row| row.item.id == *id));
+        list.suggestions.retain(|id, _| !hidden.contains(id));
         for suggestions in list.suggestions.values_mut() {
             suggestions.retain(|suggestion| !fence.hides_suggestion(suggestion));
         }
@@ -4000,7 +4001,7 @@ impl Tracker<'_> {
     }
 
     async fn list(&self, args: &ListArgs) -> Result<WorkAnswer, ExternalError> {
-        let board = self.board().await?;
+        let fence = Fence::read(self.meetings).await?;
         let read_as = match &args.where_words {
             Some(text) => Some(self.where_words(text).await?),
             None => None,
@@ -4017,43 +4018,91 @@ impl Tracker<'_> {
             },
             |view| view.query.clone(),
         );
-        let mut query = args.filters.narrow(&board, base)?;
-        if let Some(read_as) = &read_as {
-            if args.view.is_none()
-                && args.filters.status.is_empty()
-                && (read_as.names(WorkFilterField::Status)
-                    || read_as.names(WorkFilterField::Completed))
-            {
-                query.statuses = None;
+        let resolve = |board: &Board| -> Result<WorkQuery, ExternalError> {
+            let mut query = args.filters.narrow(board, base)?;
+            if let Some(read_as) = &read_as {
+                if args.view.is_none()
+                    && args.filters.status.is_empty()
+                    && (read_as.names(WorkFilterField::Status)
+                        || read_as.names(WorkFilterField::Completed))
+                {
+                    query.statuses = None;
+                }
+                query.filters.extend(read_as.conditions());
             }
-            query.filters.extend(read_as.conditions());
-        }
-        if let Some(delegate) = args.delegate.as_deref().map(str::trim) {
-            let (op, value) = if delegate.eq_ignore_ascii_case("any") {
-                (WorkFilterOp::IsNot, "none")
-            } else {
-                (WorkFilterOp::Is, delegate)
-            };
-            query.filters.push(
-                WorkCondition {
-                    field: WorkFilterField::Delegate,
-                    op,
-                    values: vec![value.to_owned()],
+            if let Some(delegate) = args.delegate.as_deref().map(str::trim) {
+                let (op, value) = if delegate.eq_ignore_ascii_case("any") {
+                    (WorkFilterOp::IsNot, "none")
+                } else {
+                    (WorkFilterOp::Is, delegate)
+                };
+                query.filters.push(
+                    WorkCondition {
+                        field: WorkFilterField::Delegate,
+                        op,
+                        values: vec![value.to_owned()],
+                    }
+                    .into(),
+                );
+            }
+            if args.repeating {
+                query.filters.push(
+                    WorkCondition {
+                        field: WorkFilterField::Repeat,
+                        op: WorkFilterOp::Is,
+                        values: vec!["set".to_owned()],
+                    }
+                    .into(),
+                );
+            }
+            Ok(query)
+        };
+        let user_name = self.meetings.user_name();
+        let now = now_ms();
+        let mut bad_filter = None;
+        let (board, mut rows) = work::with_meetings(self.history, self.meetings, |history, meetings| {
+            let hidden = fence.hidden_tasks(history)?;
+            let mut board = Board { rows: Vec::new(), parents: HashMap::new(), labels: Vec::new(),
+                projects: Vec::new(), people: Vec::new(), suggestions: BTreeMap::new(),
+                focus: items::day(history, &Local::now().date_naive().to_string())?.focus_ids,
+                repeats: HashMap::new(), fence, cycles: Vec::new() };
+            if let Some(ParentArg::Task(parent)) = &args.filters.parent {
+                use rusqlite::{OptionalExtension, ToSql};
+                let (predicate, value): (&str, &dyn ToSql) = match parent {
+                    TaskRef::Number(n) => ("number = ?1", n), TaskRef::Id(id) => ("id = ?1", id),
+                };
+                if let Some(reference) = history.query_row(&format!(
+                    "SELECT id, number, title, status FROM planning_tasks WHERE {predicate} AND trashed_at_ms IS NULL"
+                ), [value], read_task_ref).optional()?.filter(|r| !hidden.contains(&r.id)) {
+                    board.parents.insert(reference.id.clone(), reference);
                 }
-                .into(),
-            );
-        }
-        if args.repeating {
-            query.filters.push(
-                WorkCondition {
-                    field: WorkFilterField::Repeat,
-                    op: WorkFilterOp::Is,
-                    values: vec!["set".to_owned()],
+            }
+            let list = work::list_resolving(history, meetings, user_name.as_deref(), now, false, |projects, people, labels| {
+                if !args.filters.scope.project.is_empty() { board.projects = projects.to_vec(); }
+                if !args.filters.scope.owner.is_empty() || !args.filters.for_person.is_empty() { board.people = people.to_vec(); }
+                if !args.filters.scope.label.is_empty() { board.labels = labels.to_vec(); }
+                resolve(&board).map(std::borrow::Cow::Owned).map_err(|error| {
+                    bad_filter = Some(error); anyhow::anyhow!("invalid external Work filter")
+                })
+            })?;
+            let mut rows = list.items;
+            rows.retain(|row| !hidden.contains(&row.item.id));
+            board.projects = list.projects;
+            board.people = list.people;
+            board.labels = list.labels;
+            board.cycles = list.cycles;
+            let parents: HashSet<&str> = rows.iter().filter_map(|row| row.item.parent_id.as_deref())
+                .filter(|id| !hidden.contains(*id)).collect();
+            if !parents.is_empty() {
+                let mut statement = history.prepare("SELECT id, number, title, status FROM planning_tasks
+                    WHERE id IN (SELECT value FROM json_each(?1)) AND trashed_at_ms IS NULL")?;
+                for parent in statement.query_map([serde_json::to_string(&parents)?], read_task_ref)? {
+                    let parent = parent?;
+                    board.parents.insert(parent.id.clone(), parent);
                 }
-                .into(),
-            );
-        }
-        let mut rows = self.listed(&board.fence, query).await?.items;
+            }
+            Ok((board, rows))
+        }).await.map_err(|message| bad_filter.unwrap_or_else(|| refusal(self.history, message)))?;
         if !args.source.is_empty() {
             rows.retain(|row| {
                 args.source
@@ -4118,7 +4167,9 @@ impl Tracker<'_> {
         let mut rows = self.listed(&board.fence, query).await?.items;
         rows.retain(|row| row.blocked_by_open_count == 0);
         let order = args.page.row_order(None)?;
-        Ok(WorkAnswer::Page(page(rows, &args.page, order, &board, None)?))
+        Ok(WorkAnswer::Page(page(
+            rows, &args.page, order, &board, None,
+        )?))
     }
 
     async fn mine(&self, args: &MineArgs) -> Result<WorkAnswer, ExternalError> {
@@ -6933,7 +6984,18 @@ impl Filters {
         }
         if let Some(parent) = &self.parent {
             let value = match parent {
-                ParentArg::Task(task) => board.task(task)?.item.id.clone(),
+                ParentArg::Task(task) => {
+                    let reference = match task {
+                        TaskRef::Id(id) => board.parents.get(id),
+                        TaskRef::Number(n) => {
+                            board.parents.values().find(|r| r.handle == handle(*n))
+                        }
+                    };
+                    match reference {
+                        Some(reference) => reference.id.clone(),
+                        None => board.task(task)?.item.id.clone(),
+                    }
+                }
                 ParentArg::None => "none".to_owned(),
             };
             query.filters.push(
@@ -7034,6 +7096,15 @@ fn day_text(utc_ms: Option<i64>) -> String {
         .unwrap_or_else(|| "none".to_owned())
 }
 
+fn read_task_ref(row: &rusqlite::Row<'_>) -> rusqlite::Result<ExternalWorkRef> {
+    Ok(ExternalWorkRef {
+        id: row.get(0)?,
+        handle: handle(row.get(1)?),
+        title: row.get(2)?,
+        status: row.get(3)?,
+    })
+}
+
 fn task_ref_of(row: &WorkItemRow) -> ExternalWorkRef {
     ExternalWorkRef {
         id: row.item.id.clone(),
@@ -7127,11 +7198,13 @@ fn project_task(row: &WorkItemRow, board: &Board) -> ExternalWorkItem {
             ends_at_ms: block.ends_at_ms,
         }),
         repeat: row.repeat.clone(),
-        parent: item
-            .parent_id
-            .as_deref()
-            .and_then(|id| board.row(id))
-            .map(task_ref_of),
+        parent: item.parent_id.as_deref().and_then(|id| {
+            board
+                .parents
+                .get(id)
+                .cloned()
+                .or_else(|| board.row(id).map(task_ref_of))
+        }),
         sub_tasks: row.sub_tasks,
         attachment_count: row.attachment_count,
         link: task_link(&item.id),
@@ -8240,17 +8313,17 @@ mod roadmap;
 mod save;
 pub(crate) use save::MeetingFence;
 mod agent_loops;
-mod guidance;
 mod automations;
 mod dependencies;
 mod dictations;
 mod digest;
 mod feed;
+mod guidance;
+mod imports;
 mod initiatives;
 mod insights;
 mod library;
 mod meeting_review;
-mod imports;
 mod meeting_settings;
 mod planner;
 mod project_templates;

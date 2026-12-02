@@ -140,6 +140,28 @@ pub(crate) fn items(conn: &Connection, include_archived: bool) -> Result<Vec<Wor
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
+pub(super) fn in_projects(
+    conn: &Connection,
+    include_archived: bool,
+    projects: &[String],
+) -> Result<Vec<WorkItem>> {
+    let mut statement = conn.prepare(&format!(
+        "SELECT {ITEM_COLUMNS} FROM planning_tasks t
+         WHERE (t.project_id IN (SELECT value FROM json_each(?1)) OR (?2 AND t.project_id IS NULL))
+           AND (?3 OR t.archived_at_ms IS NULL) AND t.trashed_at_ms IS NULL
+         ORDER BY t.number"
+    ))?;
+    let rows = statement.query_map(
+        rusqlite::params![
+            serde_json::to_string(projects)?,
+            projects.iter().any(|id| id == "none"),
+            include_archived
+        ],
+        read_item,
+    )?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
 /// The item that tracks a meeting commitment, archived or not.
 pub(crate) fn by_source_loop(conn: &Connection, loop_id: &str) -> Result<Option<WorkItem>> {
     Ok(conn
@@ -1989,7 +2011,15 @@ mod copy_tests {
             parent_id: Some(Some(parent.to_owned())),
             ..WorkPatch::default()
         };
-        apply(conn, child, &patch, WorkActivityKind::Status, WorkActor::Me, AT).expect("nested");
+        apply(
+            conn,
+            child,
+            &patch,
+            WorkActivityKind::Status,
+            WorkActor::Me,
+            AT,
+        )
+        .expect("nested");
     }
 
     #[test]
@@ -2010,11 +2040,21 @@ mod copy_tests {
         .expect("evidence from the kept meeting");
         let kept = |_, id: &str| id == "kept-loop" || id == "kept-meeting";
 
-        let copies = copy(&conn, &parent, true, &HashSet::from([private]), WorkActor::Agent, AT + 1)
-            .expect("copies");
+        let copies = copy(
+            &conn,
+            &parent,
+            true,
+            &HashSet::from([private]),
+            WorkActor::Agent,
+            AT + 1,
+        )
+        .expect("copies");
 
         assert_eq!(
-            copies.iter().map(|copy| copy.title.as_str()).collect::<Vec<_>>(),
+            copies
+                .iter()
+                .map(|copy| copy.title.as_str())
+                .collect::<Vec<_>>(),
             ["Board prep", "Book the room"]
         );
         let hidden = super::super::drawing_on(&conn, kept).expect("the hidden tasks");
@@ -2029,8 +2069,17 @@ mod copy_tests {
         let child = task(&conn, "Pay the deposit", 1);
         under(&conn, &child, &parent);
 
-        let alone = copy(&conn, &parent, false, &HashSet::new(), WorkActor::Me, AT + 1).expect("a copy");
-        let copies = copy(&conn, &parent, true, &HashSet::new(), WorkActor::Me, AT + 2).expect("copies");
+        let alone = copy(
+            &conn,
+            &parent,
+            false,
+            &HashSet::new(),
+            WorkActor::Me,
+            AT + 1,
+        )
+        .expect("a copy");
+        let copies =
+            copy(&conn, &parent, true, &HashSet::new(), WorkActor::Me, AT + 2).expect("copies");
 
         assert_eq!(alone.len(), 1);
         assert_eq!(copies.len(), 2);
