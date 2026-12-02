@@ -174,7 +174,7 @@ final class DebugStore {
     init(core: Core) {
         self.core = core
         whatsNew = WhatsNewStore(core: core)
-        core.observe(CoreEvent.aboutSettingsChanged) { [weak self] _ in self?.reloadSettings() }
+        core.observeSettings(DebugSettingsSnapshot.self) { [weak self] _ in self?.loadSettings() }
         core.observe(CoreEvent.modelsUpdated) { [weak self] _ in self?.reloadModel() }
         core.observe(CoreEvent.modelStateChanged) { [weak self] _ in self?.reloadModel() }
     }
@@ -182,7 +182,7 @@ final class DebugStore {
     /// The first load: settings, the core's defaults, and the selected model.
     /// The log is not tailed here; `followLogs` reads it while the page is up.
     func start() async {
-        await loadSettings()
+        loadSettings()
         await loadDefaults()
         await loadModel()
     }
@@ -201,9 +201,9 @@ final class DebugStore {
         defaults?.wordCorrectionThreshold ?? Self.defaultWordCorrectionThreshold
     }
 
-    private func loadSettings() async {
+    private func loadSettings() {
         do {
-            settings = try await core.request("get_app_settings")
+            settings = try core.settings()
             error = nil
         } catch {
             self.error = error.localizedDescription
@@ -216,10 +216,6 @@ final class DebugStore {
         } catch {
             self.error = error.localizedDescription
         }
-    }
-
-    private func reloadSettings() {
-        Task { await loadSettings() }
     }
 
     func setLogLevel(_ level: LogLevel) {
@@ -420,7 +416,6 @@ final class DebugStore {
             do {
                 try await work()
                 error = nil
-                await loadSettings()
             } catch {
                 self.error = error.localizedDescription
             }

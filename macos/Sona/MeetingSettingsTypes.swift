@@ -12,8 +12,6 @@ import Foundation
 extension CoreEvent {
     /// Detection's whole state, emitted on change.
     static let meetingDetectionStatus = "detection-status"
-    /// The settings file changed. Carries nothing useful: re-read the settings.
-    static let meetingSettingsChanged = "settings-changed"
 }
 
 // MARK: - Detection
@@ -654,9 +652,9 @@ struct MeetingPromptList: Decodable {
 
 // MARK: - The settings subset these rows read
 
-/// The part of `get_app_settings` the meeting settings show. Every field is
-/// serde-defaulted on the Rust side, so every one is optional here.
-struct MeetingSettingsSnapshot: Decodable {
+struct MeetingSettingsSnapshot: SettingsProjection {
+    static let settingsKeys = wireKeys(Key.self)
+
     var digestEnabled = false
     var digestMinuteOfDay = MeetingDigestClock.defaultMinuteOfDay
     var transcriptionLanguage = "auto"
@@ -682,7 +680,7 @@ struct MeetingSettingsSnapshot: Decodable {
         agentPanelEnabled && agentPanelPaired && relayUrl != nil && relayKeyId != nil && relayPublicKey != nil
     }
 
-    private enum Key: String, CodingKey {
+    private enum Key: String, CodingKey, CaseIterable {
         case digestEnabled = "meetingDigestEnabled"
         case digestMinuteOfDay = "meetingDigestMinuteOfDay"
         case transcriptionLanguage = "meetingTranscriptionLanguage"

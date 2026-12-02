@@ -102,9 +102,6 @@ extension CoreEvent {
     static let agentPanelTurnChanged = "agent-panel://turn-changed"
     /// A settings proposal appeared, applied, was undone or was refused.
     static let agentPanelProposalChanged = "agent-panel://proposal-changed"
-    /// Carries nothing the chat can use, so it is only a cue to re-read
-    /// `get_app_settings`.
-    static let chatSettingsChanged = "settings-changed"
     static let chatVoice = "chat-voice-event"
 }
 
@@ -987,9 +984,16 @@ struct ChatContextPack: Decodable {
     let sources: [JSONValue]
 }
 
-/// The settings this slice reads. `settings-changed` says only that something
-/// moved, so these are fetched again whole.
-struct ChatSettings: Decodable {
+struct ChatSettings: SettingsProjection {
+    static let relayKeys: Set<String> = [
+        "agent_panel_enabled", "agent_panel_paired", "agent_panel_relay_url",
+        "agent_panel_relay_key_id", "agent_panel_relay_public_key",
+    ]
+    static let settingsKeys = relayKeys.union([
+        "agent_panel_last_successful_connection_at", "agent_panel_model_selection",
+        "meeting_remote_intelligence_enabled", "app_language",
+    ])
+
     let agentPanelEnabled: Bool?
     let agentPanelRelayUrl: String?
     let agentPanelRelayKeyId: String?

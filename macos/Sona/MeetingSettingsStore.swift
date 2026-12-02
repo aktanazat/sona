@@ -273,10 +273,11 @@ private struct MeetingSettingsSessionParam: Encodable {
             detection = status
             runningAppsRefresh = nil
         }
-        // The event carries nothing useful, so the settings are read again.
-        core.observe(CoreEvent.meetingSettingsChanged) { [weak self] _ in
-            guard let self else { return }
-            Task { await self.loadSettings() }
+        core.observeSettings(MeetingSettingsSnapshot.self) { [weak self] keys in
+            guard let self, self.adoptSettings() else { return }
+            if keys.contains("meeting_local_engine") {
+                Task { await self.refreshEngineStatus() }
+            }
         }
         // The Apple Intelligence switch and a local server both live outside
         // this app, so the engine's answer can change while it is in the back.
@@ -516,19 +517,25 @@ private struct MeetingSettingsSessionParam: Encodable {
     // MARK: - The settings subset
 
     func loadSettings() async {
+        guard adoptSettings() else { return }
+        if defaultEndpoint == nil,
+           let defaults: MeetingSettingsSnapshot = try? await core.request("get_default_settings"),
+           defaults.localEngine?.isEndpoint == true {
+            defaultEndpoint = defaults.localEngine
+        }
+        await refreshEngineStatus()
+    }
+
+    @discardableResult
+    private func adoptSettings() -> Bool {
         do {
-            let next: MeetingSettingsSnapshot = try await core.request("get_app_settings")
-            settings = next
+            settings = try core.settings()
             settingsRead = true
-            if defaultEndpoint == nil,
-               let defaults: MeetingSettingsSnapshot = try? await core.request("get_default_settings"),
-               defaults.localEngine?.isEndpoint == true {
-                defaultEndpoint = defaults.localEngine
-            }
             syncEndpointDraft()
-            await refreshEngineStatus()
+            return true
         } catch {
             fail(error, "Sona could not load the current meeting data.")
+            return false
         }
     }
 
@@ -561,8 +568,7 @@ private struct MeetingSettingsSessionParam: Encodable {
             try await core.request(
                 "change_meeting_disclosure_setting",
                 ["enabled": JSONValue.bool(enabled), "message": .string(message)])
-            let next: MeetingSettingsSnapshot = try await core.request("get_app_settings")
-            settings = next
+            settings = try core.settings()
             settingsRead = true
             guard settings.disclosureEnabled == enabled,
                   settings.disclosureMessage == message.trimmingCharacters(in: .whitespacesAndNewlines) else {
@@ -621,13 +627,10 @@ private struct MeetingSettingsSessionParam: Encodable {
         }
     }
 
-    /// One settings write, then the read that proves it. The core also emits
-    /// `settings-changed`, and a second read costs one round trip against a
-    /// row that would otherwise show the old value until it arrives.
+    /// The settings feed has the canonical value before the command answers.
     private func writeSetting<P: Encodable & Sendable>(_ method: String, _ params: P) async {
         do {
             try await core.request(method, params)
-            await loadSettings()
             error = nil
         } catch {
             fail(error, "Couldn't complete that meeting action. Try again.")

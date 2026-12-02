@@ -1080,7 +1080,7 @@ struct LibraryRetentionRows: View {
                     get: { store.retention },
                     set: { store.updateRetention($0) }))
         }
-        .task { await store.loadSettings() }
+        .task { store.loadSettings() }
         .onAppear { draft.follow(store.limit, editing: false) }
         .onChange(of: store.limit) { _, value in
             draft.follow(value, editing: editingLimit)

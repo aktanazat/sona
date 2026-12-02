@@ -1765,6 +1765,7 @@ impl Tracker<'_> {
         self.store_change(plan, |_| async move {
             let saved = crate::profile_photo::write(&data_dir, png.as_deref())
                 .map_err(|message| ExternalError::new(ExternalErrorCode::Failed, message))?;
+            beacon::leave_profile_photo(self.app);
             Ok(json!({ "photo": saved.png.is_some() }))
         })
         .await

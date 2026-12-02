@@ -7,8 +7,6 @@ import Foundation
 // MARK: - Event names
 
 extension CoreEvent {
-    /// Carries no useful payload: every observer re-reads `get_app_settings`.
-    static let aboutSettingsChanged = "settings-changed"
     /// Emitted when the core applies a theme, including a system change.
     static let aboutThemeChanged = "theme-changed"
 }
@@ -266,7 +264,9 @@ enum WordCorrectionFamily {
 /// The part of `AppSettings` the About page reads. Every field is optional on
 /// the wire, and an unknown enum value reads as absent rather than failing the
 /// whole decode.
-struct AboutSettings: Decodable, Sendable {
+struct AboutSettings: SettingsProjection, Sendable {
+    static let settingsKeys = wireKeys(Key.self)
+
     let appLanguage: String?
     let theme: AppearanceTheme?
     let appearanceMaterial: AppearanceMaterial?
@@ -274,7 +274,7 @@ struct AboutSettings: Decodable, Sendable {
     let showWhatsNewOnUpdate: Bool?
     let whatsNewLastSeenVersion: String?
 
-    private enum Key: String, CodingKey {
+    private enum Key: String, CodingKey, CaseIterable {
         case appLanguage, theme, appearanceMaterial, updateCheckEnabled
         case showWhatsNewOnUpdate, whatsNewLastSeenVersion
     }
@@ -297,14 +297,16 @@ struct AboutSettings: Decodable, Sendable {
 }
 
 /// The part of `AppSettings` the Debug page reads.
-struct DebugSettingsSnapshot: Decodable, Sendable {
+struct DebugSettingsSnapshot: SettingsProjection, Sendable {
+    static let settingsKeys = wireKeys(Key.self)
+
     let debugMode: Bool?
     let logLevel: LogLevel?
     let wordCorrectionThreshold: Double?
     let extraRecordingBufferMs: Int?
     let selectedModel: String?
 
-    private enum Key: String, CodingKey {
+    private enum Key: String, CodingKey, CaseIterable {
         case debugMode, logLevel, wordCorrectionThreshold, extraRecordingBufferMs, selectedModel
     }
 

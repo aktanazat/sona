@@ -105,6 +105,21 @@ enum CoreError: Error, LocalizedError {
     }
 }
 
+protocol SettingsProjection: Decodable {
+    static var settingsKeys: Set<String> { get }
+}
+
+extension SettingsProjection {
+    static func wireKeys<Key: CodingKey & CaseIterable>(_ keys: Key.Type) -> Set<String> {
+        Set(keys.allCases.map { key in
+            key.stringValue.reduce(into: "") { wire, character in
+                if character.isUppercase { wire += "_" + character.lowercased() }
+                else { wire.append(character) }
+            }
+        })
+    }
+}
+
 /// The Rust core: one child process, one Unix socket, one JSON object per line.
 ///
 /// A request is `{"id", "method", "params"}` and its reply repeats the `id`
@@ -194,6 +209,32 @@ final class Core: @unchecked Sendable {
 
     private struct NoParams: Encodable {}
 
+    private struct SettingsFrame {
+        var revision: UInt64
+        var values: [String: Any]
+
+        init(_ line: Data, key: String) throws {
+            let frame = try JSONSerialization.jsonObject(with: line) as? [String: Any]
+            guard let payload = frame?[key] as? [String: Any],
+                  let revision = payload["revision"] as? UInt64,
+                  let values = payload["values"] as? [String: Any] else {
+                throw DecodingError.dataCorrupted(.init(codingPath: [], debugDescription: "Invalid settings frame"))
+            }
+            self.revision = revision
+            self.values = values
+        }
+    }
+
+    private struct Pending {
+        let continuation: CheckedContinuation<Data, Error>
+        let startsSettingsFeed: Bool
+    }
+
+    private struct SettingsObserver: Sendable {
+        let keys: Set<String>
+        let handler: @MainActor @Sendable (Set<String>) -> Void
+    }
+
     private static let launchWindow: TimeInterval = 30
     private static let retryPause: UInt32 = 200_000
     private static let exitWindow: TimeInterval = 3
@@ -215,9 +256,12 @@ final class Core: @unchecked Sendable {
     /// still take `lock` to deliver the replies that let the core drain it.
     private let writeLock = NSLock()
     private var socket: Int32 = -1
-    private var pending: [UInt64: CheckedContinuation<Data, Error>] = [:]
+    private var pending: [UInt64: Pending] = [:]
     private var nextID: UInt64 = 0
     private var observers: [String: [@MainActor @Sendable (Data) -> Void]] = [:]
+    private var settingsFrame: SettingsFrame?
+    private var receivedSettings = false
+    private var settingsObservers: [SettingsObserver] = []
     private var closed: (@MainActor @Sendable () -> Void)?
 
     init() {
@@ -229,6 +273,30 @@ final class Core: @unchecked Sendable {
     /// order; an observer is for the life of the app.
     func observe(_ name: String, _ handler: @escaping @MainActor @Sendable (Data) -> Void) {
         lock.withLock { observers[name, default: []].append(handler) }
+    }
+
+    func observeSettings<T: SettingsProjection>(
+        _ type: T.Type, _ handler: @escaping @MainActor @Sendable (Set<String>) -> Void
+    ) {
+        observeSettings(T.settingsKeys, handler)
+    }
+
+    func observeSettings(
+        _ keys: Set<String>, _ handler: @escaping @MainActor @Sendable (Set<String>) -> Void
+    ) {
+        lock.withLock { settingsObservers.append(SettingsObserver(keys: keys, handler: handler)) }
+    }
+
+    /// Every window projects the same cached document. A paused or unopened
+    /// pane can read it on demand without sending another request.
+    func settings<T: SettingsProjection>(_ type: T.Type = T.self) throws -> T {
+        let values = try lock.withLock {
+            guard let frame = settingsFrame else { throw CoreError.closed }
+            return Dictionary(uniqueKeysWithValues: T.settingsKeys.compactMap { key in
+                frame.values[key].map { (key, $0) }
+            })
+        }
+        return try Self.decoder.decode(type, from: JSONSerialization.data(withJSONObject: values))
     }
 
     /// Registers what runs when the socket closes under the shell: once per
@@ -267,6 +335,12 @@ final class Core: @unchecked Sendable {
         let reader = Thread { [self] in read(socket) }
         reader.name = "sona-core-reader"
         reader.start()
+        do {
+            _ = try await exchange("get_settings_snapshot", NoParams?.none, startsSettingsFeed: true)
+        } catch {
+            closeSettingsFeed()
+            throw error
+        }
     }
 
     /// Asks the core to exit and gives it a moment to do so; a core that
@@ -389,7 +463,9 @@ final class Core: @unchecked Sendable {
         }
     }
 
-    private func exchange<P: Encodable>(_ method: String, _ params: P?) async throws -> Data {
+    private func exchange<P: Encodable>(
+        _ method: String, _ params: P?, startsSettingsFeed: Bool = false
+    ) async throws -> Data {
         let (id, socket) = lock.withLock { () -> (UInt64, Int32) in
             nextID += 1
             return (nextID, self.socket)
@@ -398,10 +474,10 @@ final class Core: @unchecked Sendable {
         var frame = try JSONEncoder().encode(Request(id: id, method: method, params: params))
         frame.append(UInt8(ascii: "\n"))
         return try await withCheckedThrowingContinuation { continuation in
-            lock.withLock { pending[id] = continuation }
+            lock.withLock { pending[id] = Pending(continuation: continuation, startsSettingsFeed: startsSettingsFeed) }
             if !send(frame, to: socket) {
                 let waiting = lock.withLock { pending.removeValue(forKey: id) }
-                waiting?.resume(throwing: CoreError.closed)
+                waiting?.continuation.resume(throwing: CoreError.closed)
             }
         }
     }
@@ -464,7 +540,8 @@ final class Core: @unchecked Sendable {
         }
         let (waiting, closed) = lock.withLock { () -> ([CheckedContinuation<Data, Error>], (@MainActor @Sendable () -> Void)?) in
             self.socket = -1
-            let all = Array(pending.values)
+            settingsFrame = nil
+            let all = pending.values.map(\.continuation)
             pending.removeAll()
             return (all, self.closed)
         }
@@ -485,6 +562,10 @@ final class Core: @unchecked Sendable {
         guard let head = Self.head(of: line) else {
             return
         }
+        if head.event == "settings-delta" {
+            applySettingsDelta(line)
+            return
+        }
         if let event = head.event {
             let handlers = lock.withLock { observers[event] ?? [] }
             if !handlers.isEmpty {
@@ -500,13 +581,71 @@ final class Core: @unchecked Sendable {
             }
             return
         }
-        guard let id = head.id, let continuation = lock.withLock({ pending.removeValue(forKey: id) }) else {
+        guard let id = head.id, let request = lock.withLock({ pending.removeValue(forKey: id) }) else {
             return
         }
         if let error = head.error {
-            continuation.resume(throwing: CoreError.remote(error))
+            request.continuation.resume(throwing: CoreError.remote(error))
         } else {
-            continuation.resume(returning: line)
+            do {
+                if request.startsSettingsFeed { try applySettingsSnapshot(line) }
+                request.continuation.resume(returning: line)
+            } catch {
+                request.continuation.resume(throwing: error)
+            }
+        }
+    }
+
+    // The reader installs settings before it handles the next frame. In
+    // particular, a command reply or error cannot race ahead of its delta.
+    private func applySettingsSnapshot(_ line: Data) throws {
+        let frame = try SettingsFrame(line, key: "result")
+        let observers = lock.withLock {
+            settingsFrame = frame
+            defer { receivedSettings = true }
+            return receivedSettings ? settingsObservers : []
+        }
+        notifySettings(observers, keys: Set(frame.values.keys))
+    }
+
+    private func applySettingsDelta(_ line: Data) {
+        guard let delta = try? SettingsFrame(line, key: "payload") else {
+            closeSettingsFeed()
+            return
+        }
+        let keys = Set(delta.values.keys)
+        let observers = lock.withLock { () -> [SettingsObserver]? in
+            guard var current = settingsFrame, delta.revision == current.revision + 1 else {
+                return nil
+            }
+            // Move the dictionary out so Swift can mutate its backing store
+            // in place rather than copying the whole snapshot for one key.
+            settingsFrame = nil
+            current.values.merge(delta.values) { _, new in new }
+            current.revision = delta.revision
+            settingsFrame = current
+            return settingsObservers.filter { !$0.keys.isDisjoint(with: keys) }
+        }
+        guard let observers else {
+            closeSettingsFeed()
+            return
+        }
+        notifySettings(observers, keys: keys)
+    }
+
+    private func notifySettings(_ observers: [SettingsObserver], keys: Set<String>) {
+        guard !observers.isEmpty else { return }
+        DispatchQueue.main.async {
+            MainActor.assumeIsolated {
+                for observer in observers { observer.handler(keys) }
+            }
+        }
+    }
+
+    private func closeSettingsFeed() {
+        lock.withLock {
+            settingsFrame = nil
+            if socket >= 0 { _ = Darwin.shutdown(socket, SHUT_RDWR) }
         }
     }
 }

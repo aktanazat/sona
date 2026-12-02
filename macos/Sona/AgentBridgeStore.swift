@@ -129,10 +129,7 @@ final class AgentBridgeStore {
     init(core: Core) {
         self.core = core
         core.observe(CoreEvent.agentBridgeUpdate) { [weak self] line in self?.apply(line) }
-        core.observe(CoreEvent.agentBridgeSettingsChanged) { [weak self] _ in
-            guard let self else { return }
-            Task { await self.loadSettings() }
-        }
+        core.observeSettings(AgentBridgeAppSettings.self) { [weak self] _ in self?.loadSettings() }
     }
 
     /// Replies can only be written while the bridge is on and live; every
@@ -155,7 +152,7 @@ final class AgentBridgeStore {
 
     func start() async {
         await refresh()
-        await loadSettings()
+        loadSettings()
         await loadHookSnippet()
         await loadMcpServers()
         await loadGuidance()
@@ -166,7 +163,7 @@ final class AgentBridgeStore {
     func refreshAll() {
         Task {
             await refresh()
-            await loadSettings()
+            loadSettings()
             await loadHookSnippet()
             await loadMcpServers()
         }
@@ -444,7 +441,7 @@ final class AgentBridgeStore {
                 } catch {
                     refused = Self.failure(error)
                 }
-                await loadSettings()
+                loadSettings()
                 await refresh()
                 // After the re-reads, so a refusal is still the last word.
                 if let refused {
@@ -553,9 +550,10 @@ final class AgentBridgeStore {
         do {
             try await core.request(method, ["enabled": enabled])
             error = nil
-            await loadSettings()
+            loadSettings()
         } catch {
             self[keyPath: keyPath] = previous
+            loadSettings()
             self.error = "Couldn't save that setting: \(Self.reason(error))"
         }
     }
@@ -570,9 +568,10 @@ final class AgentBridgeStore {
                 "change_work_digest_setting", ["enabled": JSONValue.bool(enabled), "day": .string(day.rawValue)])
         } catch {
             (digestEnabled, digestDay) = previous
+            loadSettings()
             throw error
         }
-        await loadSettings()
+        loadSettings()
     }
 
     func setTriageAutoApply(_ field: WorkAutoField, _ on: Bool) async {
@@ -585,9 +584,10 @@ final class AgentBridgeStore {
                 "change_work_triage_auto_apply_setting",
                 ["fields": JSONValue.array(WorkAutoField.allCases.filter(triageAutoApply.contains).map { .string($0.rawValue) })])
             error = nil
-            await loadSettings()
+            loadSettings()
         } catch {
             triageAutoApply = previous
+            loadSettings()
             self.error = "Couldn't save that setting: \(Self.reason(error))"
         }
     }
@@ -604,9 +604,10 @@ final class AgentBridgeStore {
                 ])
         } catch {
             (self.autoCloseStaleDays, self.autoArchiveDays) = previous
+            loadSettings()
             throw error
         }
-        await loadSettings()
+        loadSettings()
     }
 
     private func setAutonomy(
@@ -619,9 +620,10 @@ final class AgentBridgeStore {
         do {
             try await core.request(method, ["autonomy": autonomy])
             error = nil
-            await loadSettings()
+            loadSettings()
         } catch {
             self[keyPath: keyPath] = previous
+            loadSettings()
             self.error = "Couldn't save that setting: \(Self.reason(error))"
         }
     }
@@ -640,10 +642,9 @@ final class AgentBridgeStore {
     }
 
     /// The bridge policy and work subset of the app's settings.
-    /// `settings-changed` carries nothing, so the whole read happens again.
-    private func loadSettings() async {
+    private func loadSettings() {
         do {
-            let settings: AgentBridgeAppSettings = try await core.request("get_app_settings")
+            let settings: AgentBridgeAppSettings = try core.settings()
             if let bridge = settings.agentBridge {
                 self.bridge = bridge
             }

@@ -57,8 +57,11 @@ final class AboutStore {
     init(core: Core) {
         self.core = core
         version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
-        core.observe(CoreEvent.aboutSettingsChanged) { [weak self] _ in self?.reloadSettings() }
-        core.observe(CoreEvent.aboutThemeChanged) { [weak self] _ in self?.reloadSettings() }
+        core.observeSettings(AboutSettings.self) { [weak self] _ in self?.loadSettings() }
+        core.observe(CoreEvent.aboutThemeChanged) { [weak self] _ in
+            guard let self else { return }
+            applyAppearance(settings?.theme ?? .system)
+        }
         NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.accessibilityDisplayOptionsDidChangeNotification, object: nil, queue: nil
         ) { [weak self] _ in
@@ -69,25 +72,21 @@ final class AboutStore {
     /// The first load: settings, both directories, and whether this is a
     /// portable install.
     func start() async {
-        await loadSettings()
+        loadSettings()
         await loadDirectories()
     }
 
     // MARK: - Reading
 
-    private func loadSettings() async {
+    private func loadSettings() {
         do {
-            let settings: AboutSettings = try await core.request("get_app_settings")
+            let settings: AboutSettings = try core.settings()
             self.settings = settings
             applyAppearance(settings.theme ?? .system)
             error = nil
         } catch {
             self.error = error.localizedDescription
         }
-    }
-
-    private func reloadSettings() {
-        Task { await loadSettings() }
     }
 
     private func loadDirectories() async {
@@ -164,7 +163,7 @@ final class AboutStore {
                 checkError = nil
                 error = nil
                 if result.status == .disabled, settings != nil {
-                    await loadSettings()
+                    loadSettings()
                 }
             } catch {
                 checkResult = nil
@@ -184,7 +183,6 @@ final class AboutStore {
                 checkError = nil
                 preferenceError = nil
                 error = nil
-                await loadSettings()
             } catch {
                 preferenceError = error.localizedDescription
             }

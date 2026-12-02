@@ -32,11 +32,13 @@ final class WhatsNewStore {
     init(core: Core) {
         self.core = core
         currentVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String
-        core.observe(CoreEvent.aboutSettingsChanged) { [weak self] _ in self?.reload() }
+        core.observeSettings(["show_whats_new_on_update", "whats_new_last_seen_version"]) { [weak self] _ in
+            self?.load()
+        }
     }
 
-    func start() async {
-        await load()
+    func start() {
+        load()
     }
 
     /// The note the gate would show right now, ignoring what is already open.
@@ -50,9 +52,9 @@ final class WhatsNewStore {
         return note
     }
 
-    private func load() async {
+    private func load() {
         do {
-            let settings: AboutSettings = try await core.request("get_app_settings")
+            let settings: AboutSettings = try core.settings()
             let gate = gateNote(settings)
             shouldShowOnLaunch = gate != nil
             if let gate, note == nil {
@@ -63,10 +65,6 @@ final class WhatsNewStore {
         } catch {
             self.error = error.localizedDescription
         }
-    }
-
-    private func reload() {
-        Task { await load() }
     }
 
     /// The Debug page's preview: the newest bundled note, whatever version is

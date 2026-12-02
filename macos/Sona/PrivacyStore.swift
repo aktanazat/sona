@@ -68,12 +68,15 @@ final class PrivacyStore {
     private(set) var error: String?
 
     @ObservationIgnored private let core: Core
+    @ObservationIgnored private var settingsLoaded = false
+    @ObservationIgnored private var cleanupRead = 0
+    @ObservationIgnored private var transcriptionRead = 0
 
     init(core: Core) {
         self.core = core
-        core.observe(CoreEvent.privacySettingsChanged) { [weak self] _ in
-            guard let self else { return }
-            Task { await self.loadSettings() }
+        core.observeSettings(PrivacySettings.self) { [weak self] keys in
+            guard let self, settingsLoaded else { return }
+            Task { await self.loadSettings(changed: keys) }
         }
         core.observe(CoreEvent.historyStorage) { [weak self] _ in
             guard let self else { return }
@@ -122,10 +125,10 @@ final class PrivacyStore {
         do {
             try await core.request("change_context_policy_ceiling_setting", ["ceiling": ceiling.rawValue])
             error = nil
-            await loadSettings()
             await loadDiagnostics()
         } catch {
             contextCeiling = previous
+            readPreferences()
             self.error = "Couldn't save what Sona reads from other apps. \(error.localizedDescription)"
         }
     }
@@ -138,10 +141,10 @@ final class PrivacyStore {
         do {
             try await core.request("change_context_url_capture_enabled_setting", ["enabled": enabled])
             error = nil
-            await loadSettings()
             await loadDiagnostics()
         } catch {
             urlCaptureEnabled = previous
+            readPreferences()
             self.error = "Browser URL capture could not be saved. \(error.localizedDescription)"
         }
     }
@@ -193,9 +196,9 @@ final class PrivacyStore {
         do {
             try await core.request(method, ["enabled": enabled])
             error = nil
-            await loadSettings()
         } catch {
             self[keyPath: keyPath] = previous
+            readPreferences()
             self.error = "That permission could not be saved. \(error.localizedDescription)"
         }
     }
@@ -207,7 +210,7 @@ final class PrivacyStore {
     func retryEgress() async {
         cleanupRoute = .checking
         transcriptionRoute = .checking
-        guard let settings = try? await appSettings() else {
+        guard let settings = try? core.settings(PrivacySettings.self) else {
             cleanupRoute = .failed
             transcriptionRoute = .failed
             return
@@ -376,19 +379,27 @@ final class PrivacyStore {
 
     // MARK: - Reads
 
-    private func appSettings() async throws -> PrivacySettings {
-        try await core.request("get_app_settings")
+    private func applyPreferences(_ settings: PrivacySettings) {
+        contextCeiling = settings.contextPolicyCeiling ?? .none
+        urlCaptureEnabled = settings.contextUrlCaptureEnabled ?? false
+        externalQueryEnabled = settings.externalQueryEnabled ?? false
+        externalMutationsEnabled = settings.externalMutationsEnabled ?? false
     }
 
-    private func loadSettings() async {
+    private func readPreferences() {
+        if let settings = try? core.settings(PrivacySettings.self) { applyPreferences(settings) }
+    }
+
+    private func loadSettings(changed: Set<String> = PrivacySettings.settingsKeys) async {
         do {
-            let settings = try await appSettings()
-            contextCeiling = settings.contextPolicyCeiling ?? .none
-            urlCaptureEnabled = settings.contextUrlCaptureEnabled ?? false
-            externalQueryEnabled = settings.externalQueryEnabled ?? false
-            externalMutationsEnabled = settings.externalMutationsEnabled ?? false
-            error = nil
-            await loadRoutes(settings)
+            let settings: PrivacySettings = try core.settings()
+            settingsLoaded = true
+            applyPreferences(settings)
+            async let cleanup: Void = changed.isDisjoint(with: PrivacySettings.cleanupKeys)
+                ? () : loadCleanupRoute(settings)
+            async let transcription: Void = changed.isDisjoint(with: PrivacySettings.transcriptionKeys)
+                ? () : loadTranscriptionRoute(settings)
+            _ = await (cleanup, transcription)
         } catch {
             self.error = error.localizedDescription
             cleanupRoute = .failed
@@ -453,6 +464,8 @@ final class PrivacyStore {
     }
 
     private func loadCleanupRoute(_ settings: PrivacySettings) async {
+        cleanupRead += 1
+        let read = cleanupRead
         var destinations = Set<String>()
         for mode in settings.modes ?? [] where mode.llm.enabled {
             // A mode with no provider of its own sends to the global one, so
@@ -483,12 +496,15 @@ final class PrivacyStore {
                 refused = true
             }
         }
+        guard read == cleanupRead else { return }
         // The same rule as transcription below: a key that could not be
         // checked is not a key that is absent, and "this Mac" is a claim.
         cleanupRoute = refused ? .failed : (configured.isEmpty ? .thisMac : .providers(configured))
     }
 
     private func loadTranscriptionRoute(_ settings: PrivacySettings) async {
+        transcriptionRead += 1
+        let read = transcriptionRead
         var live: [String] = []
         var refused = false
         for provider in EgressConsent.cloudSttProviders {
@@ -504,6 +520,7 @@ final class PrivacyStore {
                 refused = true
             }
         }
+        guard read == transcriptionRead else { return }
         // A route whose state could not be read shows no fact at all: a chip
         // reading "this Mac" would be a guess, and this is the one page that
         // cannot guess.

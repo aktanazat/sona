@@ -559,7 +559,9 @@ enum LibraryRetention: String, CaseIterable, Decodable {
 }
 
 /// The two fields of the core's settings this page writes.
-struct LibrarySettings: Decodable {
+struct LibrarySettings: SettingsProjection {
+    static let settingsKeys: Set<String> = ["history_limit", "recording_retention_period"]
+
     let historyLimit: Int?
     let recordingRetentionPeriod: LibraryRetention?
 }

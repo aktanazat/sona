@@ -3,12 +3,6 @@ import AppKit
 import Foundation
 import Observation
 
-extension CoreEvent {
-    /// The core says settings changed without saying which, so the page
-    /// re-reads the two it owns.
-    static let librarySettingsChanged = "settings-changed"
-}
-
 /// Everything the Library reads or writes: the log and its paging, the search
 /// over it, the totals and the trend above it, the receipts under a row, the
 /// stored recording a row can play, and how much of any of it is kept.
@@ -141,9 +135,7 @@ final class LibraryStore {
             Task { await self.loadTrend() }
             Task { await self.loadKept() }
         }
-        core.observe(CoreEvent.librarySettingsChanged) { [weak self] _ in
-            Task { await self?.loadSettings() }
-        }
+        core.observeSettings(LibrarySettings.self) { [weak self] _ in self?.loadSettings() }
     }
 
     /// The first read: the page the reader sees, and the smaller answers
@@ -151,10 +143,10 @@ final class LibraryStore {
     func start() async {
         async let page: Void = fetchPage(cursor: nil)
         async let totals: Void = refreshStats()
-        async let settings: Void = loadSettings()
+        loadSettings()
         async let activity: Void = loadTrend()
         async let keptRecordings: Void = loadKept()
-        _ = await (page, totals, settings, activity, keptRecordings)
+        _ = await (page, totals, activity, keptRecordings)
     }
 
     // MARK: - Reading the log
@@ -697,9 +689,9 @@ final class LibraryStore {
 
     // MARK: - What is kept
 
-    func loadSettings() async {
+    func loadSettings() {
         do {
-            let settings: LibrarySettings = try await core.request("get_app_settings")
+            let settings: LibrarySettings = try core.settings()
             limit = settings.historyLimit ?? 100
             retention = settings.recordingRetentionPeriod ?? .preserveLimit
         } catch {

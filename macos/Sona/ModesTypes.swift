@@ -527,7 +527,9 @@ enum ModeMutationError: Error, Decodable, Equatable {
 
 /// The part of `AppSettings` a mode is read against. Every field is optional
 /// on the wire, so every field has the answer the core would resolve to.
-struct ModeAppSettings: Decodable {
+struct ModeAppSettings: SettingsProjection {
+    static let settingsKeys = wireKeys(Key.self)
+
     let selectedModel: String
     let postProcessProviderId: String
     let postProcessProviders: [ModePostProcessProvider]
@@ -536,7 +538,7 @@ struct ModeAppSettings: Decodable {
     let contextUrlCaptureEnabled: Bool
     let cloudSttProviders: [ModeCloudConsent]
 
-    private enum Key: String, CodingKey {
+    private enum Key: String, CodingKey, CaseIterable {
         case selectedModel, postProcessProviderId, postProcessProviders, postProcessModels
         case contextPolicyCeiling, contextUrlCaptureEnabled, cloudSttProviders
     }

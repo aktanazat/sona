@@ -46,7 +46,9 @@ struct AccessibilityDiagnostics: Decodable {
     let accessibility: AccessibilityAccessValue
 }
 
-struct OnboardingSettings: Decodable {
+struct OnboardingSettings: SettingsProjection {
+    static let settingsKeys: Set<String> = ["onboarding_completed", "selected_model", "selected_language", "dictation_languages"]
+
     let onboardingCompleted: Bool
     let selectedModel: String
     let selectedLanguage: String

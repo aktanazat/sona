@@ -3024,7 +3024,30 @@ pub fn get_settings<R: tauri::Runtime>(app: &AppHandle<R>) -> AppSettings {
     get_settings_locked(app)
 }
 
+/// Hold the settings lock until the native socket has queued the snapshot.
+/// A mutation can then only queue its delta before the snapshot or after it.
+pub(crate) fn with_settings_snapshot<T, R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    use_snapshot: impl FnOnce(SettingsDocument) -> T,
+) -> Result<T, serde_json::Error> {
+    let _settings_lock = lock_settings_store();
+    with_cached_settings_locked(app, SettingsDocument::from_settings).map(use_snapshot)
+}
+
+fn publish_settings_locked<R: tauri::Runtime>(app: &AppHandle<R>) {
+    if let Some(feed) = app.try_state::<crate::native_bridge::SettingsFeed>() {
+        feed.publish(|| with_cached_settings_locked(app, SettingsDocument::from_settings));
+    }
+}
+
 fn get_settings_locked<R: tauri::Runtime>(app: &AppHandle<R>) -> AppSettings {
+    with_cached_settings_locked(app, AppSettings::clone)
+}
+
+fn with_cached_settings_locked<T, R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    read: impl FnOnce(&AppSettings) -> T,
+) -> T {
     // Managed by the first read rather than by the app builder, so every app
     // handle, a test's included, reads the way the running app does.
     let cache = match app.try_state::<SettingsCache>() {
@@ -3034,18 +3057,14 @@ fn get_settings_locked<R: tauri::Runtime>(app: &AppHandle<R>) -> AppSettings {
             app.state::<SettingsCache>()
         }
     };
-    if let Some(settings) = cache.slot().clone() {
-        return settings;
-    }
-    let file = match SettingsFile::open(app) {
-        Ok(file) => file,
-        Err(error) => {
+    let mut cached = cache.slot();
+    let settings = cached.get_or_insert_with(|| {
+        let file = SettingsFile::open(app).unwrap_or_else(|error| {
             panic!("Settings store must be available after its plugin is registered: {error}");
-        }
-    };
-    let settings = read_settings_from_store(&file);
-    *cache.slot() = Some(settings.clone());
-    settings
+        });
+        read_settings_from_store(&file)
+    });
+    read(settings)
 }
 
 fn merge_missing_bindings(settings: &mut AppSettings) -> bool {
@@ -3166,7 +3185,9 @@ pub(crate) fn mutate_raw_settings_value<R>(
     let mut raw_settings = file.store.get("settings").ok_or(RawSettingsSaveError)?;
     let result = mutate(&mut raw_settings);
     file.store.set("settings", raw_settings);
-    file.save().map_err(|_| RawSettingsSaveError)?;
+    let saved = file.save().map_err(|_| RawSettingsSaveError);
+    publish_settings_locked(app);
+    saved?;
     Ok(result)
 }
 
@@ -3571,6 +3592,10 @@ impl SettingsDocument {
             }
             _ => Err(invalid_settings_document()),
         }
+    }
+
+    pub(crate) fn fields(&self) -> &serde_json::Map<String, serde_json::Value> {
+        &self.0
     }
 }
 
@@ -4221,16 +4246,18 @@ fn try_update_settings_inner<Rt: tauri::Runtime, R, E>(
     app: &AppHandle<Rt>,
     update: impl FnOnce(&mut AppSettings) -> Result<R, E>,
 ) -> Result<(R, u64, Result<(), SettingsPersistError>), E> {
-    let (result, revision, settings, persisted) = {
+    let (result, revision, settings, persisted, previous_timeout) = {
         let _settings_lock = lock_settings_store();
         let mut settings = get_settings_locked(app);
+        let previous_timeout = settings.model_unload_timeout;
         let result = update(&mut settings)?;
         settings.settings_revision = settings.settings_revision.saturating_add(1);
         let revision = settings.settings_revision;
         let persisted = write_settings_locked(app, &mut settings);
-        (result, revision, settings, persisted)
+        publish_settings_locked(app);
+        (result, revision, settings, persisted, previous_timeout)
     };
-    follow_settings(app, &settings);
+    follow_settings(app, &settings, previous_timeout);
     if let Err(error) = &persisted {
         // The caller may only be able to say *that* the write failed, so the
         // reason is recorded here once, where it still exists.
@@ -4244,7 +4271,11 @@ fn try_update_settings_inner<Rt: tauri::Runtime, R, E>(
 // into line with it before the failure is reported. A caller that hears
 // the write did not land must not also be left with an app running on a
 // value it can no longer read back.
-fn follow_settings<Rt: tauri::Runtime>(app: &AppHandle<Rt>, settings: &AppSettings) {
+fn follow_settings<Rt: tauri::Runtime>(
+    app: &AppHandle<Rt>,
+    settings: &AppSettings,
+    previous_timeout: ModelUnloadTimeout,
+) {
     crate::modes::refresh_clipboard_context_watcher(settings);
     if let Some(runtime) = app.try_state::<Arc<crate::meeting::detection::DetectionRuntime>>() {
         runtime.set_enabled(settings.detection_enabled);
@@ -4252,19 +4283,15 @@ fn follow_settings<Rt: tauri::Runtime>(app: &AppHandle<Rt>, settings: &AppSettin
     if let Some(runtime) = app.try_state::<Arc<crate::cloud_sync::CloudSyncRuntime>>() {
         runtime.cloud_settings_changed(&settings.cloud_sync);
     }
-    if let Some(manager) =
-        app.try_state::<Arc<crate::managers::transcription::TranscriptionManager>>()
-    {
-        manager.signal_idle_watcher();
+    if settings.model_unload_timeout != previous_timeout {
+        if let Some(manager) =
+            app.try_state::<Arc<crate::managers::transcription::TranscriptionManager>>()
+        {
+            manager.signal_idle_watcher();
+        }
     }
-    // Every window that mirrors a setting listens for this and reads the
-    // record again; the native shell's stores and the webview's settings store
-    // both take it as "something was written, ask again". Emitted here, from
-    // the one seam every write passes through, so a page cannot show a value
-    // another page has already replaced. Two writers also announce by name,
-    // for a reader that acts on the name without a read: the microphone reset
-    // and the overlay material. Those paths announce twice, and a second read
-    // is what they cost.
+    // Retain the legacy event for non-native listeners. The native shell
+    // reads the ordered settings feed instead; this signal has no snapshot.
     let _ = app.emit("settings-changed", serde_json::json!({ "setting": null }));
 }
 
@@ -4291,9 +4318,11 @@ pub(crate) fn reload_after_external_write<R: tauri::Runtime>(
             return None;
         }
         forget_cached_settings(app);
-        (before, get_settings_locked(app))
+        let after = get_settings_locked(app);
+        publish_settings_locked(app);
+        (before, after)
     };
-    follow_settings(app, &after);
+    follow_settings(app, &after, before.model_unload_timeout);
     Some((before, after))
 }
 
@@ -4353,7 +4382,9 @@ fn write_bookkeeping<R: tauri::Runtime>(
         let _settings_lock = lock_settings_store();
         let mut settings = get_settings_locked(app);
         update(&mut settings);
-        write_settings_locked(app, &mut settings)
+        let persisted = write_settings_locked(app, &mut settings);
+        publish_settings_locked(app);
+        persisted
     };
     let _ = app.emit(
         "settings-changed",

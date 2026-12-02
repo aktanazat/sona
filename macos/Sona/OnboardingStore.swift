@@ -203,7 +203,7 @@ final class OnboardingStore {
     func start() async {
         permissions.onAllGranted = { [weak self] in self?.permissionsSettled() }
         do {
-            let settings: OnboardingSettings = try await core.request("get_app_settings")
+            let settings: OnboardingSettings = try core.settings()
             returning = settings.onboardingCompleted
             activeModelId = settings.selectedModel
             selectedLanguages = settings.selectedLanguage == "auto"

@@ -388,7 +388,12 @@ struct CloudSttProviderSettings: Decodable, Equatable, Sendable {
 /// The slice of the core's settings this screen shows. Every field is optional:
 /// the core owns the shape, and a field this build does not know about, or one
 /// it has not written yet, must not blank the screen.
-struct ProvidersSettings: Decodable, Equatable, Sendable {
+struct ProvidersSettings: SettingsProjection, Equatable, Sendable {
+    static let settingsKeys = PromptAppSettings.settingsKeys.union([
+        "post_process_enabled", "post_process_provider_id", "post_process_providers", "post_process_secret_states",
+        "post_process_provider_consents", "post_process_models", "cloud_stt_providers",
+    ])
+
     let postProcessEnabled: Bool?
     let postProcessProviderId: String?
     let postProcessProviders: [Provider]?

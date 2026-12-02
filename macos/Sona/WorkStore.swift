@@ -778,7 +778,7 @@ final class WorkStore {
         let undo = remember("Started \(agent.name) on 1 task", .delegate([(id: row.id, agent: row.doer?.agent)]))
         enqueue {
             do {
-                let settings: AgentBridgeAppSettings = try await self.core.request("get_app_settings")
+                let settings: AgentBridgeAppSettings = try self.core.settings()
                 guard let bridge = settings.agentBridge, bridge.masterEnabled, bridge.isEnabled(agent.bridgeAgent) else {
                     self.mutationError = "This run won't show here: turn on \(agent.name) in Settings > Agents."
                     return

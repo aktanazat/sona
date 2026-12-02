@@ -34,9 +34,6 @@ extension CoreEvent {
     static let meetingRitualRetracted = "meeting-ritual-retracted"
     /// `detection-status`: the whole detection read, pushed on every change.
     static let detectionStatus = "detection-status"
-    /// `settings-changed`: the app settings were written. The payload says
-    /// nothing useful, so a reader re-reads `get_app_settings`.
-    static let meetingLiveSettingsChanged = "settings-changed"
     /// `sona:capture-requested`: the evening digest asking for Capture. The
     /// payload is `null` — the event is the whole message.
     static let sonaCaptureRequested = "sona:capture-requested"

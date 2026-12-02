@@ -17,8 +17,9 @@ use tauri_specta::Event;
 
 const STAMP: &str = ".external-write";
 const SETTINGS_STAMP: &str = ".external-settings-write";
+const PROFILE_PHOTO_STAMP: &str = ".external-profile-photo-write";
 /// In the order the watcher follows them: settings first.
-const STAMPS: [&str; 2] = [SETTINGS_STAMP, STAMP];
+const STAMPS: [&str; 3] = [SETTINGS_STAMP, PROFILE_PHOTO_STAMP, STAMP];
 
 fn now_nanos() -> String {
     std::time::SystemTime::now()
@@ -51,6 +52,10 @@ pub(super) fn leave_settings(app: &AppHandle) {
     stamp(app, SETTINGS_STAMP);
 }
 
+pub(super) fn leave_profile_photo(app: &AppHandle) {
+    stamp(app, PROFILE_PHOTO_STAMP);
+}
+
 pub(crate) fn watch(app: AppHandle) {
     let Ok(directory) = crate::portable::app_data_dir(&app) else {
         return;
@@ -65,12 +70,12 @@ pub(crate) fn watch(app: AppHandle) {
     let spawned = std::thread::Builder::new()
         .name("external-write-watch".into())
         .spawn(move || {
-            let stopped = watcher.run(|name| {
-                if name == SETTINGS_STAMP {
-                    follow_settings(&app);
-                } else {
-                    announce(&app);
+            let stopped = watcher.run(|name| match name {
+                SETTINGS_STAMP => follow_settings(&app),
+                PROFILE_PHOTO_STAMP => {
+                    let _ = app.emit("profile-photo-changed", ());
                 }
+                _ => announce(&app),
             });
             if let Err(error) = stopped {
                 log::warn!("The change stamp watcher stopped: {error}");
@@ -83,7 +88,7 @@ pub(crate) fn watch(app: AppHandle) {
 
 struct StampWatcher {
     directory: PathBuf,
-    seen: [Option<String>; 2],
+    seen: [Option<String>; STAMPS.len()],
     folder: FolderChanges,
 }
 
@@ -238,8 +243,18 @@ fn follow_settings(app: &AppHandle) {
             }
         }
     }
-    crate::shortcut::reconcile_mode_shortcuts(app, &before.bindings, &after.bindings);
-    crate::modes::emit_modes_changed(app, &crate::modes::mode_settings_snapshot(&after));
+    if before.bindings != after.bindings {
+        crate::shortcut::reconcile_mode_shortcuts(app, &before.bindings, &after.bindings);
+    }
+    if before.bindings != after.bindings
+        || before.modes != after.modes
+        || before.active_mode_id != after.active_mode_id
+        || before.modes_revision != after.modes_revision
+        || before.mode_activation_rules != after.mode_activation_rules
+        || before.mode_website_activation_rules != after.mode_website_activation_rules
+    {
+        crate::modes::emit_modes_changed(app, &crate::modes::mode_settings_snapshot(&after));
+    }
     if before.theme != after.theme {
         #[cfg(any(target_os = "windows", target_os = "macos"))]
         crate::shortcut::apply_window_theme(app, after.theme);

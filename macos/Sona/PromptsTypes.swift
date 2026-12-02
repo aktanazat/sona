@@ -5,12 +5,6 @@ import Foundation
 /// Field names are the Rust ones with snake_case turned into camelCase by
 /// `Core.decoder`; enum values are the wire strings, verbatim.
 
-extension CoreEvent {
-    /// The core rewrote its settings file. The dictation prompt library lives
-    /// there, so the library re-reads `get_app_settings` when this arrives.
-    static let promptSettingsChanged = "settings-changed"
-}
-
 /// Which noun a prompt is written about.
 enum PromptTarget: String, CaseIterable, Codable, Hashable, Identifiable {
     case meeting
@@ -224,7 +218,9 @@ struct PromptDictationEntry: Decodable, Identifiable, Hashable {
 /// The fields of the core's settings this screen reads: the library, the
 /// prompt new modes seed from, and enough of each mode to say which library
 /// prompt the active one is using.
-struct PromptAppSettings: Decodable {
+struct PromptAppSettings: SettingsProjection {
+    static let settingsKeys: Set<String> = ["post_process_prompts", "post_process_selected_prompt_id", "active_mode_id", "modes"]
+
     let postProcessPrompts: [PromptDictationEntry]?
     let postProcessSelectedPromptId: String?
     let activeModeId: String?

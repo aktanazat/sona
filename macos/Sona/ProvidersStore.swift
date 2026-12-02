@@ -1,18 +1,11 @@
 import Foundation
 
-extension CoreEvent {
-    /// Any settings write, from this screen or another window. The payload
-    /// names nothing useful, so the answer is always to read the settings back.
-    static let providersSettingsChanged = "settings-changed"
-}
-
 /// The providers screen: which language model rewrites a transcript, where it
 /// lives, what key reaches it, what the reader has allowed to leave this Mac,
 /// and the keys for the cloud transcription routes.
 ///
-/// The core owns all of it. Nothing here caches a decision: every write is a
-/// command, and the settings are read back afterwards because these commands
-/// do not announce themselves.
+/// The core owns the settings. The shared snapshot keeps the displayed
+/// values current without asking a provider about an unrelated preference.
 @MainActor
 @Observable
 final class ProvidersStore {
@@ -69,8 +62,25 @@ final class ProvidersStore {
 
     init(core: Core) {
         self.core = core
-        core.observe(CoreEvent.providersSettingsChanged) { [weak self] _ in
-            self?.scheduleRefresh()
+        core.observeSettings(ProvidersSettings.self) { [weak self] keys in
+            guard let self, let previous = settings else { return }
+            readSettings()
+            if keys.contains("post_process_secret_states") {
+                for id in llmSecrets.keys where previous.secretState(for: id) != settings?.secretState(for: id) {
+                    llmSecrets[id] = settings?.secretState(for: id)
+                }
+            }
+            if keys.contains("cloud_stt_providers") {
+                for provider in CloudSttProvider.allCases
+                where previous.cloud(provider)?.secretState != settings?.cloud(provider)?.secretState {
+                    cloudSecrets[provider.accountId] = settings?.cloud(provider)?.secretState
+                }
+            }
+            if !keys.isDisjoint(with: [
+                "post_process_provider_id", "post_process_providers", "post_process_provider_consents", "post_process_secret_states",
+            ]) {
+                scheduleProviderSync()
+            }
         }
         core.observe("local-cleanup-state") { [weak self] line in
             guard let status: LocalCleanupStatus = try? Core.payload(line) else { return }
@@ -90,21 +100,22 @@ final class ProvidersStore {
     // MARK: - Reading
 
     func refresh() async {
+        readSettings()
+    }
+
+    private func readSettings() {
         do {
-            settings = try await core.request("get_app_settings")
+            let next: ProvidersSettings = try core.settings()
+            if next != settings { settings = next }
         } catch {
             self.error = error.localizedDescription
         }
     }
 
-    /// A settings write elsewhere lands here. The last read wins: an older one
-    /// in flight would only put a stale screen back.
-    private func scheduleRefresh() {
+    private func scheduleProviderSync() {
         refreshTask?.cancel()
         refreshTask = Task { [weak self] in
             guard let self, !Task.isCancelled else { return }
-            await refresh()
-            guard !Task.isCancelled else { return }
             await syncSelectedProvider()
         }
     }
@@ -357,9 +368,7 @@ final class ProvidersStore {
         cloudChecking.contains(provider.accountId)
     }
 
-    /// One write, then a read: none of these commands announce themselves, so
-    /// the screen would otherwise show the value it sent rather than the value
-    /// the core kept.
+    /// Read the local snapshot before any next step that needs the value.
     @discardableResult
     private func write(_ key: String, _ method: String, _ params: [String: String]) async -> Bool {
         working.insert(key)
