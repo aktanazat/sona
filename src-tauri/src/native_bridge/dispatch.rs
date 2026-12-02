@@ -4231,7 +4231,7 @@ pub(super) async fn call(
         }
         "shared_publish" => {
             let mut args = Args::parse(params)?;
-            let request = args.take("request")?;
+            let request = args.take::<crate::commands::shared_pages::SharedPublishRequest>("request")?;
             reply(
                 crate::commands::shared_pages::shared_publish(app.clone(), app.state(), request)
                     .await,

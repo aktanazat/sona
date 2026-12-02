@@ -20,6 +20,7 @@ use std::time::Duration;
 
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use specta::Type;
 
 use crate::cloud_sync::crypto::{
@@ -35,7 +36,7 @@ pub(crate) use audio::draft_audio_path;
 pub(crate) use checks::{check_page, people_names};
 
 pub use checks::ShareCheck;
-pub(crate) use content::{Draft, ExpiresInDays, Include, Page, PageSummary, SpeakerMode};
+pub(crate) use content::{Draft, ExpiresInDays, Include, Moment, Page, PageSummary, SpeakerMode};
 pub(crate) use registry::{DraftEntry, Paths, ShareRecord, ShareState, SiteSettings};
 
 use content::BuiltPage;
@@ -60,6 +61,9 @@ pub enum SharedPagesErrorCode {
     Locked,
     RemoteNotSonaSite,
     InvalidDraft,
+    InvalidMoment,
+    MomentOverlap,
+    MomentChanged,
     /// The page is for one person, but none of its action items are theirs.
     NoItemsForPerson,
     Unavailable,
@@ -107,6 +111,15 @@ pub(crate) fn draft(paths: &Paths, meetings: Meetings<'_>, id: MeetingSessionId)
     if let Some(draft) = paths.draft::<Draft>(&id.uuid().to_string())? {
         return Ok(draft);
     }
+    read_draft(meetings, id)
+}
+
+pub(crate) fn fresh_draft(meetings: Meetings<'_>, id: MeetingSessionId) -> Result<Draft> {
+    ensure_shareable(meetings, id)?;
+    read_draft(meetings, id)
+}
+
+fn read_draft(meetings: Meetings<'_>, id: MeetingSessionId) -> Result<Draft> {
     let store = meetings.ok_or_else(meeting_not_found)?;
     let review = store.review_snapshot(id).map_err(store_error)?;
     let notes = store
@@ -127,7 +140,9 @@ pub(crate) fn draft(paths: &Paths, meetings: Meetings<'_>, id: MeetingSessionId)
 /// Saves `draft`, exporting the recording the first time audio is included.
 pub(crate) fn save_draft(paths: &Paths, meetings: Meetings<'_>, draft: &Draft) -> Result<Draft> {
     check_draft(draft)?;
-    draft_audio(paths, meetings, draft)?;
+    if draft.moment.is_none() {
+        draft_audio(paths, meetings, draft)?;
+    }
     paths.save_draft(&draft.meeting_id, draft)?;
     Ok(draft.clone())
 }
@@ -188,6 +203,9 @@ pub(crate) fn draft_audio(
     meetings: Meetings<'_>,
     draft: &Draft,
 ) -> Result<Option<PathBuf>> {
+    if draft.moment.is_some() {
+        return Err(moment_changed());
+    }
     if !draft.include.audio {
         return Ok(None);
     }
@@ -211,6 +229,9 @@ pub(crate) fn draft_audio(
 /// must name the exported recording.
 pub(crate) fn build_page(draft: &Draft, audio: Option<&Path>) -> Result<BuiltPageView> {
     check_draft(draft)?;
+    if draft.moment.is_some() {
+        return Err(moment_changed());
+    }
     let audio = match (draft.include.audio, audio) {
         (false, _) => None,
         (true, Some(path)) => Some(audio::describe(path, draft.content.duration_s)?),
@@ -251,6 +272,7 @@ pub struct SharedPreview {
     pub checks: Vec<ShareCheck>,
     pub html_path: String,
     pub audio_path: Option<String>,
+    pub moment_digest: Option<String>,
 }
 
 /// The share sheet's preview: the page, its preview file in the draft's
@@ -260,6 +282,9 @@ pub(crate) fn preview(
     meetings: Meetings<'_>,
     draft: &Draft,
 ) -> Result<SharedPreview> {
+    if draft.moment.is_some() {
+        return prepare_moment(meetings, draft)?.preview(paths, meetings, None);
+    }
     let audio_path = draft_audio(paths, meetings, draft)?;
     let built = build_page(draft, audio_path.as_deref())?;
     let dir = paths.draft_dir(&draft.meeting_id)?;
@@ -279,7 +304,134 @@ pub(crate) fn preview(
         page: built.into_page(),
         html_path: html_path.display().to_string(),
         audio_path: audio_path.map(|path| path.display().to_string()),
+        moment_digest: None,
     })
+}
+
+pub(crate) struct PreparedMoment {
+    draft: Draft,
+    pub(crate) built: BuiltPageView,
+    pub(crate) digest: String,
+    audio: Option<Vec<u8>>,
+}
+
+pub(crate) fn prepare_moment(meetings: Meetings<'_>, draft: &Draft) -> Result<PreparedMoment> {
+    check_draft(draft)?;
+    let id = meeting_id(&draft.meeting_id)?;
+    let store = meetings.ok_or_else(|| {
+        SharedPagesError::new(
+            Code::Unavailable,
+            "Meetings must be open to share a moment.",
+        )
+    })?;
+    ensure_shareable(meetings, id)?;
+    let review = store.review_snapshot(id).map_err(store_error)?;
+    if review.session.phase.retains_capture_lease() {
+        return Err(SharedPagesError::new(
+            Code::Recording,
+            "Stop recording before sharing a moment.",
+        ));
+    }
+    let moment = draft.moment.ok_or_else(moment_changed)?;
+    let (isolated, window) = content::moment_from_review(draft, moment, &review)?;
+    let mut hash = Sha256::new();
+    hash.update(id.uuid().as_bytes());
+    hash.update(moment.first.to_le_bytes());
+    hash.update(moment.last.to_le_bytes());
+    hash.update(window.start.to_le_bytes());
+    hash.update(window.end.to_le_bytes());
+    let (description, audio) = if isolated.include.audio {
+        let (description, bytes) = audio::moment(store, &review, window)?;
+        hash.update(Sha256::digest(&bytes));
+        (Some(description), Some(bytes))
+    } else {
+        (None, None)
+    };
+    // Publishing moves only the share and expiry times forward.
+    let built = content::page_from_draft(&isolated, description, chrono::DateTime::UNIX_EPOCH)?;
+    hash.update(&built.json);
+    Ok(PreparedMoment {
+        draft: isolated,
+        built: BuiltPageView(built),
+        digest: base64_url_encode(&hash.finalize()),
+        audio,
+    })
+}
+
+impl PreparedMoment {
+    pub(crate) fn preview(
+        &self,
+        paths: &Paths,
+        meetings: Meetings<'_>,
+        output: Option<&Path>,
+    ) -> Result<SharedPreview> {
+        let (html_path, audio_name) = if let Some(path) = output {
+            (path.to_owned(), format!("sona-clip-{}.wav", self.digest))
+        } else {
+            let dir = paths
+                .draft_dir(&self.draft.meeting_id)?
+                .join("moment")
+                .join(&self.digest);
+            (dir.join("preview.html"), "clip.wav".to_owned())
+        };
+        let _lock = paths.lock()?;
+        let built = BuiltPageView(self.page_at(Utc::now())?);
+        let audio_path = self
+            .audio
+            .as_ref()
+            .map(|bytes| {
+                let path = html_path.with_file_name(&audio_name);
+                if path == html_path {
+                    return Err(SharedPagesError::new(
+                        Code::InvalidDraft,
+                        "Choose a different HTML filename.",
+                    ));
+                }
+                registry::write_private(&path, bytes)?;
+                Ok::<_, SharedPagesError>(path)
+            })
+            .transpose()?;
+        let html = built.preview_html(audio_path.as_ref().map(|_| audio_name.as_str()));
+        registry::write_private(&html_path, html.as_bytes())?;
+        let people = meetings
+            .map(checks::people_names)
+            .transpose()?
+            .unwrap_or_default();
+        Ok(SharedPreview {
+            checks: check_page(built.page(), &self.draft.content.speakers, &people),
+            page: built.into_page(),
+            html_path: html_path.display().to_string(),
+            audio_path: audio_path.map(|path| path.display().to_string()),
+            moment_digest: Some(self.digest.clone()),
+        })
+    }
+
+    pub(crate) fn page_at(&self, now: chrono::DateTime<Utc>) -> Result<BuiltPage> {
+        content::page_from_draft(&self.draft, self.built.page().audio.clone(), now)
+    }
+}
+
+pub(crate) fn moment_changed() -> SharedPagesError {
+    SharedPagesError::new(
+        Code::MomentChanged,
+        "The moment changed. Preview it again before sharing.",
+    )
+}
+
+pub(crate) fn publish_moment(
+    paths: &Paths,
+    meetings: Meetings<'_>,
+    draft: &Draft,
+    preview_digest: &str,
+) -> Result<ShareRecord> {
+    let prepared = prepare_moment(meetings, draft)?;
+    if prepared.digest != preview_digest {
+        return Err(moment_changed());
+    }
+    let now = Utc::now();
+    let built = prepared.page_at(now)?;
+    ensure_shareable(meetings, meeting_id(&draft.meeting_id)?)?;
+    publish_built(paths, draft, &built, prepared.audio.as_deref(), now)
 }
 
 /// What a dry run of `share` reports: the page's numbers and the files a
@@ -314,8 +466,11 @@ pub(crate) fn publish(
     audio_path: Option<&Path>,
 ) -> Result<ShareRecord> {
     check_draft(draft)?;
+    if draft.moment.is_some() {
+        return Err(moment_changed());
+    }
     ensure_shareable(meetings, meeting_id(&draft.meeting_id)?)?;
-    let site = paths.require_site()?;
+    paths.require_site()?;
     let now = Utc::now();
     let audio = match (draft.include.audio, audio_path) {
         (false, _) => None,
@@ -327,28 +482,48 @@ pub(crate) fn publish(
         audio.as_ref().map(|(page_audio, _)| page_audio.clone()),
         now,
     )?;
-    let slug = base64_url_encode(&random::<16>()?);
-    let root = random::<32>()?;
+    publish_built(
+        paths,
+        draft,
+        &built,
+        audio.as_ref().map(|(_, bytes)| bytes.as_slice()),
+        now,
+    )
+}
+
+fn sealed_files(
+    root: &[u8; 32],
+    slug: &str,
+    built: &BuiltPage,
+    audio: Option<&[u8]>,
+) -> Result<Vec<(String, Vec<u8>)>> {
     let mut files = vec![(
         site::PAGE_FILE.to_owned(),
-        seal(
-            &root,
-            &slug,
-            0,
-            1,
-            SharePayloadDomain::Manifest,
-            &built.json,
-        )?,
+        seal(root, slug, 0, 1, SharePayloadDomain::Manifest, &built.json)?,
     )];
-    if let Some((page_audio, bytes)) = &audio {
+    if let (Some(page_audio), Some(bytes)) = (&built.page.audio, audio) {
         let total = u64::from(page_audio.parts);
         for (index, part) in (0_u64..).zip(bytes.chunks(audio::PART_BYTES)) {
             files.push((
                 format!("audio.{index}.sona"),
-                seal(&root, &slug, index, total, SharePayloadDomain::Chunk, part)?,
+                seal(root, slug, index, total, SharePayloadDomain::Chunk, part)?,
             ));
         }
     }
+    Ok(files)
+}
+
+fn publish_built(
+    paths: &Paths,
+    draft: &Draft,
+    built: &BuiltPage,
+    audio: Option<&[u8]>,
+    now: chrono::DateTime<Utc>,
+) -> Result<ShareRecord> {
+    let site = paths.require_site()?;
+    let slug = base64_url_encode(&random::<16>()?);
+    let root = random::<32>()?;
+    let mut files = sealed_files(&root, &slug, built, audio)?;
     let pushed_bytes = files
         .iter()
         .map(|(_, bytes)| u64::try_from(bytes.len()).unwrap_or(u64::MAX))
@@ -366,10 +541,14 @@ pub(crate) fn publish(
             base64_url_encode(&root)
         )),
         meeting_id: draft.meeting_id.clone(),
-        title: title_of(draft),
+        title: if draft.moment.is_some() {
+            "Shared moment".to_owned()
+        } else {
+            title_of(draft)
+        },
         for_person: built.page.for_person.clone(),
         blurb: blurb_of(&built.page),
-        include: PageSummary::of(&built)
+        include: PageSummary::of(built)
             .sections
             .into_iter()
             .map(str::to_owned)

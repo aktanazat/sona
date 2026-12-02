@@ -33,6 +33,7 @@ fn invented_draft() -> Draft {
         },
         speakers: SpeakerMode::Numbered,
         for_person: None,
+        moment: None,
         expires_in_days: None,
         content: DraftContent {
             title: "Greenhouse sensor review".to_owned(),
@@ -431,4 +432,311 @@ fn kept_local_meeting_is_never_shared() {
     assert_eq!(kept_publish.code, Code::MeetingNotFound);
     assert_eq!(kept_draft.code, Code::MeetingNotFound);
     assert_eq!(open_publish.code, Code::SiteNotSetUp);
+}
+
+fn moment_fixture(
+    overlapping: bool,
+    recorded: bool,
+) -> super::Result<(
+    tempfile::TempDir,
+    std::sync::Arc<crate::meeting::store::MeetingStore>,
+    Draft,
+)> {
+    use crate::meeting::store::{TrackCreation, TranscriptRevisionInput, TranscriptSegmentInput};
+    use crate::meeting::types::{
+        AudioFormat, CapturedPacket, MeetingPlanId, MeetingStoragePlan, PacketDiscontinuityFlags,
+        ProcessingDestination, SourceEpoch, SourceKind, SourceStartReport, SourceTrackId,
+        TimestampBridge,
+    };
+    let (directory, store) = store();
+    let session_id = crate::meeting::store::workflow_core_tests::recorded_meeting(
+        &store,
+        "OUTSIDE_TITLE_G2",
+        WHEN,
+    );
+    let plan_id = MeetingPlanId::new();
+    store.with_planning_snapshot(|connection| {
+        connection.execute(
+            "INSERT INTO meeting_run_plans (plan_id,session_id,attempt_number,schema_version,
+                 consent_id,canonical_plan_json,created_at_utc_ms) VALUES (?1,?2,1,1,'test','{}',1)",
+            rusqlite::params![plan_id.uuid().to_string(), session_id.uuid().to_string()],
+        )?;
+        Ok(())
+    }).map_err(super::store_error)?;
+    let track_id = SourceTrackId::new();
+    let source = SourceKind::Microphone;
+    store
+        .create_track(TrackCreation {
+            session_id,
+            plan_id,
+            source_kind: source,
+            requested: true,
+            required: true,
+            descriptor_json: "{}",
+            report: SourceStartReport {
+                track_id,
+                source_kind: source,
+                format: AudioFormat {
+                    sample_rate_hz: 16_000,
+                    channels: 1,
+                },
+                epoch: SourceEpoch::new(0),
+                format_epoch: 1,
+                timestamp_bridge: TimestampBridge {
+                    native_anchor_value: 0,
+                    native_timescale: 1_000_000_000,
+                    host_monotonic_anchor_ns: 0,
+                    session_offset_ns: 0,
+                },
+            },
+        })
+        .map_err(super::store_error)?;
+    if recorded {
+        let mut writer = store
+            .open_track_writer(
+                session_id,
+                track_id,
+                MeetingStoragePlan {
+                    format_version: 1,
+                    record_max_payload_bytes: 4096,
+                    checkpoint_interval_ms: 1,
+                    source_lane_sample_capacity: 1024,
+                    source_lane_descriptor_capacity: 4,
+                },
+            )
+            .map_err(super::store_error)?;
+        for (sequence, amplitude) in (0_u64..).zip([0.875, 0.25, -0.5, -0.875]) {
+            let timestamp = sequence * 20_000_000;
+            let native_timestamp = i64::try_from(timestamp)
+                .map_err(|_| super::store_error(crate::meeting::store::StoreError::Invalid))?;
+            writer
+                .accept(
+                    CapturedPacket {
+                        track_id,
+                        source_epoch: SourceEpoch::new(0),
+                        format_epoch: 1,
+                        sequence,
+                        native_timestamp_value: Some(native_timestamp),
+                        native_timestamp_timescale: Some(1_000_000_000),
+                        host_monotonic_anchor_ns: Some(timestamp),
+                        sample_rate_hz: 16_000,
+                        channels: 1,
+                        frame_count: 320,
+                        discontinuity_flags: PacketDiscontinuityFlags::default(),
+                    },
+                    &[amplitude; 320],
+                )
+                .map_err(super::store_error)?;
+        }
+        writer.seal().map_err(super::store_error)?;
+    }
+    let revision = store
+        .begin_transcript_revision(TranscriptRevisionInput {
+            session_id,
+            engine_id: "synthetic",
+            model_version: None,
+            destination: &ProcessingDestination::Local,
+            source_set: &[source],
+            language: "en",
+        })
+        .map_err(super::store_error)?;
+    let final_start = if overlapping { 59_000_000 } else { 60_000_000 };
+    let segments = [
+        (0, 20_000_000, "OUTSIDE_BEFORE_G2", "OUTSIDE_SPEAKER_G2"),
+        (20_000_000, 40_000_000, "Keep the blue pebble.", "Aster"),
+        (40_000_000, 60_000_000, "Keep the green pebble.", "Clover"),
+        (
+            final_start,
+            80_000_000,
+            "OUTSIDE_AFTER_G2",
+            "OUTSIDE_SPEAKER_G2",
+        ),
+    ]
+    .map(|(start, end, text, speaker)| TranscriptSegmentInput {
+        track_id,
+        source_kind: source,
+        start_offset_ns: start,
+        end_offset_ns: end,
+        text: text.to_owned(),
+        confidence_milli: None,
+        speaker: Some(speaker.to_owned()),
+    });
+    store
+        .append_transcript_segments(session_id, revision, &segments)
+        .map_err(super::store_error)?;
+    store
+        .complete_transcript_revision(session_id, revision)
+        .map_err(super::store_error)?;
+    let mut draft = super::fresh_draft(Some(&store), session_id)?;
+    draft.moment = Some(super::Moment { first: 1, last: 2 });
+    draft.include.audio = true;
+    draft.include.notes = true;
+    draft.for_person = Some("OUTSIDE_PERSON_G2".to_owned());
+    draft.content.summary = vec!["OUTSIDE_SUMMARY_G2".to_owned()];
+    draft.content.decisions = vec!["OUTSIDE_DECISION_G2".to_owned()];
+    draft.content.action_items = vec![ActionItem {
+        text: "OUTSIDE_ACTION_G2".to_owned(),
+        owner: None,
+        due: None,
+    }];
+    draft.content.notes = vec!["OUTSIDE_NOTES_G2".to_owned()];
+    Ok((directory, store, draft))
+}
+
+#[test]
+fn sealed_moment_has_only_selected_words_and_exact_preview_samples() {
+    use crate::cloud_sync::crypto::{open_share_payload, SharePayloadContext, SharePayloadDomain};
+    let (directory, store, draft) = moment_fixture(false, true).unwrap();
+    let paths = Paths::new(directory.path());
+    let preview = super::preview(&paths, Some(&store), &draft).unwrap();
+    let prepared = super::prepare_moment(Some(&store), &draft).unwrap();
+    let built = prepared.page_at(chrono::DateTime::UNIX_EPOCH).unwrap();
+    let root = [23; 32];
+    let slug = "synthetic-moment";
+    let files = super::sealed_files(&root, slug, &built, prepared.audio.as_deref()).unwrap();
+    assert_eq!(
+        files
+            .iter()
+            .map(|(name, _)| name.as_str())
+            .collect::<Vec<_>>(),
+        [PAGE_FILE, "audio.0.sona"]
+    );
+    let decrypt = |ciphertext: &[u8], domain| {
+        open_share_payload(
+            &root,
+            &SharePayloadContext {
+                share_id: slug,
+                index: 0,
+                total: 1,
+                domain,
+            },
+            ciphertext,
+        )
+        .unwrap()
+    };
+    let json = decrypt(&files[0].1, SharePayloadDomain::Manifest);
+    assert!(!String::from_utf8_lossy(&json).contains("OUTSIDE_"));
+    let page: super::Page = serde_json::from_slice(&json).unwrap();
+    assert_eq!(page.speakers.as_deref().unwrap(), ["Aster", "Clover"]);
+    assert_eq!(page.transcript, preview.page.transcript);
+    assert_eq!(
+        page.transcript
+            .unwrap()
+            .iter()
+            .map(|turn| (turn.t, turn.text.as_str()))
+            .collect::<Vec<_>>(),
+        [
+            (0.0, "Keep the blue pebble."),
+            (0.02, "Keep the green pebble.")
+        ]
+    );
+    assert!(
+        page.title.is_none()
+            && page.duration_s.is_none()
+            && page.date.is_none()
+            && page.for_person.is_none()
+            && page.notes.is_none()
+            && page.summary.is_none()
+            && page.action_items.is_none()
+            && page.decisions.is_none()
+    );
+    let wav = decrypt(&files[1].1, SharePayloadDomain::Chunk);
+    assert_eq!(wav, fs::read(preview.audio_path.unwrap()).unwrap());
+    let mut reader = hound::WavReader::new(std::io::Cursor::new(wav)).unwrap();
+    assert_eq!(reader.spec().sample_rate, 16_000);
+    let samples = reader
+        .samples::<i16>()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
+    assert_eq!(samples, [vec![8191; 320], vec![-16383; 320]].concat());
+}
+
+#[test]
+fn moment_does_not_publish_after_selection_or_transcript_changes() {
+    let (directory, store, mut draft) = moment_fixture(false, true).unwrap();
+    let paths = Paths::new(directory.path());
+    let digest = super::preview(&paths, Some(&store), &draft)
+        .unwrap()
+        .moment_digest
+        .unwrap();
+    draft.moment = Some(super::Moment { first: 2, last: 2 });
+    let changed = super::publish_moment(&paths, Some(&store), &draft, &digest).unwrap_err();
+    assert_eq!(changed.code, Code::MomentChanged);
+    let id = super::meeting_id(&draft.meeting_id).unwrap();
+    let review = store.review_snapshot(id).unwrap();
+    let segment_id = review.transcript[2].base.segment_id.uuid().to_string();
+    store.with_planning_snapshot(|connection| {
+        connection.execute(
+            "INSERT INTO meeting_segment_edits (segment_id,edit_sequence,replacement_text,removed,operator_at_utc_ms)
+                VALUES (?1,1,'New words',0,1)",
+            [segment_id],
+        )?;
+        Ok(())
+    }).unwrap();
+    assert_eq!(
+        super::publish_moment(&paths, Some(&store), &draft, &digest)
+            .unwrap_err()
+            .code,
+        Code::MomentChanged
+    );
+    assert!(paths.shares().unwrap().is_empty());
+}
+
+#[test]
+fn overlapping_unselected_turn_requires_disabling_clip_or_expanding_range() {
+    let (directory, store, mut draft) = moment_fixture(true, true).unwrap();
+    let paths = Paths::new(directory.path());
+    assert_eq!(
+        super::preview(&paths, Some(&store), &draft)
+            .unwrap_err()
+            .code,
+        Code::MomentOverlap
+    );
+    draft.moment.as_mut().unwrap().last = 3;
+    let preview = super::preview(&paths, Some(&store), &draft).unwrap();
+    assert_eq!(preview.page.transcript.unwrap().len(), 3);
+    assert!(preview.audio_path.is_some());
+}
+
+#[test]
+fn unrecorded_meeting_can_share_the_moment_without_audio() {
+    let (directory, store, mut draft) = moment_fixture(false, false).unwrap();
+    let paths = Paths::new(directory.path());
+    assert_eq!(
+        super::preview(&paths, Some(&store), &draft)
+            .unwrap_err()
+            .code,
+        Code::AudioUnavailable
+    );
+    draft.include.audio = false;
+    let preview = super::preview(&paths, Some(&store), &draft).unwrap();
+    assert_eq!(preview.page.transcript.unwrap().len(), 2);
+    assert_eq!((preview.audio_path, preview.page.audio), (None, None));
+}
+
+#[test]
+fn moment_publish_does_not_use_preview_audio_after_recording_is_purged() {
+    let (directory, store, draft) = moment_fixture(false, true).unwrap();
+    let paths = Paths::new(directory.path());
+    let preview = super::preview(&paths, Some(&store), &draft).unwrap();
+    store
+        .with_planning_snapshot(|connection| {
+            connection.execute(
+                "UPDATE meeting_sessions SET audio_purged_at_utc_ms = ?1 WHERE id = ?2",
+                rusqlite::params![WHEN, &draft.meeting_id],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    assert_eq!(
+        super::publish_moment(
+            &paths,
+            Some(&store),
+            &draft,
+            &preview.moment_digest.unwrap()
+        )
+        .unwrap_err()
+        .code,
+        Code::AudioUnavailable
+    );
 }

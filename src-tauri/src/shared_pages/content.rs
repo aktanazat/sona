@@ -6,6 +6,8 @@
 //! passes here passes there.
 
 use chrono::{DateTime, Duration, Local, SecondsFormat, TimeZone, Utc};
+use std::ops::Range;
+
 use serde::{Deserialize, Serialize};
 use specta::Type;
 
@@ -143,6 +145,13 @@ pub struct Turn {
     pub text: String,
 }
 
+/// Zero-based, inclusive turn bounds in the draft's transcript.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize, Type)]
+pub struct Moment {
+    pub first: u32,
+    pub last: u32,
+}
+
 /// Everything the meeting has, with his edits. Filtering happens only when a
 /// page is built, so turning a section off never loses an edit.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize, Type)]
@@ -170,6 +179,8 @@ pub struct Draft {
     /// `None` shares the page to everyone.
     #[serde(default)]
     pub for_person: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub moment: Option<Moment>,
     pub content: DraftContent,
     pub audio_available: bool,
 }
@@ -234,32 +245,10 @@ pub(crate) fn draft_from_meeting(
                 .filter_map(|track| track.last_offset_ns),
         )
         .max();
-    let names = review_text::speaker_names(review);
-    let mut speaker_ids = Vec::new();
-    let mut speakers = Vec::new();
-    let mut transcript = Vec::new();
-    for turn in review_text::transcript_turns(review, MAX_TEXT_BYTES) {
-        let index = match speaker_ids.iter().position(|id| *id == turn.speaker_id) {
-            Some(index) => index,
-            None => {
-                speaker_ids.push(turn.speaker_id);
-                speakers.push(
-                    names
-                        .get(&turn.speaker_id)
-                        .map(|name| name.trim())
-                        .filter(|name| !name.is_empty())
-                        .unwrap_or(UNKNOWN_SPEAKER)
-                        .to_owned(),
-                );
-                speaker_ids.len() - 1
-            }
-        };
-        transcript.push(Turn {
-            s: u32::try_from(index).unwrap_or(u32::MAX),
-            t: seconds(turn.start_offset_ns),
-            text: turn.text,
-        });
-    }
+    let (speakers, transcript) = draft_transcript(
+        review,
+        review_text::transcript_turns(review, MAX_TEXT_BYTES),
+    );
     Draft {
         version: DRAFT_VERSION,
         meeting_id: session.session_id.uuid().to_string(),
@@ -268,6 +257,7 @@ pub(crate) fn draft_from_meeting(
         speakers: SpeakerMode::Names,
         expires_in_days: None,
         for_person: None,
+        moment: None,
         content: DraftContent {
             title: single_line(&session.title)
                 .chars()
@@ -312,6 +302,140 @@ pub(crate) fn draft_from_meeting(
     }
 }
 
+fn draft_transcript(
+    review: &MeetingReviewSnapshot,
+    turns: impl IntoIterator<Item = review_text::TranscriptTurn>,
+) -> SpeakersAndTurns {
+    let names = review_text::speaker_names(review);
+    let mut speaker_ids = Vec::new();
+    let mut speakers = Vec::new();
+    let mut transcript = Vec::new();
+    for turn in turns {
+        let index = match speaker_ids.iter().position(|id| *id == turn.speaker_id) {
+            Some(index) => index,
+            None => {
+                speaker_ids.push(turn.speaker_id);
+                speakers.push(
+                    names
+                        .get(&turn.speaker_id)
+                        .map(|name| name.trim())
+                        .filter(|name| !name.is_empty())
+                        .unwrap_or(UNKNOWN_SPEAKER)
+                        .to_owned(),
+                );
+                speaker_ids.len() - 1
+            }
+        };
+        transcript.push(Turn {
+            s: u32::try_from(index).unwrap_or(u32::MAX),
+            t: seconds(turn.start_offset_ns),
+            text: turn.text,
+        });
+    }
+    (speakers, transcript)
+}
+
+pub(super) fn moment_from_review(
+    draft: &Draft,
+    moment: Moment,
+    review: &MeetingReviewSnapshot,
+) -> Result<(Draft, Range<u64>), SharedPagesError> {
+    let timed = review_text::transcript_turns(review, MAX_TEXT_BYTES);
+    let invalid_range = || {
+        SharedPagesError::new(
+            Code::InvalidMoment,
+            "Choose a first and last transcript turn.",
+        )
+    };
+    let first = usize::try_from(moment.first).map_err(|_| invalid_range())?;
+    let last = usize::try_from(moment.last).map_err(|_| invalid_range())?;
+    let selected = timed
+        .get(first..=last)
+        .filter(|turns| !turns.is_empty())
+        .ok_or_else(invalid_range)?;
+    let start = selected
+        .iter()
+        .map(|turn| turn.start_offset_ns)
+        .min()
+        .unwrap_or_default();
+    let end = selected
+        .iter()
+        .map(|turn| turn.end_offset_ns)
+        .max()
+        .unwrap_or_default();
+    if end <= start {
+        return Err(SharedPagesError::new(
+            Code::InvalidMoment,
+            "These turns have no time range.",
+        ));
+    }
+    let overlaps = |from, to| from < end && to > start;
+    if draft.include.audio
+        && (timed[..first]
+            .iter()
+            .chain(&timed[last + 1..])
+            .any(|turn| overlaps(turn.start_offset_ns, turn.end_offset_ns))
+            || review.transcript.iter().any(|segment| {
+                (segment.removed
+                    || segment
+                        .replacement_text
+                        .as_deref()
+                        .unwrap_or(&segment.base.text)
+                        .trim()
+                        .is_empty())
+                    && overlaps(segment.base.start_offset_ns, segment.base.end_offset_ns)
+            }))
+    {
+        return Err(SharedPagesError::new(
+            Code::MomentOverlap,
+            "The clip overlaps an unselected or hidden turn. Change the range or leave audio off.",
+        ));
+    }
+    let normalized: Vec<_> = selected
+        .iter()
+        .map(|turn| std::time::Duration::from_nanos(turn.start_offset_ns - start).as_secs_f64())
+        .collect();
+    let (speakers, mut transcript) = draft_transcript(review, timed);
+    if transcript != draft.content.transcript {
+        return Err(super::moment_changed());
+    }
+    let mut transcript: Vec<_> = transcript.drain(first..=last).collect();
+    for (turn, time) in transcript.iter_mut().zip(normalized) {
+        turn.t = time;
+    }
+    let isolated = Draft {
+        version: draft.version,
+        meeting_id: draft.meeting_id.clone(),
+        prepared_by: None,
+        include: Include {
+            title: false,
+            summary: false,
+            action_items: false,
+            decisions: false,
+            notes: false,
+            transcript: true,
+            audio: draft.include.audio,
+        },
+        speakers: draft.speakers,
+        expires_in_days: draft.expires_in_days,
+        for_person: None,
+        moment: Some(moment),
+        content: DraftContent {
+            title: String::new(),
+            date: None,
+            duration_s: None,
+            summary: Vec::new(),
+            decisions: Vec::new(),
+            action_items: Vec::new(),
+            notes: Vec::new(),
+            speakers,
+            transcript,
+        },
+        audio_available: draft.audio_available,
+    };
+    Ok((isolated, start..end))
+}
+
 /// The exact page `draft` shares, with `audio` when it carries the recording.
 pub(crate) fn page_from_draft(
     draft: &Draft,
@@ -353,7 +477,7 @@ pub(crate) fn page_from_draft(
         .expires_in_days
         .map(|days| shared_at + Duration::days(i64::from(u32::from(days))));
     let (speakers, transcript) = if include.transcript {
-        turns(&content.speakers, &content.transcript, draft.speakers)?.unzip()
+        turns(draft)?.unzip()
     } else {
         (None, None)
     };
@@ -440,14 +564,11 @@ type SpeakersAndTurns = (Vec<String>, Vec<Turn>);
 
 /// Speakers in order of first appearance, and the turns pointing at them.
 /// Numbered mode replaces every name, so no name reaches `speakers`.
-fn turns(
-    names: &[String],
-    turns: &[Turn],
-    mode: SpeakerMode,
-) -> Result<Option<SpeakersAndTurns>, SharedPagesError> {
+fn turns(draft: &Draft) -> Result<Option<SpeakersAndTurns>, SharedPagesError> {
     let mut order: Vec<u32> = Vec::new();
     let mut kept = Vec::new();
-    for turn in turns {
+    let names = &draft.content.speakers;
+    for turn in &draft.content.transcript {
         let text = turn.text.trim();
         if text.is_empty() {
             continue;
@@ -474,7 +595,11 @@ fn turns(
         };
         kept.push(Turn {
             s: u32::try_from(index).unwrap_or(u32::MAX),
-            t: (turn.t * 10.0).round() / 10.0,
+            t: if draft.moment.is_some() {
+                turn.t
+            } else {
+                (turn.t * 10.0).round() / 10.0
+            },
             text: text.to_owned(),
         });
     }
@@ -487,7 +612,7 @@ fn turns(
     let speakers = order
         .iter()
         .enumerate()
-        .map(|(position, original)| match mode {
+        .map(|(position, original)| match draft.speakers {
             SpeakerMode::Names => usize::try_from(*original)
                 .ok()
                 .and_then(|index| names.get(index))

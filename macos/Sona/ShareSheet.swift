@@ -25,6 +25,7 @@ struct SharePreviewFrame: Equatable {
     let audio: String?
     let page: Data
     let generation: Int
+    let momentDigest: String?
 }
 
 /// One meeting's draft while the share sheet is open. Every edit is held
@@ -62,6 +63,10 @@ final class ShareSheetModel {
     var notes: [String] = [] { didSet { edited() } }
     var speakerNames: [String] = [] { didSet { edited() } }
     private(set) var turns: [ShareTurn] = []
+    private(set) var momentDraft: SharedDraft?
+    private(set) var momentLoading = false
+    private(set) var momentFailure: String?
+    private(set) var reviewPending = false
     private(set) var frame: SharePreviewFrame?
     private(set) var previewFailure: String?
     private(set) var saveFailure: String?
@@ -104,9 +109,80 @@ final class ShareSheetModel {
                 "shared_draft", CloudSyncRequest(request: ["meeting_id": meetingId]))
             adopt(draft)
             phase = .editing
-            await sync()
+            if draft.moment != nil {
+                await loadMoment(keeping: draft)
+            } else {
+                await sync()
+            }
         } catch {
             phase = .unreadable(SharedFailure.words(error))
+        }
+    }
+
+    var canPublish: Bool {
+        editable && !momentLoading && !reviewPending && previewFailure == nil && frame != nil
+            && (momentDraft == nil || frame?.momentDigest != nil)
+    }
+
+    func loadMoment(keeping previous: SharedDraft? = nil) async {
+        guard editable, !momentLoading else { return }
+        momentLoading = true
+        defer { momentLoading = false }
+        momentFailure = nil
+        if momentDraft == nil { await flush() }
+        do {
+            let request = SharedFreshDraft(meeting_id: meetingId)
+            var fresh: SharedDraft = try await core.request(
+                "shared_draft", CloudSyncRequest(request: request))
+            let count = fresh.content.transcript.count
+            guard count > 0 else {
+                momentFailure = "This meeting has no transcript turns."
+                if momentDraft != nil { exitMoment() } else if frame == nil { await sync() }
+                return
+            }
+            if let previous, previous.content.transcript == fresh.content.transcript,
+               let bounds = previous.moment, bounds.first >= 0,
+               bounds.first <= bounds.last, bounds.last < count {
+                fresh.moment = bounds
+            } else {
+                fresh.moment = SharedMoment(first: 0, last: 0)
+            }
+            fresh.include.audio = fresh.audioAvailable && (previous?.include.audio ?? true)
+            momentDraft = fresh
+            frame = nil
+            await sync()
+        } catch {
+            momentFailure = SharedFailure.words(error)
+            if momentDraft == nil, frame == nil { await sync() }
+        }
+    }
+
+    func exitMoment() {
+        momentDraft = nil
+        frame = nil
+        edited()
+    }
+
+    func chooseMomentTurn(_ index: Int, asStart: Bool) {
+        guard var draft = momentDraft, var bounds = draft.moment else { return }
+        if asStart {
+            bounds.first = index
+            bounds.last = max(index, bounds.last)
+        } else {
+            bounds.last = index
+            bounds.first = min(index, bounds.first)
+        }
+        guard bounds != draft.moment else { return }
+        draft.moment = bounds
+        momentDraft = draft
+        edited()
+    }
+
+    var momentAudio: Bool {
+        get { momentDraft?.include.audio == true }
+        set {
+            momentDraft?.include.audio = newValue
+            edited()
         }
     }
 
@@ -122,6 +198,10 @@ final class ShareSheetModel {
     func edited() {
         guard !adopting, editable else { return }
         dirty = true
+        revision += 1
+        reviewPending = true
+        previewFailure = nil
+        if momentDraft != nil { frame = nil }
         pending?.cancel()
         pending = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(250))
@@ -136,6 +216,7 @@ final class ShareSheetModel {
         dirty = false
         revision += 1
         let mine = revision
+        reviewPending = true
         do {
             let preview: SharedPreview = try await core.request(
                 "shared_preview", CloudSyncRequest(request: SharedDraftBody(draft: draft)))
@@ -144,7 +225,8 @@ final class ShareSheetModel {
                     html: URL(fileURLWithPath: preview.htmlPath),
                     audio: preview.audioPath,
                     page: try JSONEncoder().encode(preview.page),
-                    generation: mine)
+                    generation: mine,
+                    momentDigest: preview.momentDigest)
                 checks = preview.checks
                 previewFailure = nil
             }
@@ -154,25 +236,29 @@ final class ShareSheetModel {
                 previewFailure = SharedFailure.words(error)
             }
         }
-        await save(draft)
+        if mine == revision {
+            reviewPending = false
+            if draft.moment == nil { await save(draft) }
+        }
     }
 
     /// Saves what the sheet holds before it closes, when the last edit has
     /// not been saved yet.
     func flush() async {
         pending?.cancel()
-        guard dirty, let draft = current() else { return }
+        guard dirty, let draft = current(), draft.moment == nil else { return }
         dirty = false
         await save(draft)
     }
 
     func publish() async {
-        guard let draft = current() else { return }
+        guard canPublish, let draft = current() else { return }
+        let request = SharedPublishBody(draft: draft, moment_digest: frame?.momentDigest)
         pending?.cancel()
         phase = .publishing
         do {
             let record: SharedRecord = try await core.request(
-                "shared_publish", CloudSyncRequest(request: SharedDraftBody(draft: draft)))
+                "shared_publish", CloudSyncRequest(request: request))
             shared.replace(record)
             if record.phase == .failed {
                 phase = .failed(record.error ?? "The page did not go live. Nothing was shared.")
@@ -181,7 +267,14 @@ final class ShareSheetModel {
                 phase = .published
             }
         } catch {
-            phase = .failed(SharedFailure.words(error))
+            if draft.moment != nil,
+               ["moment_changed", "audio_unavailable", "moment_overlap"].contains(SharedFailure.code(error) ?? "") {
+                phase = .editing
+                frame = nil
+                previewFailure = SharedFailure.words(error)
+            } else {
+                phase = .failed(SharedFailure.words(error))
+            }
             await shared.readSite()
         }
     }
@@ -330,8 +423,14 @@ final class ShareSheetModel {
     }
 
     private func current() -> SharedDraft? {
+        if var momentDraft {
+            momentDraft.speakers = speakers
+            momentDraft.expiresInDays = expiry.days
+            return momentDraft
+        }
         guard var draft = base else { return nil }
         draft.include = include
+        draft.moment = nil
         draft.speakers = speakers
         draft.expiresInDays = expiry.days
         draft.forPerson = forPerson
@@ -348,6 +447,16 @@ final class ShareSheetModel {
 
 private struct SharedDraftBody: Encodable {
     let draft: SharedDraft
+}
+
+private struct SharedFreshDraft: Encodable {
+    let meeting_id: String
+    let fresh = true
+}
+
+private struct SharedPublishBody: Encodable {
+    let draft: SharedDraft
+    let moment_digest: String?
 }
 
 /// The share sheet: what goes on the page and its text on the left, the
@@ -479,12 +588,33 @@ private struct ShareEditor: View {
                         SharedSiteSetup()
                     }
                 }
-                PageSection("On the page") {
-                    ShareParts(share: share)
+                Card {
+                    ToggleRow(
+                        title: "Share just this moment",
+                        isOn: Binding(
+                            get: { share.momentDraft != nil },
+                            set: { enabled in
+                                if enabled {
+                                    Task { await share.loadMoment() }
+                                } else {
+                                    share.exitMoment()
+                                }
+                            }))
                 }
-                if !share.checks.isEmpty {
-                    PageSection("Check before sharing") {
-                        ShareChecks(share: share)
+                .padding(.bottom, 24)
+                if let failure = share.momentFailure {
+                    Text(failure).metaText(Theme.live).padding(.bottom, 16)
+                }
+                if let moment = share.momentDraft {
+                    momentOptions(moment)
+                } else {
+                    PageSection("On the page") {
+                        ShareParts(share: share)
+                    }
+                    if !share.checks.isEmpty {
+                        PageSection("Check before sharing") {
+                            ShareChecks(share: share)
+                        }
                     }
                 }
                 PageSection("Link") {
@@ -494,7 +624,7 @@ private struct ShareEditor: View {
                             choices: SharedExpiry.allCases,
                             label: \.label,
                             selection: $share.expiry)
-                        if share.forChoices.count > 1 {
+                        if share.momentDraft == nil, share.forChoices.count > 1 {
                             ChoiceRow(
                                 title: "For",
                                 detail: share.forPerson.map { "Keeps only \($0)'s action items on the page." },
@@ -504,46 +634,115 @@ private struct ShareEditor: View {
                         }
                     }
                 }
-                if share.include.title {
-                    ShareEditorBlock("Title") {
-                        ShareField(prompt: "Meeting title", text: $share.title)
-                    }
-                }
-                if share.include.summary, !share.summary.isEmpty {
-                    ShareEditorBlock("Summary") {
-                        ShareParagraphs(prompt: "Empty paragraph", paragraphs: $share.summary)
-                    }
-                }
-                ShareRecapBlock(share: share)
-                if share.include.actionItems, !share.actionItems.isEmpty {
-                    ShareEditorBlock("Action items") {
-                        ShareActionItems(items: $share.actionItems)
-                    }
-                }
-                if share.include.decisions, !share.decisions.isEmpty {
-                    ShareEditorBlock("Decisions") {
-                        ShareParagraphs(prompt: "Empty decision", paragraphs: $share.decisions)
-                    }
-                }
-                if share.include.notes, !share.notes.isEmpty {
-                    ShareEditorBlock("My notes") {
-                        ShareParagraphs(prompt: "Empty note", paragraphs: $share.notes)
-                    }
-                }
-                if share.include.transcript, !share.turns.isEmpty {
-                    if share.speakers == .names, !share.speakerNames.isEmpty {
-                        ShareEditorBlock("Speakers") {
-                            ShareParagraphs(prompt: "Unnamed speaker", paragraphs: $share.speakerNames)
+                if let moment = share.momentDraft, let bounds = moment.moment {
+                    momentTurns(moment, bounds: bounds)
+                } else {
+                    if share.include.title {
+                        ShareEditorBlock("Title") {
+                            ShareField(prompt: "Meeting title", text: $share.title)
                         }
                     }
-                    Text("Transcript")
-                        .sectionLabel()
-                        .accessibilityAddTraits(.isHeader)
-                        .padding(.bottom, 10)
-                    ShareTranscriptRows(share: share)
+                    if share.include.summary, !share.summary.isEmpty {
+                        ShareEditorBlock("Summary") {
+                            ShareParagraphs(prompt: "Empty paragraph", paragraphs: $share.summary)
+                        }
+                    }
+                    ShareRecapBlock(share: share)
+                    if share.include.actionItems, !share.actionItems.isEmpty {
+                        ShareEditorBlock("Action items") {
+                            ShareActionItems(items: $share.actionItems)
+                        }
+                    }
+                    if share.include.decisions, !share.decisions.isEmpty {
+                        ShareEditorBlock("Decisions") {
+                            ShareParagraphs(prompt: "Empty decision", paragraphs: $share.decisions)
+                        }
+                    }
+                    if share.include.notes, !share.notes.isEmpty {
+                        ShareEditorBlock("My notes") {
+                            ShareParagraphs(prompt: "Empty note", paragraphs: $share.notes)
+                        }
+                    }
+                    if share.include.transcript, !share.turns.isEmpty {
+                        if share.speakers == .names, !share.speakerNames.isEmpty {
+                            ShareEditorBlock("Speakers") {
+                                ShareParagraphs(prompt: "Unnamed speaker", paragraphs: $share.speakerNames)
+                            }
+                        }
+                        Text("Transcript")
+                            .sectionLabel()
+                            .accessibilityAddTraits(.isHeader)
+                            .padding(.bottom, 10)
+                        ShareTranscriptRows(share: share)
+                    }
                 }
             }
             .padding(24)
+            .disabled(share.momentLoading)
+        }
+    }
+
+    private func momentOptions(_ draft: SharedDraft) -> some View {
+        PageSection("On the page") {
+            Card {
+                ChoiceRow(
+                    title: "Speakers",
+                    choices: SharedSpeakers.allCases,
+                    label: \.label,
+                    selection: $share.speakers)
+                ToggleRow(
+                    title: "Include audio clip",
+                    detail: draft.audioAvailable
+                        ? "Includes everything audible in the selected time."
+                        : "The recording is not on this Mac",
+                    isOn: $share.momentAudio)
+                    .disabled(!draft.audioAvailable)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func momentTurns(_ draft: SharedDraft, bounds: SharedMoment) -> some View {
+        Text(bounds.first == bounds.last
+            ? "Turn \(bounds.first + 1) selected"
+            : "Turns \(bounds.first + 1)–\(bounds.last + 1) selected")
+            .sectionLabel()
+            .accessibilityAddTraits(.isHeader)
+            .padding(.bottom, 10)
+        if !share.checks.isEmpty {
+            PageSection("Check before sharing") {
+                ForEach(share.checks.indices, id: \.self) { index in
+                    Text(share.checks[index].words).metaText(Theme.inkSecondary)
+                }
+            }
+        }
+        ForEach(draft.content.transcript.indices, id: \.self) { index in
+            let turn = draft.content.transcript[index]
+            let selected = (bounds.first...bounds.last).contains(index)
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: 6) {
+                    Text("Turn \(index + 1), \(turn.t.clock)").metaText(Theme.inkSecondary)
+                    Spacer()
+                    Button(index == bounds.first ? "Start" : "Start here") {
+                        share.chooseMomentTurn(index, asStart: true)
+                    }
+                    .buttonStyle(.compact)
+                    .disabled(index == bounds.first)
+                    .accessibilityLabel("Start at turn \(index + 1)")
+                    Button(index == bounds.last ? "End" : "End here") {
+                        share.chooseMomentTurn(index, asStart: false)
+                    }
+                    .buttonStyle(.compact)
+                    .disabled(index == bounds.last)
+                    .accessibilityLabel("End at turn \(index + 1)")
+                }
+                if draft.content.speakers.indices.contains(turn.s) {
+                    Text(draft.content.speakers[turn.s]).metaText(Theme.inkSecondary)
+                }
+                Text(turn.text).bodyText(13).fixedSize(horizontal: false, vertical: true)
+            }
+            .padding(8)
+            .background(selected ? Theme.wash : Color.clear, in: RoundedRectangle(cornerRadius: Theme.radiusControl))
         }
     }
 }
@@ -907,8 +1106,13 @@ private struct SharePreviewPane: View {
             Text("The preview could not be drawn. \(message)")
                 .metaText(Theme.live)
                 .fixedSize(horizontal: false, vertical: true)
-            Button("Try again") { Task { await share.sync() } }
-                .buttonStyle(.compact)
+            if let moment = share.momentDraft {
+                Button("Reload transcript") { Task { await share.loadMoment(keeping: moment) } }
+                    .buttonStyle(.compact)
+            } else {
+                Button("Try again") { Task { await share.sync() } }
+                    .buttonStyle(.compact)
+            }
         }
         .padding(16)
     }
@@ -937,11 +1141,13 @@ private struct ShareSheetFooter: View {
             case .failed:
                 Button("Try again") { Task { await share.publish() } }
                     .buttonStyle(.primary)
-                    .disabled(siteMissing)
+                    .disabled(siteMissing || !share.canPublish)
             default:
-                Button(share.phase == .publishing ? "Sharing…" : "Share") { Task { await share.publish() } }
-                    .buttonStyle(.primary)
-                    .disabled(share.phase != .editing || siteMissing || share.frame == nil)
+                Button(share.phase == .publishing ? "Sharing…" : (share.momentDraft == nil ? "Share" : "Share moment")) {
+                    Task { await share.publish() }
+                }
+                .buttonStyle(.primary)
+                .disabled(siteMissing || !share.canPublish)
             }
         }
         .padding(.horizontal, 24)

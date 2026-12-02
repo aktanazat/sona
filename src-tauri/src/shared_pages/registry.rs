@@ -251,25 +251,36 @@ fn read_json<T: DeserializeOwned>(path: &Path) -> Result<Option<T>, SharedPagesE
     }
 }
 
-/// Writes through a private temporary file and a rename, so a reader sees
-/// the old file or the new one, never half of one.
+/// Writes a JSON record without exposing a partially written file.
 fn write_json<T: Serialize + ?Sized>(path: &Path, value: &T) -> Result<(), SharedPagesError> {
     let bytes = serde_json::to_vec_pretty(value)
         .map_err(|_| SharedPagesError::new(Code::Failed, "The record could not be encoded."))?;
+    write_private(path, &bytes)
+}
+
+/// Writes through a private temporary file and a rename, so readers never
+/// play a partial clip.
+pub(super) fn write_private(path: &Path, bytes: &[u8]) -> Result<(), SharedPagesError> {
     let dir = path.parent().unwrap_or(Path::new("."));
     fs::create_dir_all(dir).map_err(io_failed)?;
-    let temporary = path.with_extension("json.tmp");
+    let temporary = dir.join(format!(
+        ".share-{}.tmp",
+        super::base64_url_encode(&super::random::<16>()?)
+    ));
     let mut file = OpenOptions::new()
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .write(true)
         .mode(0o600)
         .open(&temporary)
         .map_err(io_failed)?;
-    file.write_all(&bytes)
+    let written = file
+        .write_all(bytes)
         .and_then(|()| file.sync_all())
-        .map_err(io_failed)?;
-    fs::rename(&temporary, path).map_err(io_failed)
+        .and_then(|()| fs::rename(&temporary, path));
+    if written.is_err() {
+        let _ = fs::remove_file(&temporary);
+    }
+    written.map_err(io_failed)
 }
 
 pub(crate) fn io_failed(error: std::io::Error) -> SharedPagesError {

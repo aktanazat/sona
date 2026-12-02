@@ -53,6 +53,7 @@ pub(crate) fn speaker_names(review: &MeetingReviewSnapshot) -> HashMap<SpeakerId
 pub(crate) struct TranscriptTurn {
     pub speaker_id: SpeakerId,
     pub start_offset_ns: u64,
+    pub end_offset_ns: u64,
     pub text: String,
 }
 
@@ -79,10 +80,12 @@ pub(crate) fn transcript_turns(
             {
                 turn.text.push(' ');
                 turn.text.push_str(text);
+                turn.end_offset_ns = turn.end_offset_ns.max(segment.base.end_offset_ns);
             }
             _ => turns.push(TranscriptTurn {
                 speaker_id: segment.assigned_speaker_id,
                 start_offset_ns: segment.base.start_offset_ns,
+                end_offset_ns: segment.base.end_offset_ns,
                 text: text.to_owned(),
             }),
         }
