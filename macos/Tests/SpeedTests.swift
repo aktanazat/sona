@@ -6,6 +6,17 @@ import XCTest
 /// Counts the work the app does for one user action, so a regression shows
 /// as a number rather than a feeling.
 final class SpeedTests: XCTestCase {
+    func testHistorySearchShowsTheMatchedPassageInsteadOfTheFirstLines() throws {
+        let text = String(repeating: "Earlier paragraph. ", count: 60) + "Decision: Café Aurora opens Friday."
+        let range = try XCTUnwrap(text.localizedStandardRange(of: "cafe aurora"))
+        let preview = ChatSearchExcerpt.preview(text, range: range)
+        XCTAssertTrue(String(preview.characters).hasPrefix("…"))
+        XCTAssertTrue(String(preview.characters).contains("Decision: Café Aurora opens Friday."))
+        let highlighted = ChatSearchExcerpt.highlight(AttributedString(text), words: "cafe aurora")
+        let match = try XCTUnwrap(highlighted.range(of: "Café Aurora"))
+        XCTAssertNotNil(highlighted[match].backgroundColor)
+    }
+
     func testSettingsWireValuesKeepIntegersThatDoNotFitADouble() throws {
         let bytes = Data(#"{"signed":-9007199254740993,"unsigned":18446744073709551615}"#.utf8)
         let values = try JSONDecoder().decode([String: JSONValue].self, from: bytes)

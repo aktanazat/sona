@@ -1,13 +1,34 @@
 import SwiftUI
 
+enum ChatSearchExcerpt {
+    static func highlight(_ text: AttributedString, words: String?) -> AttributedString {
+        guard let words, let range = text.range(of: words, options: [.caseInsensitive, .diacriticInsensitive], locale: .current) else { return text }
+        var result = text
+        result[range].backgroundColor = Color.accentColor.opacity(0.25)
+        return result
+    }
+
+    static func preview(_ text: String, range: Range<String.Index>) -> AttributedString {
+        let left = text.index(range.lowerBound, offsetBy: -22, limitedBy: text.startIndex) ?? text.startIndex
+        let right = text.index(range.upperBound, offsetBy: 38, limitedBy: text.endIndex) ?? text.endIndex
+        var result = AttributedString((left > text.startIndex ? "…" : "") + text[left..<range.lowerBound])
+        var hit = AttributedString(text[range])
+        hit.inlinePresentationIntent = .stronglyEmphasized
+        result += hit
+        result += AttributedString(text[range.upperBound..<right] + (right < text.endIndex ? "…" : ""))
+        return result
+    }
+}
+
 /// A question of your own, on the right in a quiet grey bubble.
 struct ChatQuestion: View {
     let message: String
+    var highlight: String?
 
     var body: some View {
         HStack(spacing: 0) {
             Spacer(minLength: 56)
-            Text(message)
+            Text(ChatSearchExcerpt.highlight(AttributedString(message), words: highlight))
                 .bodyText(14)
                 .textSelection(.enabled)
                 .fixedSize(horizontal: false, vertical: true)
@@ -30,6 +51,7 @@ struct ChatAnswer: View, Equatable {
     /// on screen.
     var landed: Date?
     let store: ChatStore
+    var highlight: String?
 
     var body: some View {
         HStack(spacing: 0) {
@@ -66,7 +88,7 @@ struct ChatAnswer: View, Equatable {
                 result += run
             }
         }
-        return result
+        return ChatSearchExcerpt.highlight(result, words: highlight)
     }
 
     /// Text that does not parse as Markdown is still an answer; it is shown
@@ -83,7 +105,7 @@ struct ChatAnswer: View, Equatable {
     /// and saying so here is what lets SwiftUI skip the Markdown above for
     /// every row that did not change.
     nonisolated static func == (lhs: ChatAnswer, rhs: ChatAnswer) -> Bool {
-        lhs.message == rhs.message && lhs.landed == rhs.landed
+        lhs.message == rhs.message && lhs.landed == rhs.landed && lhs.highlight == rhs.highlight
     }
 }
 

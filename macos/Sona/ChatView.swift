@@ -42,7 +42,7 @@ struct ChatView: View {
                         scrollback.onChange(of: store.searchJump, initial: true) { _, row in
                             guard let row else { return }
                             following = false
-                            proxy.scrollTo(row, anchor: .center)
+                            proxy.scrollTo(row, anchor: UnitPoint(x: 0.5, y: store.searchPassage?.position ?? 0.5))
                             store.searchJump = nil
                         }
                     }
@@ -161,9 +161,9 @@ struct ChatView: View {
         .help("Recent chats")
         .accessibilityLabel("Recent chats")
         .popover(isPresented: $searchingHistory) {
-            ChatHistorySearch(store: store) { conversation, index, message in
+            ChatHistorySearch(store: store) { conversation, index, message, words in
                 searchingHistory = false
-                store.open(conversation, at: index, matching: message)
+                store.open(conversation, at: index, matching: message, words: words)
             }
         }
     }
@@ -342,7 +342,7 @@ struct ChatView: View {
 
 private struct ChatHistorySearch: View {
     let store: ChatStore
-    let select: (String, Int, String) -> Void
+    let select: (String, Int, String, String) -> Void
     @State private var history: [AgentChatConversationSummary]?
     @State private var words = ""
     @State private var failure: String?
@@ -352,6 +352,7 @@ private struct ChatHistorySearch: View {
         let chat: AgentChatConversationSummary
         let index: Int
         let message: String
+        let range: Range<String.Index>
         var id: String { "\(chat.id):\(index)" }
     }
 
@@ -364,8 +365,8 @@ private struct ChatHistorySearch: View {
                 if !term.isEmpty {
                     let hits = history.flatMap { chat in
                         (chat.turns ?? []).enumerated().compactMap { index, turn -> Hit? in
-                            turn.message.localizedStandardContains(term)
-                                ? Hit(chat: chat, index: index, message: turn.message) : nil
+                            guard let range = turn.message.localizedStandardRange(of: term) else { return nil }
+                            return Hit(chat: chat, index: index, message: turn.message, range: range)
                         }
                     }
                     if hits.isEmpty { Text("No matching messages").foregroundStyle(.secondary) }
@@ -374,11 +375,11 @@ private struct ChatHistorySearch: View {
                             LazyVStack(alignment: .leading, spacing: 8) {
                                 ForEach(hits) { hit in
                                     Button {
-                                        select(hit.chat.id, hit.index, hit.message)
+                                        select(hit.chat.id, hit.index, hit.message, term)
                                     } label: {
                                         VStack(alignment: .leading, spacing: 2) {
                                             Text(hit.chat.title).font(.caption).foregroundStyle(.secondary)
-                                            Text(hit.message).lineLimit(2)
+                                            Text(ChatSearchExcerpt.preview(hit.message, range: hit.range)).lineLimit(2)
                                         }
                                     }.buttonStyle(.plain)
                                 }
@@ -531,11 +532,11 @@ private struct ChatScrollback: View {
             ChatWorkRow(store: store, turn: turn, retryMessage: retry)
         case let .row(index, row):
             if row.turn.role == .user {
-                ChatQuestion(message: row.turn.message)
+                ChatQuestion(message: row.turn.message, highlight: store.highlight(for: row.id))
             } else if index == cardIndex, let proposal = store.proposal {
                 ChatProposalCard(store: store, proposal: proposal)
             } else {
-                ChatAnswer(message: row.turn.message, landed: landed(row), store: store).equatable()
+                ChatAnswer(message: row.turn.message, landed: landed(row), store: store, highlight: store.highlight(for: row.id)).equatable()
             }
         case let .outcome(row, outcome):
             ChatOutcomeNote(
