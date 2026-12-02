@@ -30,6 +30,18 @@ use std::collections::{HashMap, HashSet};
 use uuid::Uuid;
 
 impl MeetingStore {
+    /// Membership after the transcript writer's last attribution pass.
+    pub(crate) fn linked_person_ids(&self, session_id: MeetingSessionId) -> Result<Vec<String>, StoreError> {
+        let conn = self.reader()?;
+        let mut statement = conn.prepare_cached(
+            "SELECT DISTINCT person_id FROM meeting_person_links WHERE meeting_id = ?1 ORDER BY person_id",
+        )?;
+        let ids = statement
+            .query_map([session_id.uuid().to_string()], |row| row.get(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(ids)
+    }
+
     pub(crate) fn people_list(&self) -> Result<PeopleListResult, StoreError> {
         self.people_list_without(&HashSet::new())
     }

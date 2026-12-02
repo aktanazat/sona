@@ -709,6 +709,9 @@ pub struct WorkQuery {
     pub search: Option<String>,
     pub include_archived: bool,
     pub include_snoozed: bool,
+    /// A reader that loads cycle metadata separately can omit it from this projection.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub include_cycles: Option<bool>,
     pub cycle: Option<WorkCycleRef>,
     /// Conditions on any field, and groups of them where any or all must
     /// hold, all of which must hold beside the filters above.
@@ -1144,10 +1147,35 @@ pub struct WorkItemDetail {
     pub sort: Option<super::sort::SortVerdict>,
 }
 
-/// Sent after every committed change to tracker items, with the items it
-/// touched; an empty list means labels or views changed.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum WorkDomain {
+    Board,
+    Counts,
+    Views,
+    Cycles,
+    Sessions,
+    Favorites,
+    Subscriptions,
+    Follows,
+    Inbox,
+    Bin,
+    InboxSettings,
+    Archive,
+    Details,
+    SessionDetails,
+    ProjectViews,
+    Initiatives,
+    ProjectTemplates,
+    Comments,
+    Loops,
+}
+
+/// The committed tasks and projections a window needs to reread.
 #[derive(Clone, Debug, Deserialize, Serialize, Type, tauri_specta::Event)]
 #[serde(rename_all = "camelCase")]
 pub struct WorkChanged {
     pub ids: Vec<String>,
+    #[serde(default)]
+    pub domains: Option<Vec<WorkDomain>>,
 }

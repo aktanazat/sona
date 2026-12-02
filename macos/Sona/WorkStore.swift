@@ -2,6 +2,11 @@ import AppKit
 import Foundation
 import Observation
 
+enum WorkDomain: String, Decodable, CaseIterable {
+    case board, counts, views, cycles, sessions, favorites, subscriptions, follows, inbox, bin, inboxSettings, archive
+    case details, sessionDetails, projectViews, initiatives, projectTemplates, comments, loops
+}
+
 /// The tracker. Every item, archived and snoozed ones too, is read in one
 /// list, so the screens filter, group and count without asking the core
 /// again. A change shows at once and goes to the core after every earlier
@@ -48,7 +53,10 @@ final class WorkStore {
     /// The tasks a cycle usually finishes, from the last three that ended.
     private(set) var cycleCapacity: Int?
     private(set) var loading = false
-    private(set) var listError: String?
+    var listError: String? {
+        WorkDomain.allCases.lazy.filter { $0 != .archive }.compactMap { self.readErrors[$0] }.first
+    }
+    private var readErrors: [WorkDomain: String] = [:]
     private(set) var mutationError: String?
     /// Each shown task's full read, by item id: the main window's open task
     /// and any task open in a window of its own.
@@ -90,28 +98,61 @@ final class WorkStore {
 
     @ObservationIgnored private let core: Core
     @ObservationIgnored private var refreshing = false
-    @ObservationIgnored private var refreshAgain = false
+    @ObservationIgnored private var dirty: Set<WorkDomain> = []
+    @ObservationIgnored private var detailIDs: Set<String> = []
+    @ObservationIgnored private var sessionIDs: Set<String> = []
+    @ObservationIgnored private var everyDetail = false
+    @ObservationIgnored private var everySession = false
+    @ObservationIgnored private var mutationGeneration = 0
     /// How many views show each task's detail; a refresh reads these again.
     @ObservationIgnored private var detailViewers: [String: Int] = [:]
     @ObservationIgnored private var detailReads: [String: Int] = [:]
+    @ObservationIgnored private var detailTicket = 0
     @ObservationIgnored private var queue: Task<Void, Never>?
     @ObservationIgnored private var pending = 0
-    @ObservationIgnored private var reloadWhenIdle = false
     @ObservationIgnored private var undoStack: [Undo] = []
     @ObservationIgnored private var undoSerial = 0
     @ObservationIgnored private var alarm: Task<Void, Never>?
-    @ObservationIgnored private var sessionsTicket = 0
+    @ObservationIgnored private var sessionReads: [String: Int] = [:]
     @ObservationIgnored private var viewsLoaded = false
+    @ObservationIgnored private var archiveAsked = false
 
-    private static let changeEvents = ["work-changed", "planning-changed-event", CoreEvent.meetingRemoved]
-    private static let everything = WorkQuery(includeArchived: true, includeSnoozed: true)
+    private static let base: Set<WorkDomain> = [
+        .board, .counts, .views, .cycles, .sessions, .favorites, .subscriptions, .follows, .inbox,
+        .bin, .inboxSettings, .archive, .details, .sessionDetails
+    ]
+    private static let taskChange: Set<WorkDomain> = [.board, .counts, .inbox, .cycles, .archive, .details]
+    private static let everything = WorkQuery(includeArchived: true, includeSnoozed: true, includeCycles: false)
 
     init(core: Core) {
         self.core = core
-        for event in Self.changeEvents {
-            core.observe(event) { [weak self] _ in
-                guard let self else { return }
-                Task { await self.refresh() }
+        core.observe("work-changed") { [weak self] line in
+            guard let self else { return }
+            let change: WorkChange? = try? Core.payload(line)
+            self.invalidate(change?.domains ?? Self.base, ids: change?.ids ?? [])
+        }
+        core.observe("planning-changed-event") { [weak self] line in
+            guard let self else { return }
+            let change: PlanningChange? = try? Core.payload(line)
+            if let domains = change?.domains {
+                if domains.contains(.workChoices) {
+                    self.invalidate([.board])
+                    let changed = change?.projectId
+                    let affected = self.details.values.filter { changed == "" || $0.item.projectId == changed }.map(\.item.id)
+                    if !affected.isEmpty { self.invalidate([.details], ids: affected) }
+                }
+                if domains.contains(.inbox) { self.invalidate([.inbox]) }
+            } else {
+                self.invalidate(Self.base)
+            }
+        }
+        core.observe(CoreEvent.meetingRemoved) { [weak self] _ in
+            self?.invalidate([.board, .archive, .inbox, .details])
+        }
+        core.observe(CoreEvent.peopleArtifactChanged) { [weak self] line in
+            let event: PeopleArtifactChange? = try? Core.payload(line)
+            if event?.sessionId == nil, event?.workChoicesChanged != false {
+                self?.invalidate([.board, .archive, .details])
             }
         }
         core.observe("work-watches-changed") { [weak self] _ in
@@ -125,23 +166,65 @@ final class WorkStore {
         await adoptPinnedViews()
     }
 
-    /// Reads everything again. A call while a read runs asks that read to go
-    /// once more instead of starting a second.
     func refresh() async {
-        guard !refreshing else {
-            refreshAgain = true
-            return
+        markDirty(Self.base)
+        await drain()
+    }
+
+    private func markDirty(_ domains: Set<WorkDomain>, ids: [String] = []) {
+        let domains = domains.intersection(Self.base)
+        dirty.formUnion(domains)
+        if domains.contains(.details) {
+            if ids.isEmpty { everyDetail = true } else { detailIDs.formUnion(ids) }
         }
+        if domains.contains(.sessionDetails) {
+            if ids.isEmpty { everySession = true } else { sessionIDs.formUnion(ids) }
+        }
+    }
+
+    private func invalidate(_ domains: Set<WorkDomain>, ids: [String] = []) {
+        markDirty(domains, ids: ids)
+        scheduleRead()
+    }
+
+    private func scheduleRead() {
+        guard pending == 0, !refreshing, !dirty.isEmpty else { return }
+        Task { await drain() }
+    }
+
+    private func drain() async {
+        guard pending == 0, !refreshing, !dirty.isEmpty else { return }
         refreshing = true
-        loading = true
         defer {
             refreshing = false
             loading = false
         }
-        repeat {
-            refreshAgain = false
-            await load()
-        } while refreshAgain
+        while pending == 0, !dirty.isEmpty {
+            let domains = dirty
+            let detail = detailViewers.keys.filter { everyDetail || affectedDetail($0, by: detailIDs) }
+            let session = detailViewers.keys.filter { everySession || sessionIDs.contains($0) }
+            dirty = []
+            detailIDs = []
+            sessionIDs = []
+            everyDetail = false
+            everySession = false
+            if domains.contains(.board) { loading = true }
+            await withTaskGroup(of: Void.self) { group in
+                for domain in domains where domain != .details && domain != .sessionDetails {
+                    group.addTask { await self.load(domain) }
+                }
+                for id in detail { group.addTask { await self.loadDetail(id) } }
+                for id in session { group.addTask { await self.loadSessions(id) } }
+            }
+        }
+    }
+
+    private func affectedDetail(_ id: String, by changed: Set<String>) -> Bool {
+        if changed.contains(id) { return true }
+        guard !changed.isEmpty, let detail = details[id] else { return false }
+        return detail.parent.map { changed.contains($0.id) } == true
+            || detail.subTasks.contains { changed.contains($0.id) }
+            || detail.relations.contains { changed.contains($0.fromId) || changed.contains($0.toId) }
     }
 
     func showDetail(_ id: String) {
@@ -158,13 +241,15 @@ final class WorkStore {
     }
 
     func loadDetail(_ id: String) async {
-        let read = (detailReads[id] ?? 0) + 1
+        detailTicket += 1
+        let read = detailTicket
         detailReads[id] = read
+        let generation = mutationGeneration
         do {
             let result: WorkItemDetail = try await core.request("work_item", IdParams(id: id))
             guard detailReads[id] == read else { return }
-            if pending > 0 {
-                reloadWhenIdle = true
+            if pending > 0 || generation != mutationGeneration {
+                invalidate([.details], ids: [id])
                 if details[id] != nil { return }
             }
             details[id] = result
@@ -317,19 +402,19 @@ final class WorkStore {
     }
 
     func loadSessions(_ itemId: String) async {
-        sessionsTicket += 1
-        let ticket = sessionsTicket
+        let ticket = (sessionReads[itemId] ?? 0) + 1
+        sessionReads[itemId] = ticket
         do {
             let listed: [WorkSession] = try await core.request("work_sessions", SessionsParams(itemId: itemId, open: false))
             var full: [WorkSession] = []
             for session in listed {
                 full.append(try await core.request("work_session", IdParams(id: session.id)))
             }
-            guard ticket == sessionsTicket else { return }
-            sessions = [itemId: full]
+            guard ticket == sessionReads[itemId] else { return }
+            sessions[itemId] = full
             sessionsError = nil
         } catch {
-            guard ticket == sessionsTicket else { return }
+            guard ticket == sessionReads[itemId] else { return }
             sessionsError = error.localizedDescription
         }
     }
@@ -346,7 +431,7 @@ final class WorkStore {
     private func sessionWrite<P: Encodable & Sendable>(_ method: String, _ params: P) async -> Bool {
         do {
             let session: WorkSession = try await core.request(method, params)
-            sessionsTicket += 1
+            sessionReads[session.itemId, default: 0] += 1
             mutationError = nil
             if var list = sessions[session.itemId], let at = list.firstIndex(where: { $0.id == session.id }) {
                 list[at] = session
@@ -376,7 +461,7 @@ final class WorkStore {
             } catch {
                 self.mutationError = error.localizedDescription
             }
-            self.reloadWhenIdle = true
+            self.markDirty(Self.taskChange, ids: [parentId])
         }
     }
 
@@ -490,7 +575,6 @@ final class WorkStore {
                 self.cycleSettings = before
                 self.mutationError = error.localizedDescription
             }
-            self.reloadWhenIdle = true
         }
     }
 
@@ -547,7 +631,6 @@ final class WorkStore {
             } catch {
                 self.mutationError = error.localizedDescription
             }
-            self.reloadWhenIdle = true
         }
     }
 
@@ -643,7 +726,7 @@ final class WorkStore {
         } catch {
             mutationError = error.localizedDescription
         }
-        await refresh()
+        await refreshBoard()
     }
 
     /// Puts back a field Sona filled by itself, and stops it filling that
@@ -657,7 +740,7 @@ final class WorkStore {
         } catch {
             mutationError = error.localizedDescription
         }
-        await refresh()
+        await refreshBoard()
     }
 
     /// Puts back what one housekeeping notice reports Sona closed or
@@ -670,13 +753,14 @@ final class WorkStore {
         } catch {
             mutationError = error.localizedDescription
         }
-        await refresh()
+        markDirty(Self.taskChange)
+        await drain()
     }
 
     private func decide(_ method: String, _ suggestion: WorkFieldSuggestion, on id: String) async {
         suggestions[id]?.removeAll { $0.id == suggestion.id }
         _ = await write(on: id, method, SuggestionParams(operationId: Self.newId(), id: id, suggestionId: suggestion.id))
-        await refresh()
+        await refreshBoard()
     }
 
     func addRelation(from: String, to: String, kind: WorkRelationKind) {
@@ -858,7 +942,7 @@ final class WorkStore {
                 try await self.core.request("work_label_delete", OperationIdParams(operationId: Self.newId(), id: id))
             } catch {
                 self.mutationError = error.localizedDescription
-                self.reloadWhenIdle = true
+                self.markDirty([.board, .details], ids: wearing)
             }
         }
     }
@@ -939,7 +1023,7 @@ final class WorkStore {
                 self.place(saved)
             } catch {
                 self.mutationError = error.localizedDescription
-                self.reloadWhenIdle = true
+                self.markDirty([.board, .details], ids: wearing)
             }
         }
     }
@@ -1027,7 +1111,7 @@ final class WorkStore {
         labelIds: [String] = [], recurrence: String? = nil, link: WorkLink? = nil
     ) async -> WorkItem? {
         await queue?.value
-        pending += 1
+        beginMutation()
         defer { settle() }
         mutationError = nil
         let input = WorkItemInput(
@@ -1114,7 +1198,7 @@ final class WorkStore {
                 self.edit([id]) { $0.timeBlock = before.timeBlock }
                 self.mutationError = error.localizedDescription
             }
-            self.reloadWhenIdle = true
+            self.markDirty([.board, .details], ids: [id])
         }
     }
 
@@ -1155,7 +1239,7 @@ final class WorkStore {
                 self.forget(undo)
                 self.mutationError = error.localizedDescription
             }
-            self.reloadWhenIdle = true
+            self.markDirty(Self.taskChange.union([.bin, .favorites, .subscriptions]), ids: ids)
         }
     }
 
@@ -1168,17 +1252,14 @@ final class WorkStore {
             } catch {
                 self.mutationError = error.localizedDescription
             }
-            self.reloadWhenIdle = true
+            self.markDirty(Self.taskChange.union([.bin, .favorites, .subscriptions]), ids: ids)
         }
     }
 
     func loadArchive() async {
-        do {
-            archive = try await core.request("work_archive_list")
-            archiveError = nil
-        } catch {
-            archiveError = error.localizedDescription
-        }
+        archiveAsked = true
+        markDirty([.archive])
+        await drain()
     }
 
     /// Brings a task back from Recently deleted, or out of the archive.
@@ -1473,7 +1554,8 @@ final class WorkStore {
             }
         }
         UserDefaults.standard.removeObject(forKey: key)
-        await loadLifecycle()
+        markDirty([.favorites])
+        await drain()
     }
 
     // MARK: Ask, say, watch
@@ -1509,7 +1591,7 @@ final class WorkStore {
     func take(_ lines: [WorkAnswerLine]) async -> [WorkItem] {
         guard !lines.isEmpty else { return [] }
         await queue?.value
-        pending += 1
+        beginMutation()
         defer { settle() }
         mutationError = nil
         let taken = lines.map { WorkTakenLine(quote: $0.quote, source: $0.source, personId: $0.personId) }
@@ -1574,7 +1656,7 @@ final class WorkStore {
     /// A Triage task from the line a watch heard; the hit keeps it.
     func task(from hit: WorkWatchHit) async -> WorkItem? {
         await queue?.value
-        pending += 1
+        beginMutation()
         defer { settle() }
         do {
             let item: WorkItem = try await core.request("work_watch_task", HitParams(hitId: hit.id))
@@ -1612,21 +1694,16 @@ final class WorkStore {
         case delete([String])
     }
 
-    private func load() async {
-        let core = core
-        let query = QueryParams(query: Self.everything)
-        do {
-            async let list: WorkList = core.request("work_list", query)
-            async let tally: WorkCounts = core.request("work_counts")
-            async let saved: [WorkView] = core.request("work_views")
-            async let cycled: WorkCycles = core.request("work_cycles")
-            async let open: [WorkSession] = core.request("work_sessions", SessionsParams(itemId: nil, open: true))
-            let (listed, counted, savedViews, cycleList, openSessions) = try await (list, tally, saved, cycled, open)
-            if pending > 0 {
-                reloadWhenIdle = true
-            } else {
+    private func refreshBoard() async {
+        markDirty([.board, .counts])
+        await drain()
+    }
+
+    private func load(_ domain: WorkDomain) async {
+        switch domain {
+        case .board:
+            await read(domain, { try await core.request("work_list", QueryParams(query: Self.everything)) }) { (listed: WorkList) in
                 items = listed.items
-                keepTime()
                 labels = listed.labels
                 projects = listed.projects
                 people = listed.people
@@ -1635,54 +1712,75 @@ final class WorkStore {
                 documentProposals = listed.documentProposals
                 autoApplied = listed.autoApplied
                 conversationsAvailable = listed.conversationsAvailable
-                counts = counted
-                views = savedViews
-                viewsLoaded = true
-                cycles = cycleList.cycles
-                cycleSettings = cycleList.settings
-                cycleCapacity = cycleList.capacity
-                working = Dictionary(openSessions.map { ($0.itemId, $0) }) { newest, _ in newest }
-                listError = nil
+                keepTime()
             }
-        } catch {
-            listError = error.localizedDescription
-        }
-        await loadLifecycle()
-        for id in detailViewers.keys.sorted() {
-            await loadDetail(id)
-            await loadSessions(id)
+        case .counts:
+            await read(domain, { try await core.request("work_counts") }) { (value: WorkCounts) in counts = value }
+        case .views:
+            await read(domain, { try await core.request("work_views") }) { (value: [WorkView]) in
+                views = value
+                viewsLoaded = true
+            }
+        case .cycles:
+            await read(domain, { try await core.request("work_cycles") }) { (value: WorkCycles) in
+                cycles = value.cycles
+                cycleSettings = value.settings
+                cycleCapacity = value.capacity
+            }
+        case .sessions:
+            await read(domain, { try await core.request("work_sessions", SessionsParams(itemId: nil, open: true)) }) { (value: [WorkSession]) in
+                working = Dictionary(value.map { ($0.itemId, $0) }) { newest, _ in newest }
+            }
+        case .favorites:
+            await read(domain, { try await core.request("work_favorites") }) { (value: WorkFavorites) in
+                favorites = value.favorites
+                favoriteFolders = value.folders
+            }
+        case .subscriptions:
+            await read(domain, { try await core.request("work_subscriptions") }) { (value: [WorkSubscription]) in
+                subscriptions = Dictionary(value.map { ($0.itemId, $0) }) { first, _ in first }
+            }
+        case .follows:
+            await read(domain, { try await core.request("work_follows") }) { (value: [WorkFollow]) in follows = value }
+        case .inbox:
+            await read(domain, { try await core.request("work_inbox", InboxParams(snoozed: true)) }) { (value: WorkInbox) in
+                notifications = value.notifications
+                keepTime()
+            }
+        case .bin:
+            await read(domain, { try await core.request("work_bin") }) { (value: [WorkBinned]) in
+                binned = Dictionary(value.map { ($0.id, $0) }) { first, _ in first }
+            }
+        case .inboxSettings:
+            await read(domain, { try await core.request("work_inbox_settings") }) { (value: WorkInboxSettings) in
+                dockBadge = value.dockBadge
+            }
+        case .archive:
+            if archiveAsked {
+                await read(domain, { try await core.request("work_archive_list") }) { (value: WorkArchiveList) in archive = value }
+                archiveError = readErrors[domain]
+            }
+        case .details, .sessionDetails, .projectViews, .initiatives, .projectTemplates, .comments, .loops:
+            break
         }
     }
 
-    /// The inbox, subscriptions, follows and favorites, apart from the list
-    /// so a core without them still lists tasks.
-    private func loadLifecycle() async {
-        let core = core
+    private func read<Value>(
+        _ domain: WorkDomain, _ request: () async throws -> Value, _ apply: (Value) -> Void
+    ) async {
+        guard pending == 0 else { markDirty([domain]); return }
+        let generation = mutationGeneration
         do {
-            async let starred: WorkFavorites = core.request("work_favorites")
-            async let followed: [WorkSubscription] = core.request("work_subscriptions")
-            async let followedSubjects: [WorkFollow] = core.request("work_follows")
-            async let heard: WorkInbox = core.request("work_inbox", InboxParams(snoozed: true))
-            async let trashed: [WorkBinned] = core.request("work_bin")
-            async let docked: WorkInboxSettings = core.request("work_inbox_settings")
-            let (starredList, followedList, subjectList, inboxRead, binList, docking)
-                = try await (starred, followed, followedSubjects, heard, trashed, docked)
-            if pending > 0 {
-                reloadWhenIdle = true
-            } else {
-                favorites = starredList.favorites
-                favoriteFolders = starredList.folders
-                subscriptions = Dictionary(followedList.map { ($0.itemId, $0) }) { first, _ in first }
-                follows = subjectList
-                notifications = inboxRead.notifications
-                dockBadge = docking.dockBadge
-                binned = Dictionary(binList.map { ($0.id, $0) }) { first, _ in first }
-                keepTime()
+            let value = try await request()
+            guard pending == 0, generation == mutationGeneration else {
+                invalidate([domain])
+                return
             }
+            apply(value)
+            readErrors[domain] = nil
         } catch {
-            listError = listError ?? error.localizedDescription
+            readErrors[domain] = error.localizedDescription
         }
-        if archive != nil { await loadArchive() }
     }
 
     private func send(_ patch: WorkPatch, to ids: [String], undo: Int?) {
@@ -1732,7 +1830,7 @@ final class WorkStore {
             if let deliver, !prompts.isEmpty {
                 deliver(prompts)
             }
-            self.reloadWhenIdle = true
+            self.markDirty([.board, .counts, .details], ids: ids)
         }
     }
 
@@ -1779,13 +1877,18 @@ final class WorkStore {
                 self.putBack(before)
                 self.forget(undo)
                 self.mutationError = error.localizedDescription
-                self.reloadWhenIdle = true
+                self.markDirty(Self.taskChange, ids: ids)
             }
         }
     }
 
-    private func enqueue(_ work: @escaping @MainActor () async -> Void) {
+    private func beginMutation() {
         pending += 1
+        mutationGeneration += 1
+    }
+
+    private func enqueue(_ work: @escaping @MainActor () async -> Void) {
+        beginMutation()
         mutationError = nil
         let previous = queue
         queue = Task {
@@ -1799,9 +1902,7 @@ final class WorkStore {
     /// shows a row going back; the last change to finish reads again.
     private func settle() {
         pending -= 1
-        guard pending == 0, reloadWhenIdle else { return }
-        reloadWhenIdle = false
-        Task { await refresh() }
+        scheduleRead()
     }
 
     private func rows(_ ids: [String]) -> [WorkItemRow] {
@@ -1836,7 +1937,7 @@ final class WorkStore {
             try? await Task.sleep(for: .milliseconds(wake - now))
             guard !Task.isCancelled, let self else { return }
             keepTime()
-            Task { await self.load() }
+            invalidate([.board, .counts, .inbox])
         }
     }
 

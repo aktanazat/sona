@@ -401,6 +401,21 @@ pub struct ProjectSummary {
     pub next_due_at_ms: Option<i64>,
     /// When the newest update was posted; none without one.
     pub latest_update_at_ms: Option<i64>,
+    #[serde(default)]
+    pub latest_update_health: Option<ProjectHealth>,
+    #[serde(default)]
+    pub open_owners: Vec<super::work::types::WorkOwner>,
+    #[serde(default)]
+    pub dated_open_tasks: Vec<ProjectDatedTask>,
+    #[serde(default)]
+    pub milestones: Vec<Milestone>,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectDatedTask {
+    pub title: String,
+    pub due_at_ms: i64,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize, Type)]

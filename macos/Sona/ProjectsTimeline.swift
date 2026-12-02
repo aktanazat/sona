@@ -220,7 +220,7 @@ struct ProjectsTimeline: View {
     private func rows() -> [TimelineRow] {
         projects.map { summary in
             let project = summary.project
-            let milestones = (store.details[summary.id]?.milestones ?? []).compactMap { milestone in
+            let milestones = (summary.milestones ?? []).compactMap { milestone in
                 due(of: milestone, moved: move).map { (milestone: milestone, due: $0) }
             }
             return TimelineRow(project: project, span: span(of: project, moved: move),

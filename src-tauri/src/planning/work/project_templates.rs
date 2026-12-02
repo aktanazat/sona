@@ -717,7 +717,7 @@ pub(crate) async fn template_save_as(
             |tx| {
                 Ok(Done {
                     value: save_from_project(tx, name, project_id, &hides, at_ms)?,
-                    effects: Effects::default(),
+                    effects: Effects::only(&[super::WorkDomain::ProjectTemplates]),
                 })
             },
         )
@@ -742,7 +742,7 @@ pub(crate) fn template_delete_as(
             |tx| {
                 Ok(Done {
                     value: delete_template(tx, id)?,
-                    effects: Effects::default(),
+                    effects: Effects::only(&[super::WorkDomain::ProjectTemplates]),
                 })
             },
         )

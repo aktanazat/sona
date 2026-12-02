@@ -1714,7 +1714,7 @@ pub(super) fn marked(
                 .collect::<Result<Vec<_>>>()?;
             Ok(Done {
                 value,
-                effects: Effects::default(),
+                effects: Effects::only(&[super::WorkDomain::Inbox]),
             })
         },
     )
@@ -1751,7 +1751,7 @@ fn task_marked(history: &mut Connection, change: Change<'_>, task_id: &str) -> R
         |tx| {
             Ok(Done {
                 value: read_task(tx, task_id, change.at_ms)?,
-                effects: Effects::default(),
+                effects: Effects::only(&[super::WorkDomain::Inbox]),
             })
         },
     )
@@ -1794,7 +1794,7 @@ fn subscribing(
             }
             Ok(Done {
                 value,
-                effects: Effects::default(),
+                effects: Effects::only(&[super::WorkDomain::Subscriptions]),
             })
         },
     )

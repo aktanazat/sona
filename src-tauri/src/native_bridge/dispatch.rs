@@ -4896,9 +4896,7 @@ pub(super) async fn call(
             )
         }
         "planning_projects" => {
-            let handle = app.clone();
-            off_main_thread(move || reply(crate::planning::planning_projects(handle.state())))
-                .await?
+            reply(crate::planning::native_projects(app.state(), app.state()).await)
         }
         "planning_projects_trashed" => {
             let handle = app.clone();

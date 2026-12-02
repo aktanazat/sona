@@ -3,7 +3,7 @@ use super::initiatives::InitiativeStatus;
 use super::items;
 use super::sessions::{self, ActivityInput, WorkSessionActivityKind};
 use super::types::{WorkActor, WorkItemInput, WorkPatch, WorkStatus};
-use super::{now_ms, tasks_changed};
+use super::{emit_work_change, now_ms, WorkDomain};
 use crate::managers::history::HistoryManager;
 use crate::meeting::session::MeetingSessionManager;
 use crate::meeting::store::MeetingStore;
@@ -2297,7 +2297,7 @@ async fn execute(app: &AppHandle, history: &HistoryManager, claimed: Claimed) {
             {
                 log::warn!("A loop run could not be recorded: {error:#}");
             }
-            tasks_changed(app, Vec::new());
+            loops_changed(app);
             return;
         }
     }
@@ -2322,7 +2322,11 @@ async fn execute(app: &AppHandle, history: &HistoryManager, claimed: Claimed) {
     {
         log::warn!("A loop run could not be recorded: {error:#}");
     }
-    tasks_changed(app, claimed.task_id.into_iter().collect());
+    emit_work_change(app, claimed.task_id.into_iter().collect(), Some(&[WorkDomain::Loops, WorkDomain::Inbox]));
+}
+
+fn loops_changed(app: &AppHandle) {
+    emit_work_change(app, Vec::new(), Some(&[WorkDomain::Loops]));
 }
 
 pub(crate) fn start(app: AppHandle) {
@@ -2342,21 +2346,21 @@ pub(crate) fn start(app: AppHandle) {
             super::triage_auto::tick(&app).await;
             match history.with_connection(|conn| enqueue(conn, now_ms())) {
                 Ok(0) => {}
-                Ok(_) => tasks_changed(&app, Vec::new()),
+                Ok(_) => loops_changed(&app),
                 Err(error) => log::warn!("Loops could not check their triggers: {error:#}"),
             }
             loop {
                 if let Some(reason) = closed_gate(&app) {
                     match history.with_connection(|conn| skip_waiting(conn, reason, now_ms())) {
                         Ok(0) => {}
-                        Ok(_) => tasks_changed(&app, Vec::new()),
+                        Ok(_) => loops_changed(&app),
                         Err(error) => log::warn!("Paused loop runs could not be marked: {error:#}"),
                     }
                     break;
                 }
                 match history.with_connection(|conn| claim(conn, now_ms())) {
                     Ok(Some(claimed)) => {
-                        tasks_changed(&app, Vec::new());
+                        loops_changed(&app);
                         execute(&app, &history, claimed).await;
                     }
                     Ok(None) => break,
@@ -2390,7 +2394,7 @@ fn change<T: DeserializeOwned + Serialize>(
             })
         })
         .map_err(message)?;
-    tasks_changed(app, Vec::new());
+    loops_changed(app);
     wake(app);
     Ok(value)
 }

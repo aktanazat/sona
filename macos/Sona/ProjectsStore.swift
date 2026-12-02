@@ -275,12 +275,36 @@ struct PlanningEvidenceLink: Decodable, Identifiable, Equatable {
 }
 
 struct PlanningProjectSummary: Decodable, Identifiable, Equatable {
-    let project: PlanningProject
+    var project: PlanningProject
     let openTaskCount: Int64
     let completedTaskCount: Int64
     let nextDueAtMs: Int64?
     var latestUpdateAtMs: Int64? = nil
+    var latestUpdateHealth: PlanningProjectHealth? = nil
+    var openOwners: [WorkOwner]? = nil
+    var datedOpenTasks: [PlanningDatedTask]? = nil
+    var milestones: [PlanningMilestone]? = nil
+
+    func listHealth(at now: Int64) -> ProjectListHealth {
+        guard let health = latestUpdateHealth, let updated = latestUpdateAtMs else { return .outdated }
+        let week: Int64 = 7 * 24 * 60 * 60 * 1000
+        if let weeks = project.updateEveryWeeks, now - updated > Int64(weeks) * week { return .outdated }
+        switch health {
+        case .onTrack: return .onTrack
+        case .atRisk: return .atRisk
+        case .offTrack: return .offTrack
+        }
+    }
+
+    func hasOverdueTask(at now: Int64) -> Bool {
+        datedOpenTasks?.first.map { PlanningDue.isPast($0.dueAtMs, at: now) } ?? false
+    }
     var id: String { project.id }
+}
+
+struct PlanningDatedTask: Decodable, Equatable {
+    let title: String
+    let dueAtMs: Int64
 }
 
 struct PlanningOwnerCount: Decodable, Equatable {
@@ -317,20 +341,6 @@ struct PlanningProjectDetail: Decodable, Equatable {
     var milestoneProgress: [PlanningMilestoneProgress] = []
 }
 
-extension PlanningProjectDetail {
-    /// The health a project list shows: its latest update's, or outdated when
-    /// there is none or it is older than the project's update cadence.
-    func listHealth(at now: Int64) -> ProjectListHealth {
-        guard let latest = latestUpdate else { return .outdated }
-        let week: Int64 = 7 * 24 * 60 * 60 * 1000
-        if let weeks = project.updateEveryWeeks, now - latest.createdAtMs > Int64(weeks) * week { return .outdated }
-        switch latest.health {
-        case .onTrack: return .onTrack
-        case .atRisk: return .atRisk
-        case .offTrack: return .offTrack
-        }
-    }
-}
 
 extension ProjectListHealth {
     var label: String {
@@ -358,12 +368,6 @@ extension ProjectOrderBy {
     }
 }
 
-extension ProjectsStore {
-    /// A project with no loaded detail has no update to read, so it is outdated.
-    func listHealth(of id: String, at now: Int64) -> ProjectListHealth {
-        details[id]?.listHealth(at: now) ?? .outdated
-    }
-}
 
 extension ProjectOrderBy {
     /// Whether `a` sorts before `b`, as the core's `project_order` reads it.
@@ -973,8 +977,14 @@ private struct PlanningMilestoneSaveParams: Encodable {
     let input: PlanningMilestoneSave
 }
 
-private struct PlanningChange: Decodable {
+enum PlanningDomain: String, Decodable, CaseIterable {
+    case projects, details, updates, history, calendar, workChoices, inbox, statusNames, dependencies,
+         initiatives, quietReview, suggestions, trashed, comments
+}
+
+struct PlanningChange: Decodable {
     let projectId: String
+    let domains: Set<PlanningDomain>?
 }
 
 @MainActor
@@ -1047,6 +1057,9 @@ final class ProjectsStore {
     var detail: PlanningProjectDetail? { selectedProjectId.flatMap { details[$0] } }
 
     @ObservationIgnored private let core: Core
+    @ObservationIgnored private var projectRefresh: Task<Void, Never>?
+    @ObservationIgnored private var projectDirty: [PlanningDomain: Set<String>] = [:]
+    @ObservationIgnored private var peekProjectId: String?
     @ObservationIgnored private var listSequence = 0
     @ObservationIgnored private var detailStamp = 0
     @ObservationIgnored private var detailStamps: [String: Int] = [:]
@@ -1067,35 +1080,34 @@ final class ProjectsStore {
             CoreEvent.meetingArtifactChanged, CoreEvent.meetingRemoteJobChanged, CoreEvent.meetingRemoved,
             CoreEvent.meetingSourceHealthChanged, CoreEvent.scratchpadChanged
         ]
-        for event in ["planning-changed-event"] + sourceEvents {
-            core.observe(event) { [weak self] line in
-                guard let self else { return }
+        core.observe("planning-changed-event") { [weak self] line in
+            guard let self else { return }
+            let change: PlanningChange? = try? Core.payload(line)
+            self.invalidate(change?.domains ?? Set(PlanningDomain.allCases), project: change?.projectId ?? "")
+            if self.reviewingLinks, change?.domains?.isDisjoint(with: [.projects, .details]) != true,
+               self.suggestions?.contains(where: { change?.projectId == "" || $0.projectId == change?.projectId }) != false {
                 self.invalidateSuggestions()
-                if event != "planning-changed-event" {
-                    self.sourcesRevision += 1
-                    Task {
-                        if let id = self.selectedProjectId { await self.loadDetail(id) }
-                        if event != CoreEvent.scratchpadChanged, let range = self.calendarRange {
-                            await self.loadCalendar(range)
-                        }
-                        if self.reviewingLinks { await self.loadSuggestions() }
-                    }
-                    return
-                }
-                let changed = (try? Core.payload(line) as PlanningChange)?.projectId
-                Task {
-                    await self.refresh()
-                    if let changed, !changed.isEmpty { await self.loadDetails([changed]) }
-                }
+                self.invalidate([.suggestions], project: change?.projectId ?? "")
             }
+            if change?.domains == nil {
+                Task { await self.loadViews() }
+            }
+        }
+        core.observe("work-changed") { [weak self] line in
+            guard let self, let change: WorkChange = try? Core.payload(line), let domains = change.domains else { return }
+            if domains.contains(.projectViews) { Task { await self.loadViews() } }
+            if domains.contains(.projectTemplates), !self.projectTemplates.isEmpty { Task { await self.loadProjectTemplates() } }
+            if domains.contains(.initiatives) { self.invalidate([.initiatives, .history], project: "") }
+            if domains.contains(.comments) { self.invalidate([.comments], project: "") }
+        }
+        for event in sourceEvents {
+            core.observe(event) { [weak self] line in self?.sourceChanged(event, line) }
         }
     }
 
-    /// Every project's page is read up front, so rows can show owners and
-    /// late work, and an opened project draws at once.
+    /// Startup reads the list projection; detail is read only on demand.
     func start() async {
         await refresh()
-        await loadDetails((projects ?? []).map(\.id))
     }
 
     func open(_ id: String) {
@@ -1104,6 +1116,7 @@ final class ProjectsStore {
         detailLoading = false
         detailError = nil
         mutationError = nil
+        peekProjectId = nil
     }
 
     func closeProject() {
@@ -1114,25 +1127,117 @@ final class ProjectsStore {
     }
 
     func refresh() async {
-        await loadProjects()
-        await loadStatusNames()
-        await loadDependencies()
-        await loadInitiatives()
-        await loadViews()
-        if let id = selectedProjectId {
-            await loadDetail(id)
-            if updates[id] != nil { await loadUpdates(id) }
-            if history[id] != nil { await loadHistory(id) }
-            await comments.reload([.project, .milestone, .update])
+        markDirty(Set(PlanningDomain.allCases), project: "")
+        async let planning: Void = drainProjectChanges()
+        async let views: Void = loadViews()
+        _ = await (planning, views)
+    }
+
+    private func markDirty(_ domains: Set<PlanningDomain>, project id: String) {
+        for domain in domains where domain != .workChoices && domain != .inbox {
+            projectDirty[domain, default: []].insert(id)
         }
-        if let id = selectedInitiativeId {
-            if initiativeUpdates[id] != nil { await loadInitiativeUpdates(id) }
-            await comments.reload([.initiative, .update])
+    }
+
+    private func invalidate(_ domains: Set<PlanningDomain>, project id: String) {
+        markDirty(domains, project: id)
+        scheduleProjectRead()
+    }
+
+    private func scheduleProjectRead() {
+        guard projectRefresh == nil, !mutating, !projectDirty.isEmpty else { return }
+        projectRefresh = Task { [weak self] in await self?.readProjectChanges() }
+    }
+
+    private func drainProjectChanges() async {
+        scheduleProjectRead()
+        await projectRefresh?.value
+    }
+
+    private func reloadProject(_ id: String, _ domains: Set<PlanningDomain> = [.projects, .details, .history, .calendar]) async {
+        markDirty(domains, project: id)
+        await drainProjectChanges()
+    }
+
+    private func readProjectChanges() async {
+        defer { projectRefresh = nil }
+        while !mutating, !projectDirty.isEmpty {
+            let dirty = projectDirty
+            projectDirty = [:]
+            if dirty[.projects] != nil { await loadProjects() }
+            if dirty[.statusNames] != nil { await loadStatusNames() }
+            if dirty[.dependencies] != nil { await loadDependencies() }
+            if dirty[.initiatives] != nil {
+                await loadInitiatives()
+                if let id = selectedInitiativeId, initiativeUpdates[id] != nil { await loadInitiativeUpdates(id) }
+            }
+            if let ids = dirty[.details] {
+                let retained = Set([selectedProjectId, peekProjectId].compactMap { $0 })
+                for id in Set(details.keys).subtracting(retained) where includes(ids, id) {
+                    details[id] = nil
+                    _ = nextStamp(id)
+                }
+                for id in retained where includes(ids, id) { await readDetail(id) }
+            }
+            if let id = selectedProjectId {
+                if includes(dirty[.updates], id), updates[id] != nil { await loadUpdates(id) }
+                if includes(dirty[.history], id), history[id] != nil { await loadHistory(id) }
+                if includes(dirty[.comments], id) { await comments.reload([.project, .milestone, .update]) }
+            }
+            if selectedInitiativeId != nil, dirty[.comments] != nil { await comments.reload([.initiative, .update]) }
+            if dirty[.trashed] != nil, trashed != nil { await loadTrashed() }
+            if dirty[.calendar] != nil, let range = calendarRange { await loadCalendar(range) }
+            if dirty[.suggestions] != nil, reviewingLinks { await loadSuggestions() }
+            if dirty[.quietReview] != nil { await loadQuietReviewGrants() }
         }
-        if trashed != nil { await loadTrashed() }
-        if let range = calendarRange { await loadCalendar(range) }
-        if reviewingLinks { await loadSuggestions() }
-        await loadQuietReviewGrants()
+    }
+
+    private func includes(_ ids: Set<String>?, _ id: String) -> Bool {
+        ids?.contains("") == true || ids?.contains(id) == true
+    }
+
+    private func sourceChanged(_ event: String, _ line: Data) {
+        sourcesRevision += 1
+        let note = event == CoreEvent.scratchpadChanged
+        let noteChange: ScratchpadChanged? = note ? try? Core.payload(line) : nil
+        let meetingChange: MeetingEventPayload? = note ? nil : try? Core.payload(line)
+        let sourceId = note ? noteChange?.noteId : meetingChange?.sessionId
+        let people: PeopleArtifactChange? = event == CoreEvent.peopleArtifactChanged ? try? Core.payload(line) : nil
+        if let ids = people?.personIds, sourceId == nil {
+            guard people?.workChoicesChanged == true else { return }
+            for (id, detail) in details where detail.tasks.contains(where: {
+                $0.ownerPersonId.map(ids.contains) == true || !$0.ownerAvailable
+            }) {
+                markDirty([.details], project: id)
+            }
+            invalidate([.projects], project: "")
+            return
+        }
+        func matches(_ kind: PlanningSourceKind, _ id: String) -> Bool {
+            if note { return kind == .note && (sourceId == nil || sourceId == id) }
+            if kind == .meeting { return sourceId == nil || sourceId == id }
+            return kind == .loop && (sourceId == nil || id.split(separator: ":", maxSplits: 1).first.map(String.init) == sourceId)
+        }
+        for (id, detail) in details where detail.evidence.contains(where: { matches($0.sourceKind, $0.sourceId) })
+            || (!note && sourceId == nil && detail.tasks.contains { $0.ownerPersonId != nil || !$0.ownerAvailable }) {
+            markDirty([.details], project: id)
+        }
+        if !note, sourceId == nil {
+            // E.g. people changed or encrypted conversations became available again.
+            if let id = selectedProjectId, details[id] == nil, detailError != nil { markDirty([.details], project: id) }
+            markDirty([.projects], project: "")
+        }
+        if event == CoreEvent.meetingSessionChanged || event == CoreEvent.meetingRemoved {
+            if event != CoreEvent.meetingRemoved || sourceId == nil
+                || calendarItems?.contains(where: { $0.meetingId == sourceId }) != false {
+                markDirty([.calendar], project: "")
+            }
+        }
+        if reviewingLinks, suggestions?.contains(where: { matches($0.source.kind, $0.source.id) }) != false {
+            invalidateSuggestions()
+            markDirty([.suggestions], project: "")
+        }
+        scheduleProjectRead()
     }
 
     func saveProject(_ project: PlanningProject, _ change: PlanningProjectSave) async {
@@ -1144,7 +1249,7 @@ final class ProjectsStore {
         } catch {
             mutationError = error.localizedDescription
         }
-        await refresh()
+        await reloadProject(project.id, [.projects, .details, .history, .calendar, .trashed])
     }
 
     /// Changes a milestone's name, description or day, the save `work
@@ -1158,8 +1263,7 @@ final class ProjectsStore {
         } catch {
             mutationError = error.localizedDescription
         }
-        await refresh()
-        await loadDetails([milestone.projectId])
+        await reloadProject(milestone.projectId)
     }
 
     /// Puts a project in the 30-day bin and offers Undo.
@@ -1174,7 +1278,7 @@ final class ProjectsStore {
         } catch {
             mutationError = error.localizedDescription
         }
-        await refresh()
+        await reloadProject(project.id, [.projects, .details, .calendar, .trashed])
     }
 
     func restoreProject(_ id: String) async {
@@ -1187,7 +1291,7 @@ final class ProjectsStore {
         } catch {
             mutationError = error.localizedDescription
         }
-        await refresh()
+        await reloadProject(id, [.projects, .details, .calendar, .trashed])
     }
 
     func dismissBinned() { binned = nil }
@@ -1550,7 +1654,7 @@ final class ProjectsStore {
             }
         }
         open(made.project.id)
-        await refresh()
+        await reloadProject(made.project.id)
         return made.project
     }
 
@@ -1574,7 +1678,7 @@ final class ProjectsStore {
                 PlanningStatusNameSaveParams(operationId: UUID().uuidString, id: id, category: category,
                                              name: name, appearance: appearance))
         }
-        await refresh()
+        await reloadProject("", [.projects, .details, .statusNames])
     }
 
     /// Removes a status name; the projects under it keep its category.
@@ -1583,7 +1687,7 @@ final class ProjectsStore {
             try await self.core.request("planning_project_status_name_delete",
                                         PlanningOperationParams(operationId: UUID().uuidString, id: name.id))
         }
-        await refresh()
+        await reloadProject("", [.projects, .details, .statusNames])
     }
 
     /// Makes a project of a milestone, its tasks moving with it, and opens it.
@@ -1598,8 +1702,7 @@ final class ProjectsStore {
         } catch {
             mutationError = error.localizedDescription
         }
-        await refresh()
-        await loadDetails([milestone.projectId])
+        await reloadProject(milestone.projectId)
     }
 
     /// Deletes a milestone for good, the delete `work milestone-delete`
@@ -1613,8 +1716,7 @@ final class ProjectsStore {
         } catch {
             mutationError = error.localizedDescription
         }
-        await refresh()
-        await loadDetails([milestone.projectId])
+        await reloadProject(milestone.projectId, [.projects, .details, .history, .calendar, .comments])
     }
 
     func reorderMilestones(projectId: String, ids: [String]) async {
@@ -1656,6 +1758,15 @@ final class ProjectsStore {
 
     func loadDetail(_ id: String) async {
         guard selectedProjectId == id else { return }
+        await readDetail(id)
+    }
+
+    func peek(_ id: String?) async {
+        peekProjectId = id
+        if let id, details[id] == nil { await readDetail(id) }
+    }
+
+    private func readDetail(_ id: String) async {
         let stamp = nextStamp(id)
         detailLoading = true
         defer { if detailStamps[id] == stamp, selectedProjectId == id { detailLoading = false } }
@@ -1665,9 +1776,9 @@ final class ProjectsStore {
             details[id] = result
             if selectedProjectId == id { detailError = nil }
         } catch {
-            guard detailStamps[id] == stamp, selectedProjectId == id else { return }
+            guard detailStamps[id] == stamp else { return }
             details[id] = nil
-            detailError = error.localizedDescription
+            if selectedProjectId == id { detailError = error.localizedDescription }
         }
     }
 
@@ -1676,28 +1787,6 @@ final class ProjectsStore {
         if let known = details[projectId] { return known.milestones }
         let read: PlanningProjectDetail? = try? await core.request("planning_project", PlanningIdParams(id: projectId))
         return read?.milestones ?? []
-    }
-
-    /// Pages other than the open one, read one after another and shown in
-    /// one change, so the list settles once.
-    private func loadDetails(_ ids: [String]) async {
-        let ids = ids.filter { $0 != selectedProjectId }
-        guard !ids.isEmpty else { return }
-        var stamps: [String: Int] = [:]
-        for id in ids { stamps[id] = nextStamp(id) }
-        var loaded: [String: PlanningProjectDetail] = [:]
-        for id in ids {
-            if let result: PlanningProjectDetail = try? await core.request("planning_project", PlanningIdParams(id: id)) {
-                loaded[id] = result
-            }
-        }
-        var merged = details
-        for (id, result) in loaded where detailStamps[id] == stamps[id] { merged[id] = result }
-        if let projects {
-            let listed = Set(projects.map(\.id))
-            merged = merged.filter { listed.contains($0.key) || $0.key == selectedProjectId }
-        }
-        details = merged
     }
 
     private func nextStamp(_ id: String) -> Int {
@@ -1954,7 +2043,7 @@ final class ProjectsStore {
             }
             suggestionOperations.removeValue(forKey: key)
             invalidateSuggestions()
-            if accept { await refresh() }
+            if accept, let id = suggestion.projectId { await reloadProject(id, [.details, .suggestions]) }
             else { await loadSuggestions() }
         } catch {
             invalidateSuggestions()
@@ -1977,7 +2066,7 @@ final class ProjectsStore {
             }
         }
         open(project.id)
-        await refresh()
+        await reloadProject(project.id)
         return project
     }
 
@@ -1986,7 +2075,7 @@ final class ProjectsStore {
             let _: PlanningMilestone = try await self.core.request("planning_create_milestone", PlanningMilestoneParams(
                 projectId: projectId, title: title, dueAtMs: dueAt.map(Self.milliseconds), operationId: operationId))
         }
-        await refresh()
+        await reloadProject(projectId)
     }
 
     func createTask(projectId: String, milestoneId: String?, title: String, details: String?,
@@ -2000,7 +2089,7 @@ final class ProjectsStore {
                                           ownerPersonId: personId, ownerIsSelf: owner == .myself),
                 operationId: operationId))
         }
-        await refresh()
+        await reloadProject(projectId, [.projects, .details, .calendar])
     }
 
     func setProjectStatus(_ project: PlanningProject, _ status: PlanningProjectStatus) async {
@@ -2009,14 +2098,11 @@ final class ProjectsStore {
             return
         }
         let changed = project.with(status: status, at: Self.milliseconds(.now))
-        if let index = projects?.firstIndex(where: { $0.id == project.id }), let summary = projects?[index] {
-            projects?[index] = PlanningProjectSummary(project: changed, openTaskCount: summary.openTaskCount,
-                                                      completedTaskCount: summary.completedTaskCount,
-                                                      nextDueAtMs: summary.nextDueAtMs,
-                                                      latestUpdateAtMs: summary.latestUpdateAtMs)
+        if let index = projects?.firstIndex(where: { $0.id == project.id }) {
+            projects?[index].project = changed
         }
         if let detail = details[project.id] { details[project.id] = detail.replacing(project: changed) }
-        await changeStatus(key: "project:\(project.id):\(project.revision):\(status.rawValue)") { operationId in
+        await changeStatus(projectId: project.id, key: "project:\(project.id):\(project.revision):\(status.rawValue)") { operationId in
             let _: PlanningProject = try await self.core.request("planning_update_project", PlanningStatusParams(
                 id: project.id, expectedRevision: project.revision, status: status, operationId: operationId))
         }
@@ -2034,7 +2120,8 @@ final class ProjectsStore {
         } catch {
             mutationError = error.localizedDescription
         }
-        await refresh()
+        for id in ids { markDirty([.projects, .details, .history, .calendar, .trashed], project: id) }
+        await drainProjectChanges()
     }
 
     /// Puts each project in `ids` into the initiative, in one write.
@@ -2049,7 +2136,8 @@ final class ProjectsStore {
         } catch {
             mutationError = error.localizedDescription
         }
-        await refresh()
+        for id in ids { markDirty([.history], project: id) }
+        await reloadProject("", [.initiatives])
     }
 
     /// Moves a project above `before`, or to the end of the order when nil.
@@ -2062,7 +2150,7 @@ final class ProjectsStore {
         } catch {
             mutationError = error.localizedDescription
         }
-        await refresh()
+        await reloadProject(id, [.projects])
     }
 
     func setMilestoneStatus(_ milestone: PlanningMilestone, _ status: PlanningWorkStatus) async {
@@ -2073,7 +2161,7 @@ final class ProjectsStore {
         if let detail = details[milestone.projectId] {
             details[milestone.projectId] = detail.replacing(milestone: milestone.with(status: status, at: Self.milliseconds(.now)))
         }
-        await changeStatus(key: "milestone:\(milestone.id):\(milestone.revision):\(status.rawValue)") { operationId in
+        await changeStatus(projectId: milestone.projectId, key: "milestone:\(milestone.id):\(milestone.revision):\(status.rawValue)") { operationId in
             let _: PlanningMilestone = try await self.core.request("planning_update_milestone", PlanningStatusParams(
                 id: milestone.id, expectedRevision: milestone.revision, status: status, operationId: operationId))
         }
@@ -2086,7 +2174,7 @@ final class ProjectsStore {
                 targetKind: targetKind, targetId: targetId, sourceKind: sourceKind, sourceId: sourceId,
                 atMs: atMs, operationId: operationId))
         }
-        await refresh()
+        await drainProjectChanges()
     }
 
     func clearMutationError() { mutationError = nil }
@@ -2095,13 +2183,11 @@ final class ProjectsStore {
         Int((projects ?? []).filter { $0.project.status == .active }.reduce(0) { $0 + $1.openTaskCount })
     }
 
-    /// Open tasks past their date in active projects, from the pages read so far.
-    func overdueTasks(at now: Int64) -> [PlanningTask] {
-        let active = Set((projects ?? []).filter { $0.project.status == .active }.map(\.id))
-        return details.values
-            .filter { active.contains($0.project.id) }
-            .flatMap { detail in detail.tasks.filter { $0.isOverdue(at: now) } }
-            .sorted { ($0.dueAtMs ?? 0) < ($1.dueAtMs ?? 0) }
+    func overdueTasks(at now: Int64) -> [PlanningDatedTask] {
+        (projects ?? [])
+            .filter { $0.project.status == .active }
+            .flatMap { ($0.datedOpenTasks ?? []).prefix { PlanningDue.isPast($0.dueAtMs, at: now) } }
+            .sorted { $0.dueAtMs < $1.dueAtMs }
     }
 
     func showOverdue() {
@@ -2109,15 +2195,15 @@ final class ProjectsStore {
         filter = PlanningListFilter(overdueOnly: true)
     }
 
-    private func changeStatus(key: String, _ change: @MainActor (String) async throws -> Void) async {
+    private func changeStatus(projectId: String, key: String, _ change: @MainActor (String) async throws -> Void) async {
         let operationId = statusOperations[key] ?? UUID().uuidString
         statusOperations[key] = operationId
         do {
             try await write { try await change(operationId) }
             statusOperations.removeValue(forKey: key)
-            await refresh()
+            await reloadProject(projectId)
         } catch {
-            await refresh()
+            await reloadProject(projectId)
             mutationError = error.localizedDescription
         }
     }
@@ -2126,7 +2212,10 @@ final class ProjectsStore {
         guard !mutating else { throw CoreError.remote(.string("Wait for the current change to finish.")) }
         mutating = true
         mutationError = nil
-        defer { mutating = false }
+        defer {
+            mutating = false
+            scheduleProjectRead()
+        }
         return try await change()
     }
 

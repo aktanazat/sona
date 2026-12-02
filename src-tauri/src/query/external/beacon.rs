@@ -215,7 +215,7 @@ impl FolderChanges {
 }
 
 fn announce(app: &AppHandle) {
-    if (WorkChanged { ids: Vec::new() }).emit(app).is_err() {
+    if (WorkChanged { ids: Vec::new(), domains: None }).emit(app).is_err() {
         log::warn!("Work change event could not be delivered");
     }
     crate::planning::changed_everywhere(app);

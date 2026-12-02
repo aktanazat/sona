@@ -33,12 +33,13 @@ impl MeetingSessionManager {
         &self,
         request: PersonAvatarSetRequest,
     ) -> Result<PersonAvatarResult, MeetingCommandError> {
+        let person = request.person_id;
         let result = self
             .store()
             .await?
             .set_person_avatar(request, now_utc_ms())
             .map_err(map_store_error)?;
-        self.emit_artifact_changed(None, result.revision);
+        self.emit_people_changed(&[person], None, result.revision, false);
         Ok(result)
     }
 
@@ -46,12 +47,13 @@ impl MeetingSessionManager {
         &self,
         request: PersonContactSetRequest,
     ) -> Result<PeopleMutationResult, MeetingCommandError> {
+        let person = request.person_id;
         let result = self
             .store()
             .await?
             .set_person_contact_card(request, now_utc_ms())
             .map_err(map_store_error)?;
-        self.emit_artifact_changed(None, result.revision);
+        self.emit_people_changed(&[person], None, result.revision, false);
         Ok(result)
     }
 }

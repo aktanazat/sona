@@ -534,11 +534,21 @@ fn added_after_start(
     spans: &[Span],
     today: NaiveDate,
 ) -> Result<HashMap<i64, Vec<String>>> {
+    added_to_cycles(conn, spans, today, None)
+}
+
+fn added_to_cycles(
+    conn: &Connection,
+    spans: &[Span],
+    today: NaiveDate,
+    number: Option<i64>,
+) -> Result<HashMap<i64, Vec<String>>> {
     let mut starts = HashMap::new();
     for span in spans.iter().filter(|span| span.start <= today) {
         starts.insert(span.number, local_midnight_ms(span.start)?);
     }
-    let mut statement = conn.prepare(
+    let predicate = if number.is_some() { "t.cycle = ?1" } else { "t.cycle IS NOT NULL" };
+    let mut statement = conn.prepare(&format!(
         "SELECT t.id, t.cycle, t.created_at_ms, a.at_ms,
             a.actor = 'sona' AND a.from_value IS NOT NULL
          FROM planning_tasks t
@@ -546,9 +556,9 @@ fn added_after_start(
             SELECT rowid FROM planning_task_activity
             WHERE task_id = t.id AND kind = 'cycle' AND to_value = CAST(t.cycle AS TEXT)
             ORDER BY at_ms DESC, rowid DESC LIMIT 1)
-         WHERE t.cycle IS NOT NULL ORDER BY t.number",
-    )?;
-    let rows = statement.query_map([], |row| {
+         WHERE {predicate} ORDER BY t.number",
+    ))?;
+    let rows = statement.query_map(rusqlite::params_from_iter(number), |row| {
         Ok((
             row.get::<_, String>(0)?,
             row.get::<_, i64>(1)?,
@@ -594,6 +604,14 @@ fn closing_counts(conn: &Connection) -> Result<HashMap<i64, Counts>> {
 
 /// Every cycle, oldest first, each with its scope and done as they stand.
 pub(crate) fn all(conn: &Connection, now_ms: i64) -> Result<Vec<WorkCycle>> {
+    list_with_closing(conn, now_ms, &closing_counts(conn)?)
+}
+
+fn list_with_closing(
+    conn: &Connection,
+    now_ms: i64,
+    closing: &HashMap<i64, Counts>,
+) -> Result<Vec<WorkCycle>> {
     let today = local_today(now_ms)?;
     let mut statement = conn.prepare(
         "SELECT cycle, sum(status NOT IN ('canceled', 'duplicate', 'triage')),
@@ -608,7 +626,6 @@ pub(crate) fn all(conn: &Connection, now_ms: i64) -> Result<Vec<WorkCycle>> {
             ))
         })?
         .collect::<rusqlite::Result<HashMap<i64, Counts>>>()?;
-    let closing = closing_counts(conn)?;
     let made = spans(conn)?;
     let mut added = added_after_start(conn, &made, today)?;
     made.iter()
@@ -640,10 +657,11 @@ fn capacity(closing: &HashMap<i64, Counts>) -> Option<u32> {
 }
 
 pub(crate) fn listing(conn: &Connection, now_ms: i64) -> Result<WorkCycles> {
+    let closing = closing_counts(conn)?;
     Ok(WorkCycles {
         settings: settings(conn)?,
-        cycles: all(conn, now_ms)?,
-        capacity: capacity(&closing_counts(conn)?),
+        cycles: list_with_closing(conn, now_ms, &closing)?,
+        capacity: capacity(&closing),
     })
 }
 
@@ -984,7 +1002,7 @@ pub(crate) fn progress(conn: &Connection, number: i64, now_ms: i64) -> Result<Wo
             today,
             counts,
             at_close,
-            added_after_start(conn, &all, today)?
+            added_to_cycles(conn, std::slice::from_ref(span), today, Some(number))?
                 .remove(&number)
                 .unwrap_or_default(),
         )?,
@@ -1062,10 +1080,7 @@ pub fn work_cycle_settings_save(
                 let moved = save_settings(tx, settings, now)?;
                 Ok(Done {
                     value: listing(tx, now)?,
-                    effects: Effects {
-                        items: moved,
-                        ..Effects::default()
-                    },
+                    effects: cycle_effects(moved),
                 })
             },
         )
@@ -1085,13 +1100,20 @@ fn cycle_change(
             let moved = change(tx, now)?;
             Ok(Done {
                 value: listing(tx, now)?,
-                effects: Effects {
-                    items: moved,
-                    ..Effects::default()
-                },
+                effects: cycle_effects(moved),
             })
         })
     })
+}
+
+fn cycle_effects(moved: Vec<String>) -> Effects {
+    use super::WorkDomain::*;
+    let mut effects = Effects::only(&[Cycles]);
+    if !moved.is_empty() {
+        effects.targets(&[Board, Details, Archive]);
+        effects.items = moved;
+    }
+    effects
 }
 
 pub(crate) fn cycle_save(
@@ -1207,7 +1229,11 @@ pub(crate) fn start(app: AppHandle) {
             let wait = match tick(&app, now_ms()) {
                 Ok(Advanced { moved, opened }) => {
                     if opened || !moved.is_empty() {
-                        tasks_changed(&app, moved);
+                        if moved.is_empty() {
+                            super::emit_work_change(&app, moved, Some(&[super::WorkDomain::Cycles]));
+                        } else {
+                            tasks_changed(&app, moved);
+                        }
                     }
                     retry = RETRY;
                     TICK
@@ -1227,20 +1253,26 @@ pub(crate) fn start(app: AppHandle) {
 fn tick(app: &AppHandle, now_ms: i64) -> Result<Advanced> {
     let busy = blocks::WorkCalendar::current().busy(now_ms, blocks::risk_horizon(now_ms)?);
     let history = app.state::<Arc<HistoryManager>>();
-    let (changed, purged) = history.with_connection(|conn| {
+    let (changed, projects, tasks) = history.with_connection(|conn| {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut changed = advance(&tx, now_ms)?;
         changed.moved.extend(recur::catch_up(&tx, now_ms)?);
         changed
             .moved
             .extend(blocks::assess(&tx, busy.as_deref(), now_ms)?);
-        let mut purged = crate::planning::catalog::purge_bin(&tx, now_ms)?;
-        purged.extend(super::bin::purge(&tx, now_ms)?);
+        let projects = crate::planning::catalog::purge_bin(&tx, now_ms)?;
+        let tasks = super::bin::purge(&tx, now_ms)?;
         tx.commit()?;
-        Ok((changed, purged))
+        Ok((changed, projects, tasks))
     })?;
-    if !purged.is_empty() {
-        crate::planning::changed_everywhere(app);
+    if !projects.is_empty() {
+        use crate::planning::PlanningDomain::*;
+        crate::planning::changed_in(app, String::new(), &[Projects, Details, WorkChoices, Inbox, Trashed, Dependencies, Initiatives, QuietReview, Calendar, Comments]);
+        super::emit_work_change(app, Vec::new(), Some(&[super::WorkDomain::Favorites, super::WorkDomain::Follows]));
+    }
+    if !tasks.is_empty() {
+        use super::WorkDomain::*;
+        super::emit_work_change(app, tasks, Some(&[Bin, Archive, Favorites, Subscriptions, Inbox, Sessions, SessionDetails, Details, Cycles]));
     }
     Ok(changed)
 }

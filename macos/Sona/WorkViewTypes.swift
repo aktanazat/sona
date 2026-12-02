@@ -60,6 +60,7 @@ struct WorkQuery: Codable, Equatable, Hashable {
     var search: String?
     var includeArchived = false
     var includeSnoozed = false
+    var includeCycles: Bool?
     var cycle: WorkCycleRef?
     /// Conditions, and groups of them where any or all must hold, that all
     /// must hold on top of the fields above.
@@ -70,7 +71,7 @@ struct WorkQuery: Codable, Equatable, Hashable {
         projectIds: [String]? = nil, labelIds: [String]? = nil, priorities: [Int]? = nil,
         dueBeforeMs: Int64? = nil, due: [WorkDue]? = nil, sourceMeetingId: String? = nil, search: String? = nil,
         includeArchived: Bool = false, includeSnoozed: Bool = false, cycle: WorkCycleRef? = nil,
-        filters: [WorkFilter]? = nil
+        filters: [WorkFilter]? = nil, includeCycles: Bool? = nil
     ) {
         self.statuses = statuses
         self.direction = direction
@@ -84,6 +85,7 @@ struct WorkQuery: Codable, Equatable, Hashable {
         self.search = search
         self.includeArchived = includeArchived
         self.includeSnoozed = includeSnoozed
+        self.includeCycles = includeCycles
         self.cycle = cycle
         self.filters = filters
     }

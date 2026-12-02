@@ -352,7 +352,7 @@ pub(crate) fn feed_save_as(
             |tx| {
                 Ok(Done {
                     value: save_feed(tx, id, name, filter, now)?,
-                    effects: Effects::default(),
+                    effects: Effects::only(&[]),
                 })
             },
         )
@@ -370,7 +370,7 @@ pub(crate) fn feed_delete_as(
         store::mutate(history, operation_id, "work_feed_delete", &id, now, |tx| {
             Ok(Done {
                 value: delete_feed(tx, id)?,
-                effects: Effects::default(),
+                effects: Effects::only(&[]),
             })
         })
     })

@@ -1117,7 +1117,7 @@ fn tick(app: &AppHandle, prompts: &dyn PromptPresenter, now_ms: i64) -> Result<(
             Ok((sent, (due, waits), reminded, posted, others, banners))
         })?;
     if !posted.is_empty() || others > 0 {
-        super::tasks_changed(app, posted);
+        super::emit_work_change(app, posted, Some(&[super::WorkDomain::Inbox]));
     }
     let mut follow_ups = None;
     let mut briefs = Vec::new();
@@ -1156,7 +1156,7 @@ fn tick(app: &AppHandle, prompts: &dyn PromptPresenter, now_ms: i64) -> Result<(
     let update_due_posted =
         history.with_connection(|conn| super::inbox::post_update_due(conn, now_ms))?;
     if super::digest::post_weekly(app, &history, store.as_deref(), now_ms)? || update_due_posted {
-        super::tasks_changed(app, Vec::new());
+        super::emit_work_change(app, Vec::new(), Some(&[super::WorkDomain::Inbox]));
     }
     let housekeeping = super::hygiene::run_housekeeping_tick(app, &history, now_ms)?;
     if !housekeeping.is_empty() {
@@ -1280,7 +1280,7 @@ pub async fn work_talking_point_add(
                 )?;
                 Ok(Done {
                     value: point,
-                    effects: Effects::default(),
+                    effects: Effects::only(&[]),
                 })
             },
         )
@@ -1313,7 +1313,7 @@ pub fn work_talking_point_done(
                 }
                 Ok(Done {
                     value: (),
-                    effects: Effects::default(),
+                    effects: Effects::only(&[]),
                 })
             },
         )
@@ -1335,7 +1335,7 @@ fn nudge(history: &mut Connection, id: &str, now_ms: i64) -> Result<Done<()>> {
         value: (),
         effects: Effects {
             items: vec![item.id],
-            ..Effects::default()
+            ..Effects::only(&[super::WorkDomain::Board, super::WorkDomain::Counts, super::WorkDomain::Details])
         },
     })
 }

@@ -80,6 +80,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tauri::{AppHandle, Manager, State};
 use tauri_specta::Event;
+use super::PlanningDomain;
+pub(crate) use types::WorkDomain;
+
 
 fn now_ms() -> i64 {
     chrono::Utc::now().timestamp_millis()
@@ -92,6 +95,10 @@ pub(super) struct Effects {
     pub(super) items: Vec<String>,
     pub(super) projects: Vec<String>,
     pub(super) loops: Vec<MeetingLoopId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) domains: Option<Vec<WorkDomain>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) planning: Option<Vec<PlanningDomain>>,
     /// Parents whose sub-task this change closed, for [`apply_parent_rules`].
     #[serde(skip)]
     pub(super) parents: Vec<String>,
@@ -104,10 +111,31 @@ pub(super) struct Effects {
 }
 
 impl Effects {
-    pub(super) fn item(&mut self, item: &WorkItem) {
-        if !self.items.contains(&item.id) {
-            self.items.push(item.id.clone());
+    fn only(domains: &[WorkDomain]) -> Self {
+        Self { domains: Some(domains.to_vec()), ..Self::default() }
+    }
+
+    fn targets(&mut self, domains: &[WorkDomain]) {
+        let existing = self.domains.get_or_insert_with(Vec::new);
+        for &domain in domains {
+            if !existing.contains(&domain) {
+                existing.push(domain);
+            }
         }
+    }
+
+    fn touch(&mut self, id: &str) {
+        if !self.items.iter().any(|item| item == id) {
+            self.items.push(id.to_owned());
+        }
+    }
+
+    pub(super) fn item(&mut self, item: &WorkItem) {
+        use WorkDomain::*;
+        self.touch(&item.id);
+        self.targets(&[Board, Counts, Inbox, Details]);
+        if item.cycle.is_some() { self.targets(&[Cycles]); }
+        if item.archived_at_ms.is_some() { self.targets(&[Archive]); }
         if let Some(project_id) = &item.project_id {
             if !self.projects.contains(project_id) {
                 self.projects.push(project_id.clone());
@@ -118,6 +146,9 @@ impl Effects {
     pub(super) fn changed(&mut self, changed: &Changed) {
         self.item(&changed.before);
         self.item(&changed.after);
+        for parent in [&changed.before.parent_id, &changed.after.parent_id].into_iter().flatten() {
+            self.touch(parent);
+        }
         if !changed.before.status.is_closed() && changed.after.status.is_closed() {
             if let Some(parent_id) = &changed.after.parent_id {
                 self.parents.push(parent_id.clone());
@@ -159,14 +190,28 @@ impl<'a> Change<'a> {
 }
 
 fn tell(app: &AppHandle, effects: &Effects) {
-    let event = WorkChanged {
-        ids: effects.items.clone(),
-    };
-    if event.emit(app).is_err() {
-        log::warn!("Work change event could not be delivered");
-    }
+    use PlanningDomain::*;
+    let domains = effects.domains.as_deref().or_else(|| {
+        if !effects.items.is_empty() {
+            Some(&[WorkDomain::Board, WorkDomain::Counts, WorkDomain::Inbox, WorkDomain::Cycles,
+                   WorkDomain::Archive, WorkDomain::Details, WorkDomain::Sessions, WorkDomain::SessionDetails][..])
+        } else if effects.planning.is_some() || !effects.projects.is_empty() {
+            Some(&[][..])
+        } else {
+            None
+        }
+    });
+    emit_work_change(app, effects.items.clone(), domains);
+    let planning = effects.planning.as_deref().unwrap_or(if effects.items.is_empty() {
+        &[Projects, Details, Updates, History, Calendar, WorkChoices, Inbox, Trashed, Initiatives, Dependencies, QuietReview]
+    } else {
+        &[Projects, Details, Calendar]
+    });
     for project_id in &effects.projects {
-        super::changed(app, project_id.clone());
+        super::changed_in(app, project_id.clone(), planning);
+    }
+    if effects.projects.is_empty() && effects.planning.as_ref().is_some_and(|domains| !domains.is_empty()) {
+        super::changed_in(app, String::new(), planning);
     }
 }
 
@@ -181,7 +226,12 @@ pub(super) async fn announce(app: &AppHandle, meetings: &MeetingSessionManager, 
 
 /// Tells the tracker that project-page work changed these tasks.
 pub(super) fn tasks_changed(app: &AppHandle, ids: Vec<String>) {
-    let event = WorkChanged { ids };
+    use WorkDomain::*;
+    emit_work_change(app, ids, Some(&[Board, Counts, Inbox, Cycles, Archive, Details]));
+}
+
+fn emit_work_change(app: &AppHandle, ids: Vec<String>, domains: Option<&[WorkDomain]>) {
+    let event = WorkChanged { ids, domains: domains.map(<[_]>::to_vec) };
     if event.emit(app).is_err() {
         log::warn!("Work change event could not be delivered");
     }
@@ -570,7 +620,7 @@ pub(crate) fn decisions_changed(
     match history.with_connection(|conn| {
         inbox::decisions_changed(conn, &meeting_id, &title, changed, now_ms())
     }) {
-        Ok(()) => tell(app, &Effects::default()),
+        Ok(()) => tell(app, &Effects::only(&[WorkDomain::Inbox])),
         Err(error) => log::warn!("A meeting's changed decisions missed the inbox: {error:#}"),
     }
 }
@@ -1067,7 +1117,7 @@ pub(crate) fn list_resolving<'q>(
         suggestions,
         proposals,
         conversations_available: meetings.is_some(),
-        cycles: cycles::all(history, now_ms)?,
+        cycles: if query.include_cycles == Some(false) { Vec::new() } else { cycles::all(history, now_ms)? },
         document_proposals,
         auto_applied,
     })
@@ -1527,14 +1577,6 @@ pub fn work_set_parent(
                 )?;
                 let mut effects = Effects::default();
                 effects.changed(&changed);
-                for parent in [&changed.before.parent_id, &changed.after.parent_id]
-                    .into_iter()
-                    .flatten()
-                {
-                    if !effects.items.contains(parent) {
-                        effects.items.push(parent.clone());
-                    }
-                }
                 Ok(Done {
                     value: changed.after,
                     effects,
@@ -1557,9 +1599,13 @@ fn comment_change(
     run_history(app, |history| {
         store::mutate(history, operation_id, command, request, at_ms, |tx| {
             let value = write(tx, at_ms)?;
-            let mut effects = Effects::default();
+            use WorkDomain::*;
+            let mut effects = Effects::only(&[Inbox]);
             match value.subject {
-                WorkCommentSubject::Task => effects.items.push(value.item_id.clone()),
+                WorkCommentSubject::Task => {
+                    effects.items.push(value.item_id.clone());
+                    effects.targets(&[Details]);
+                }
                 WorkCommentSubject::Project => effects.projects.push(value.item_id.clone()),
                 WorkCommentSubject::Milestone => effects
                     .projects
@@ -1571,7 +1617,11 @@ fn comment_change(
                 }
                 WorkCommentSubject::Meeting
                 | WorkCommentSubject::Note
-                | WorkCommentSubject::Initiative => {}
+                => {}
+                WorkCommentSubject::Initiative => effects.targets(&[Comments]),
+            }
+            if !effects.projects.is_empty() {
+                effects.planning = Some(vec![PlanningDomain::Comments]);
             }
             Ok(Done { effects, value })
         })
@@ -1870,7 +1920,7 @@ fn attachment_change(
             Ok(Done {
                 effects: Effects {
                     items: vec![value.item_id.clone()],
-                    ..Effects::default()
+                    ..Effects::only(&[WorkDomain::Board, WorkDomain::Details])
                 },
                 value,
             })
@@ -2621,7 +2671,7 @@ pub(crate) fn relation_add_as(
                 Ok(Done {
                     effects: Effects {
                         items: vec![relation.from_id.clone(), relation.to_id.clone()],
-                        ..Effects::default()
+                        ..Effects::only(&[WorkDomain::Board, WorkDomain::Details])
                     },
                     value: relation,
                 })
@@ -2663,7 +2713,7 @@ pub(crate) fn relation_remove_as(
                     value: (),
                     effects: Effects {
                         items: vec![relation.from_id, relation.to_id],
-                        ..Effects::default()
+                        ..Effects::only(&[WorkDomain::Board, WorkDomain::Details])
                     },
                 })
             },
@@ -2717,7 +2767,7 @@ pub fn work_label_save(
                         description.as_deref(),
                         now,
                     )?,
-                    effects: Effects::default(),
+                    effects: Effects::only(&[WorkDomain::Board]),
                 })
             },
         )
@@ -2739,7 +2789,8 @@ pub fn work_label_delete(app: AppHandle, operation_id: String, id: String) -> Re
                 Ok(Done {
                     effects: Effects {
                         items: items::delete_label(tx, &id)?,
-                        ..Effects::default()
+                        planning: Some(vec![PlanningDomain::Projects, PlanningDomain::Details, PlanningDomain::Initiatives]),
+                        ..Effects::only(&[WorkDomain::Board, WorkDomain::Details])
                     },
                     value: (),
                 })
@@ -2784,6 +2835,8 @@ pub(crate) fn catalog_project_save(
                 Ok(Done {
                     effects: Effects {
                         projects: vec![project.id.clone()],
+                        planning: Some(vec![PlanningDomain::Projects, PlanningDomain::Details, PlanningDomain::History,
+                            PlanningDomain::Calendar, PlanningDomain::WorkChoices, PlanningDomain::Inbox, PlanningDomain::Trashed]),
                         ..Effects::default()
                     },
                     value: project,
@@ -2814,6 +2867,7 @@ pub(crate) fn catalog_milestone_save(
                 Ok(Done {
                     effects: Effects {
                         projects: vec![milestone.project_id.clone()],
+                        planning: Some(vec![PlanningDomain::Projects, PlanningDomain::Details, PlanningDomain::History, PlanningDomain::Calendar]),
                         ..Effects::default()
                     },
                     value: milestone,
@@ -2843,7 +2897,8 @@ pub(crate) fn catalog_milestone_delete(
                     effects: Effects {
                         items,
                         projects: vec![milestone.project_id],
-                        ..Effects::default()
+                        planning: Some(vec![PlanningDomain::Projects, PlanningDomain::Details, PlanningDomain::History, PlanningDomain::Calendar, PlanningDomain::Comments]),
+                        ..Effects::only(&[WorkDomain::Board, WorkDomain::Details])
                     },
                     value: (),
                 })
@@ -2890,6 +2945,8 @@ pub(crate) fn catalog_status_name_save(
                 Ok(Done {
                     effects: Effects {
                         projects,
+                        planning: Some(vec![PlanningDomain::StatusNames, PlanningDomain::Projects, PlanningDomain::Details,
+                            PlanningDomain::History, PlanningDomain::Calendar, PlanningDomain::WorkChoices]),
                         ..Effects::default()
                     },
                     value: saved,
@@ -2938,6 +2995,8 @@ pub(crate) fn catalog_status_appearance_cli_save<T: serde::de::DeserializeOwned 
         app,
         &Effects {
             projects,
+            planning: Some(vec![PlanningDomain::StatusNames, PlanningDomain::Projects, PlanningDomain::Details,
+                PlanningDomain::History, PlanningDomain::Calendar, PlanningDomain::WorkChoices]),
             ..Effects::default()
         },
     );
@@ -2962,6 +3021,8 @@ pub(crate) fn catalog_status_name_delete(
                 Ok(Done {
                     effects: Effects {
                         projects,
+                        planning: Some(vec![PlanningDomain::StatusNames, PlanningDomain::Projects, PlanningDomain::Details,
+                            PlanningDomain::History, PlanningDomain::Calendar, PlanningDomain::WorkChoices]),
                         ..Effects::default()
                     },
                     value: (),
@@ -2991,7 +3052,9 @@ pub(crate) fn catalog_milestone_to_project(
                     effects: Effects {
                         items,
                         projects: vec![parent, project.id.clone()],
-                        ..Effects::default()
+                        planning: Some(vec![PlanningDomain::Projects, PlanningDomain::Details, PlanningDomain::History,
+                            PlanningDomain::Calendar, PlanningDomain::WorkChoices, PlanningDomain::Comments]),
+                        ..Effects::only(&[WorkDomain::Details])
                     },
                     value: project,
                 })
@@ -3023,6 +3086,7 @@ pub(crate) fn catalog_dependency_add(
                             dependency.blocker_id.clone(),
                             dependency.blocked_id.clone(),
                         ],
+                        planning: Some(vec![PlanningDomain::Dependencies, PlanningDomain::History]),
                         ..Effects::default()
                     },
                     value: dependency,
@@ -3053,6 +3117,7 @@ pub(crate) fn catalog_dependency_remove(
                             dependency.blocker_id.clone(),
                             dependency.blocked_id.clone(),
                         ],
+                        planning: Some(vec![PlanningDomain::Dependencies, PlanningDomain::History]),
                         ..Effects::default()
                     },
                     value: dependency,
@@ -3081,7 +3146,9 @@ pub(crate) fn catalog_person_repoint(
                 Ok(Done {
                     effects: Effects {
                         items,
-                        ..Effects::default()
+                        planning: Some(vec![PlanningDomain::Projects, PlanningDomain::Details,
+                            PlanningDomain::Initiatives, PlanningDomain::History, PlanningDomain::Calendar]),
+                        ..Effects::only(&[WorkDomain::Board, WorkDomain::Details])
                     },
                     value: (),
                 })
@@ -3115,7 +3182,7 @@ pub fn work_view_save(
             |tx| {
                 Ok(Done {
                     value: items::save_view(tx, id.as_deref(), &view, now)?,
-                    effects: Effects::default(),
+                    effects: Effects::only(&[WorkDomain::Views]),
                 })
             },
         )
@@ -3149,7 +3216,7 @@ pub fn work_project_view_save(
             |tx| {
                 Ok(Done {
                     value: views::save_project_view(tx, id.as_deref(), &view, now)?,
-                    effects: Effects::default(),
+                    effects: Effects::only(&[WorkDomain::ProjectViews]),
                 })
             },
         )
@@ -3175,7 +3242,7 @@ pub fn work_project_view_delete(
                 views::delete_project_view(tx, &id)?;
                 Ok(Done {
                     value: (),
-                    effects: Effects::default(),
+                    effects: Effects::only(&[WorkDomain::ProjectViews]),
                 })
             },
         )
@@ -3222,7 +3289,7 @@ pub fn work_view_delete(app: AppHandle, operation_id: String, id: String) -> Res
             items::delete_view(tx, &id)?;
             Ok(Done {
                 value: (),
-                effects: Effects::default(),
+                effects: Effects::only(&[WorkDomain::Views, WorkDomain::Favorites, WorkDomain::Follows, WorkDomain::Inbox]),
             })
         })
     })

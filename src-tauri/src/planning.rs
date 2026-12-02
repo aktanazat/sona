@@ -41,18 +41,47 @@ use std::sync::Arc;
 use tauri::{AppHandle, State};
 use tauri_specta::Event;
 
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub enum PlanningDomain {
+    Projects,
+    Details,
+    Updates,
+    History,
+    Calendar,
+    WorkChoices,
+    Inbox,
+    StatusNames,
+    Dependencies,
+    Initiatives,
+    QuietReview,
+    Suggestions,
+    Trashed,
+    Comments,
+}
+
 #[derive(Clone, Debug, Serialize, Type, tauri_specta::Event)]
 #[serde(rename_all = "camelCase")]
 pub struct PlanningChangedEvent {
     pub project_id: String,
+    pub domains: Option<Vec<PlanningDomain>>,
 }
 
 pub(crate) fn changed_everywhere(app: &AppHandle) {
-    changed(app, String::new());
+    emit_change(app, String::new(), None);
 }
 
 fn changed(app: &AppHandle, project_id: String) {
-    let event = PlanningChangedEvent { project_id };
+    use PlanningDomain::*;
+    changed_in(app, project_id, &[Projects, Details, History, Calendar, WorkChoices]);
+}
+
+pub(crate) fn changed_in(app: &AppHandle, project_id: String, domains: &[PlanningDomain]) {
+    emit_change(app, project_id, Some(domains.to_vec()));
+}
+
+fn emit_change(app: &AppHandle, project_id: String, domains: Option<Vec<PlanningDomain>>) {
+    let event = PlanningChangedEvent { project_id, domains };
     if event.emit(app).is_err() {
         log::warn!("Planning change event could not be delivered");
     }
@@ -170,10 +199,48 @@ async fn with_sources<T: Send>(
 
 #[tauri::command(async)]
 #[specta::specta]
-pub fn planning_projects(
-    history_state: State<'_, Arc<HistoryManager>>,
-) -> Result<Vec<ProjectSummary>, String> {
+pub fn planning_projects(history_state: State<'_, Arc<HistoryManager>>) -> Result<Vec<ProjectSummary>, String> {
     history(&history_state, |conn| store::projects(conn, false))
+}
+
+pub(crate) async fn native_projects(
+    history_state: State<'_, Arc<HistoryManager>>,
+    meetings: State<'_, Arc<MeetingSessionManager>>,
+) -> Result<Vec<ProjectSummary>, String> {
+    use std::collections::{HashMap, HashSet};
+    use work::types::WorkOwner;
+
+    let mut rows = history(&history_state, |conn| store::navigation(conn))?;
+    if !rows.iter().flat_map(|row| &row.open_owners).any(|owner| matches!(owner, WorkOwner::Person { .. })) {
+        return Ok(rows);
+    }
+    let people = match meetings.store().await {
+        Ok(store) => store.with_planning_snapshot(|conn| {
+            let mut people = HashMap::new();
+            for owner in rows.iter().flat_map(|row| &row.open_owners) {
+                if let WorkOwner::Person { person_id } = owner {
+                    if !people.contains_key(person_id) {
+                        let resolved = crate::meeting::store::memory_index::person_source_in(conn, person_id)?;
+                        people.insert(person_id.clone(), resolved.map(|person| person.id));
+                    }
+                }
+            }
+            Ok(people)
+        }).unwrap_or_default(),
+        Err(_) => HashMap::new(),
+    };
+    for row in &mut rows {
+        let mut seen = HashSet::new();
+        row.open_owners.retain_mut(|owner| match owner {
+            WorkOwner::Person { person_id } => {
+                let Some(Some(id)) = people.get(person_id) else { return false };
+                person_id.clone_from(id);
+                seen.insert(id)
+            }
+            _ => true,
+        });
+    }
+    Ok(rows)
 }
 
 #[tauri::command(async)]
@@ -283,7 +350,8 @@ pub fn planning_create_milestone(
             chrono::Utc::now().timestamp_millis(),
         )
     })?;
-    changed(&app, milestone.project_id.clone());
+    use PlanningDomain::*;
+    changed_in(&app, milestone.project_id.clone(), &[Projects, Details, History, Calendar]);
     Ok(milestone)
 }
 
@@ -341,7 +409,8 @@ pub async fn planning_create_task(
         })
         .await?
     };
-    changed(&app, task.project_id.clone());
+    use PlanningDomain::*;
+    changed_in(&app, task.project_id.clone(), &[Projects, Details, Calendar]);
     work::tasks_changed(&app, vec![task.id.clone()]);
     Ok(task)
 }
@@ -390,7 +459,8 @@ pub fn planning_update_milestone(
             chrono::Utc::now().timestamp_millis(),
         )
     })?;
-    changed(&app, milestone.project_id.clone());
+    use PlanningDomain::*;
+    changed_in(&app, milestone.project_id.clone(), &[Projects, Details, Calendar]);
     Ok(milestone)
 }
 
@@ -446,7 +516,7 @@ pub async fn planning_link_source(
         .await?
     };
     if let Some(project_id) = project_id {
-        changed(&app, project_id);
+        changed_in(&app, project_id, &[PlanningDomain::Details]);
     }
     if target_kind == EvidenceTargetKind::Task {
         work::tasks_changed(&app, vec![target_id]);
