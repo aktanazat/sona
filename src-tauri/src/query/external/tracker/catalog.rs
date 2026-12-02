@@ -2895,6 +2895,7 @@ mod tests {
         schema::apply_all(&conn).expect("the planner schema");
         let board = Board {
             rows: Vec::new(),
+            parents: HashMap::new(),
             labels: Vec::new(),
             projects: Vec::new(),
             people: vec![WorkPersonChoice {

@@ -5,8 +5,8 @@
 pub(crate) mod agents;
 pub(crate) mod ask;
 pub(crate) mod attachments;
-pub(crate) mod bin;
 pub(crate) mod batches;
+pub(crate) mod bin;
 pub(crate) mod blocks;
 pub(crate) mod capture;
 pub(crate) mod changes;
@@ -58,8 +58,8 @@ use self::sync::{MeetingReader, People};
 pub use self::types::WorkChanged;
 use self::types::{
     WorkActivityKind, WorkActor, WorkAttachment, WorkAttachmentFile, WorkComment, WorkCommentPage,
-    WorkCommentSubject, WorkCounts, WorkDay, WorkDoer, WorkItem, WorkItemDetail,
-    WorkItemInput, WorkItemRow, WorkLabel, WorkList, WorkOwner, WorkPatch, WorkPlace, WorkProgress,
+    WorkCommentSubject, WorkCounts, WorkDay, WorkDoer, WorkItem, WorkItemDetail, WorkItemInput,
+    WorkItemRow, WorkLabel, WorkList, WorkOwner, WorkPatch, WorkPlace, WorkProgress,
     WorkProjectChoice, WorkQuery, WorkReactionSubject, WorkRelation, WorkRelationKind, WorkRepeat,
     WorkSource, WorkStatus, WorkTimeBlock, WorkView, WorkViewInput,
 };
@@ -193,7 +193,7 @@ pub(super) fn tasks_changed(app: &AppHandle, ids: Vec<String>) {
 /// tracker side changes, and [`catch_up`] moves the commitments once they
 /// open. The history side commits first; a crash between the two commits is
 /// put right by the same catch-up.
-pub(super) async fn with_meetings<T: Send>(
+pub(crate) async fn with_meetings<T: Send>(
     history: &HistoryManager,
     meetings: &MeetingSessionManager,
     work: impl FnOnce(&mut Connection, Option<&Connection>) -> StorageResult<T> + Send,
@@ -374,11 +374,21 @@ fn apply_parent_rules_in(
                     continue;
                 }
                 let (batch, top) = cascade_of.get(&parent_id).cloned().unwrap_or_else(|| {
-                    (format!("subtasks:{parent_id}:{}", change.at_ms), parent_id.clone())
+                    (
+                        format!("subtasks:{parent_id}:{}", change.at_ms),
+                        parent_id.clone(),
+                    )
                 });
                 let before = batches::last_change(history)?;
                 for (child_id, status) in children {
-                    edit(history, meetings, change, &child_id, &canceled_patch, effects)?;
+                    edit(
+                        history,
+                        meetings,
+                        change,
+                        &child_id,
+                        &canceled_patch,
+                        effects,
+                    )?;
                     inbox::withdraw_sona_notices(history, &child_id, change.at_ms)?;
                     batches::record(
                         history,
@@ -399,7 +409,14 @@ fn apply_parent_rules_in(
                 progressed = true;
                 if items::parent_can_start(history, &parent_id)? {
                     let before = batches::last_change(history)?;
-                    edit(history, meetings, change, &parent_id, &started_patch, effects)?;
+                    edit(
+                        history,
+                        meetings,
+                        change,
+                        &parent_id,
+                        &started_patch,
+                        effects,
+                    )?;
                     batches::quiet_since(history, before)?;
                 }
             }
@@ -932,9 +949,32 @@ fn list(
     query: &WorkQuery,
     now_ms: i64,
 ) -> StorageResult<WorkList> {
-    let all = items::items(history, query.include_archived)?;
+    list_resolving(history, meetings, user_name, now_ms, true, |_, _, _| {
+        Ok(std::borrow::Cow::Borrowed(query))
+    })
+}
+
+pub(crate) fn list_resolving<'q>(
+    history: &Connection,
+    meetings: Option<&Connection>,
+    user_name: Option<&str>,
+    now_ms: i64,
+    include_advice: bool,
+    resolve: impl FnOnce(
+        &[WorkProjectChoice],
+        &[types::WorkPersonChoice],
+        &[WorkLabel],
+    ) -> StorageResult<std::borrow::Cow<'q, WorkQuery>>,
+) -> StorageResult<WorkList> {
     let projects = project_choices(history)?;
     let context = RowContext::read(history, meetings, &projects)?;
+    let labels = items::labels(history)?;
+    let resolved = resolve(&projects, &context.people.choices, &labels)?;
+    let query = resolved.as_ref();
+    let all = match (&query.project_ids, include_advice) {
+        (Some(ids), false) => items::in_projects(history, query.include_archived, ids)?,
+        _ => items::items(history, query.include_archived)?,
+    };
     let raised = query
         .source_meeting_id
         .as_deref()
@@ -980,7 +1020,7 @@ fn list(
     let mut reader = MeetingReader::new(meetings, user_name);
     let mut rows = Vec::new();
     let mut suggestions = BTreeMap::new();
-    let open = sync::OpenTitles::of(&all);
+    let open = include_advice.then(|| sync::OpenTitles::of(&all));
     for item in &all {
         if !wanted(item, query, owners.as_ref(), due.as_deref(), now_ms)
             || raised.as_ref().is_some_and(|ids| !ids.contains(&item.id))
@@ -1001,27 +1041,34 @@ fn list(
         {
             continue;
         }
-        let suggested = sync::suggestions(history, &mut reader, &open, item)?;
-        if !suggested.is_empty() {
-            suggestions.insert(item.id.clone(), suggested);
+        if let Some(open) = &open {
+            let suggested = sync::suggestions(history, &mut reader, open, item)?;
+            if !suggested.is_empty() {
+                suggestions.insert(item.id.clone(), suggested);
+            }
         }
         rows.push(context.row(&mut reader, item.clone())?);
     }
-    let listed: HashSet<&str> = rows.iter().map(|row| row.item.id.as_str()).collect();
-    let mut proposals = agents::open_proposals(history)?;
-    proposals.retain(|id, _| listed.contains(id.as_str()));
-    let mut auto_applied = triage_auto::applied(history)?;
-    auto_applied.retain(|id, _| listed.contains(id.as_str()));
+    let (proposals, auto_applied, document_proposals) = if include_advice {
+        let listed: HashSet<&str> = rows.iter().map(|row| row.item.id.as_str()).collect();
+        let mut proposals = agents::open_proposals(history)?;
+        proposals.retain(|id, _| listed.contains(id.as_str()));
+        let mut applied = triage_auto::applied(history)?;
+        applied.retain(|id, _| listed.contains(id.as_str()));
+        (proposals, applied, doc_proposals::open(history)?)
+    } else {
+        Default::default()
+    };
     Ok(WorkList {
         items: rows,
-        labels: items::labels(history)?,
+        labels,
         projects,
         people: context.people.choices,
         suggestions,
         proposals,
         conversations_available: meetings.is_some(),
         cycles: cycles::all(history, now_ms)?,
-        document_proposals: doc_proposals::open(history)?,
+        document_proposals,
         auto_applied,
     })
 }
@@ -1438,7 +1485,14 @@ pub fn work_copy(
     id: String,
     with_subtasks: bool,
 ) -> Result<Vec<WorkItem>, String> {
-    copy_as(&app, WorkActor::Me, &operation_id, &id, with_subtasks, &HashSet::new())
+    copy_as(
+        &app,
+        WorkActor::Me,
+        &operation_id,
+        &id,
+        with_subtasks,
+        &HashSet::new(),
+    )
 }
 
 /// Puts a task under another, or with `None` makes it a task of its own,
@@ -2374,10 +2428,20 @@ pub(crate) async fn triage_decline_as(
 /// A decision the paired phone sent about this Mac's work.
 pub(crate) enum PhoneDecision<'a> {
     /// Done, if the task is still at the revision the phone saw.
-    Done { task: &'a str, revision: i64 },
-    Accept { task: &'a str },
-    Decline { task: &'a str },
-    Mark { notices: &'a [String], how: inbox::Mark },
+    Done {
+        task: &'a str,
+        revision: i64,
+    },
+    Accept {
+        task: &'a str,
+    },
+    Decline {
+        task: &'a str,
+    },
+    Mark {
+        notices: &'a [String],
+        how: inbox::Mark,
+    },
     /// Only to the question asked at `asked_at_ms`, while it is still open.
     Answer {
         session: &'a str,
@@ -2406,10 +2470,15 @@ fn decide(
             };
             update(history, meetings, change, task, revision, &patch).map(|done| done.effects)
         }
-        PhoneDecision::Accept { task } => {
-            accept(history, meetings, user_name, change, &[task.to_owned()], true)
-                .map(|done| done.effects)
-        }
+        PhoneDecision::Accept { task } => accept(
+            history,
+            meetings,
+            user_name,
+            change,
+            &[task.to_owned()],
+            true,
+        )
+        .map(|done| done.effects),
         PhoneDecision::Decline { task } => {
             decline(history, meetings, change, &[task.to_owned()], None).map(|done| done.effects)
         }
@@ -2865,7 +2934,13 @@ pub(crate) fn catalog_status_appearance_cli_save<T: serde::de::DeserializeOwned 
             |tx| write(tx, now),
         )
     })?;
-    tell(app, &Effects { projects, ..Effects::default() });
+    tell(
+        app,
+        &Effects {
+            projects,
+            ..Effects::default()
+        },
+    );
     Ok(value)
 }
 

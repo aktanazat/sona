@@ -314,6 +314,7 @@ pub(super) fn row(item: WorkItem) -> WorkItemRow {
 pub(super) fn board(rows: Vec<WorkItemRow>, labels: Vec<WorkLabel>) -> Board {
     Board {
         rows,
+        parents: HashMap::new(),
         labels,
         projects: Vec::new(),
         people: Vec::new(),
