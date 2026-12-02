@@ -30,6 +30,32 @@ const CLIP_OVERLAPS: &str = "SELECT source_sequence, source_epoch, start_offset_
 /// Two saved places this close are the same place.
 pub(super) const SAME_PLACE_METERS: f64 = 100.0;
 
+pub(crate) struct MixedConversationAudio {
+    pub(crate) start_offset_ns: u64,
+    pub(crate) end_offset_ns: u64,
+    pub(crate) next_offset_ns: Option<u64>,
+    contribution_offset_ns: u64,
+    mixed: Vec<f32>,
+    coverage: Vec<u16>,
+}
+
+impl MixedConversationAudio {
+    pub(crate) fn pcm(&self) -> impl ExactSizeIterator<Item = i16> + '_ {
+        self.mixed
+            .iter()
+            .zip(&self.coverage)
+            .map(|(sample, count)| {
+                let value = (*sample / f32::from((*count).max(1))).clamp(-1.0, 1.0);
+                (value * f32::from(i16::MAX)) as i16
+            })
+    }
+}
+
+enum EmptyClip {
+    Reject,
+    Keep,
+}
+
 impl MeetingStore {
     /// A stretch of one conversation's audio, at most `CLIP_NS` long. Around a
     /// contribution it runs from `start_offset_ns`, or `SURROUNDING_NS` before
@@ -41,6 +67,49 @@ impl MeetingStore {
         start_offset_ns: Option<u64>,
         end_offset_ns: Option<u64>,
     ) -> Result<ConversationAudioClip, StoreError> {
+        let clip =
+            self.mix_conversation_audio(session_id, segment_id, start_offset_ns, end_offset_ns)?;
+        let wav = wav_bytes(clip.pcm())?;
+        Ok(ConversationAudioClip {
+            session_id,
+            segment_id,
+            start_offset_ns: clip.start_offset_ns,
+            end_offset_ns: clip.end_offset_ns,
+            contribution_offset_ns: clip.contribution_offset_ns,
+            next_offset_ns: clip.next_offset_ns,
+            wav_base64: base64::engine::general_purpose::STANDARD.encode(wav),
+        })
+    }
+
+    pub(crate) fn mix_conversation_audio(
+        &self,
+        session_id: MeetingSessionId,
+        segment_id: Option<TranscriptSegmentId>,
+        start_offset_ns: Option<u64>,
+        end_offset_ns: Option<u64>,
+    ) -> Result<MixedConversationAudio, StoreError> {
+        self.mix_audio(session_id, segment_id, start_offset_ns, end_offset_ns, EmptyClip::Reject)
+    }
+
+    /// A verified interval on the recording clock; an uncovered frame in
+    /// this interval stays silent so later segments keep their positions.
+    pub(crate) fn mix_share_audio(
+        &self,
+        session_id: MeetingSessionId,
+        start_ns: u64,
+        end_ns: u64,
+    ) -> Result<MixedConversationAudio, StoreError> {
+        self.mix_audio(session_id, None, Some(start_ns), Some(end_ns), EmptyClip::Keep)
+    }
+
+    fn mix_audio(
+        &self,
+        session_id: MeetingSessionId,
+        segment_id: Option<TranscriptSegmentId>,
+        start_offset_ns: Option<u64>,
+        end_offset_ns: Option<u64>,
+        empty: EmptyClip,
+    ) -> Result<MixedConversationAudio, StoreError> {
         let (track_id, contribution_start, contribution_end, tracks) = {
             let connection = self.connection()?;
             super::audio_retention::require_retained_audio_in(&connection, session_id)?;
@@ -148,19 +217,17 @@ impl MeetingStore {
             super::audio_retention::require_retained_audio_in(&connection, session_id)?;
         }
         if (segment_id.is_some() && !(contribution_present || start >= contribution_end))
-            || !coverage.iter().any(|count| *count > 0)
+            || (matches!(empty, EmptyClip::Reject) && !coverage.iter().any(|count| *count > 0))
         {
             return Err(StoreError::NotFound);
         }
-        let wav = wav_bytes(&mixed, &coverage)?;
-        Ok(ConversationAudioClip {
-            session_id,
-            segment_id,
+        Ok(MixedConversationAudio {
             start_offset_ns: start,
             end_offset_ns: end,
             contribution_offset_ns: contribution_start.saturating_sub(start),
             next_offset_ns: (end < through).then_some(end),
-            wav_base64: base64::engine::general_purpose::STANDARD.encode(wav),
+            mixed,
+            coverage,
         })
     }
 
@@ -189,18 +256,7 @@ impl MeetingStore {
         let mut bookmarks = Vec::new();
         let mut rows = query.query([])?;
         while let Some(row) = rows.next()? {
-            bookmarks.push((
-                ConversationBookmark {
-                    bookmark_id: row.get(0)?,
-                    session_id: MeetingSessionId::from_uuid(parse_uuid(&row.get::<_, String>(1)?)?),
-                    start_offset_ns: from_i64(row.get(2)?)?,
-                    label: row.get(3)?,
-                    kind: ConversationBookmarkKind::parse(&row.get::<_, String>(4)?)
-                        .ok_or(StoreError::Corrupt)?,
-                    created_at_utc_ms: row.get(5)?,
-                },
-                row.get(6)?,
-            ));
+            bookmarks.push((bookmark_from_row(row)?, row.get(6)?));
         }
         Ok(bookmarks)
     }
@@ -336,6 +392,20 @@ impl MeetingStore {
     }
 }
 
+pub(super) fn bookmark_from_row(
+    row: &rusqlite::Row<'_>,
+) -> Result<ConversationBookmark, StoreError> {
+    Ok(ConversationBookmark {
+        bookmark_id: row.get(0)?,
+        session_id: MeetingSessionId::from_uuid(parse_uuid(&row.get::<_, String>(1)?)?),
+        start_offset_ns: from_i64(row.get(2)?)?,
+        label: row.get(3)?,
+        kind: ConversationBookmarkKind::parse(&row.get::<_, String>(4)?)
+            .ok_or(StoreError::Corrupt)?,
+        created_at_utc_ms: row.get(5)?,
+    })
+}
+
 pub(super) fn export_bookmarks_in(
     connection: &rusqlite::Connection,
     session_id: MeetingSessionId,
@@ -345,32 +415,15 @@ pub(super) fn export_bookmarks_in(
         return Err(StoreError::NotFound);
     }
     let mut query = connection.prepare(
-        "SELECT bookmark_id, start_offset_ns, label, kind, created_at_utc_ms
+        "SELECT bookmark_id, session_id, start_offset_ns, label, kind, created_at_utc_ms
          FROM conversation_bookmarks WHERE session_id = ?1 ORDER BY start_offset_ns, bookmark_id",
     )?;
-    let rows = query
-        .query_map(params![id(session_id)], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, i64>(1)?,
-                row.get::<_, Option<String>>(2)?,
-                row.get::<_, String>(3)?,
-                row.get::<_, i64>(4)?,
-            ))
-        })?
-        .collect::<Result<Vec<_>, _>>()?;
-    rows.into_iter()
-        .map(|row| {
-            Ok(ConversationBookmark {
-                bookmark_id: row.0,
-                session_id,
-                start_offset_ns: from_i64(row.1)?,
-                label: row.2,
-                kind: ConversationBookmarkKind::parse(&row.3).ok_or(StoreError::Corrupt)?,
-                created_at_utc_ms: row.4,
-            })
-        })
-        .collect()
+    let mut rows = query.query(params![id(session_id)])?;
+    let mut bookmarks = Vec::new();
+    while let Some(row) = rows.next()? {
+        bookmarks.push(bookmark_from_row(row)?);
+    }
+    Ok(bookmarks)
 }
 
 pub(super) fn import_bookmarks_in(
@@ -457,7 +510,7 @@ fn mix_record(
     Ok(())
 }
 
-fn wav_bytes(samples: &[f32], coverage: &[u16]) -> Result<Vec<u8>, StoreError> {
+fn wav_bytes(samples: impl ExactSizeIterator<Item = i16>) -> Result<Vec<u8>, StoreError> {
     let data_size = u32::try_from(samples.len().checked_mul(2).ok_or(StoreError::Invalid)?)
         .map_err(|_| StoreError::Invalid)?;
     let mut bytes = Vec::with_capacity(44 + samples.len() * 2);
@@ -473,9 +526,8 @@ fn wav_bytes(samples: &[f32], coverage: &[u16]) -> Result<Vec<u8>, StoreError> {
     bytes.extend_from_slice(&16_u16.to_le_bytes());
     bytes.extend_from_slice(b"data");
     bytes.extend_from_slice(&data_size.to_le_bytes());
-    for (sample, count) in samples.iter().zip(coverage) {
-        let value = (*sample / f32::from((*count).max(1))).clamp(-1.0, 1.0);
-        bytes.extend_from_slice(&((value * f32::from(i16::MAX)) as i16).to_le_bytes());
+    for sample in samples {
+        bytes.extend_from_slice(&sample.to_le_bytes());
     }
     Ok(bytes)
 }

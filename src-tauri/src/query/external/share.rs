@@ -382,11 +382,6 @@ async fn meeting_draft(
     Ok((draft, store))
 }
 
-/// The draft's recording when it is already exported; nothing is written.
-fn exported_audio(paths: &Paths, draft: &Draft) -> Option<PathBuf> {
-    let path = paths.draft_dir(&draft.meeting_id).ok()?.join("audio.m4a");
-    (draft.include.audio && path.is_file()).then_some(path)
-}
 
 /// A page built without exporting anything: audio that is not exported yet
 /// is left off and reported pending.
@@ -484,7 +479,7 @@ async fn preview(
     } else {
         match &file_audio {
             Some(path) => Some(path.clone()).filter(|path| draft.include.audio && path.is_file()),
-            None => exported_audio(paths, &draft),
+            None => shared_pages::cached_draft_audio(paths, store.as_deref(), &draft),
         }
     };
     let (built, audio_pending) = page_now(&draft, audio.as_deref())?;
@@ -567,7 +562,7 @@ async fn share(
     }
     let audio = match &file_audio {
         Some(path) => Some(path.clone()).filter(|path| draft.include.audio && path.is_file()),
-        None if args.dry_run => exported_audio(paths, &draft),
+        None if args.dry_run => shared_pages::cached_draft_audio(paths, store.as_deref(), &draft),
         None => shared_pages::draft_audio(paths, store.as_deref(), &draft).map_err(refusal)?,
     };
     if args.dry_run {
@@ -588,7 +583,8 @@ async fn share(
             meeting_id: draft.meeting_id.clone(),
             audio_pending,
             checks: shared_pages::check_page(built.page(), &draft.content.speakers, &people),
-            plan: shared_pages::dry_run(&built),
+            plan: shared_pages::dry_run_recording(paths, store.as_deref(), &draft, audio.as_deref(), &built)
+                .map_err(refusal)?,
         })));
     }
     let id = shared_pages::meeting_id(&draft.meeting_id).map_err(refusal)?;

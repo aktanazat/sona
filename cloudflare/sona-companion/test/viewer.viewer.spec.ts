@@ -226,6 +226,8 @@ async function seal(
   shareId: string,
   domain: "manifest" | "chunk",
   plaintext: Uint8Array,
+  index = 0,
+  total = 1,
 ): Promise<Uint8Array> {
   const input = await crypto.subtle.importKey("raw", root, "HKDF", false, [
     "deriveKey",
@@ -235,7 +237,7 @@ async function seal(
       name: "HKDF",
       hash: "SHA-256",
       salt: textEncoder.encode("sona-share-v1"),
-      info: record("sona-share-key-v1", shareId, 0, 1, domain),
+      info: record("sona-share-key-v1", shareId, index, total, domain),
     },
     input,
     { name: "AES-GCM", length: 256 },
@@ -248,7 +250,7 @@ async function seal(
       {
         name: "AES-GCM",
         iv: nonce,
-        additionalData: record("sona-share-aad-v1", shareId, 0, 1, domain),
+        additionalData: record("sona-share-aad-v1", shareId, index, total, domain),
         tagLength: 128,
       },
       key,
@@ -297,6 +299,98 @@ it("reads no recording on page open and retries a requested transcript timestamp
   } finally {
     if (createURL) Object.defineProperty(URL, "createObjectURL", createURL);
     else Reflect.deleteProperty(URL, "createObjectURL");
+  }
+});
+
+it("plays one authenticated segment at a time and retries a seek without accepting swapped or short media", async () => {
+  const slug = "BBBBBBBBBBBBBBBBBBBBBB";
+  const key = fixture.share_aes_gcm_hkdf.root;
+  const root = decodeBase64Url(key);
+  const parts = [Uint8Array.of(1, 2, 3), Uint8Array.of(4, 5, 6), Uint8Array.of(7, 8, 9)];
+  const encrypted = await Promise.all(parts.map((data, index) => seal(root, slug, "chunk", data, index, parts.length)));
+  const manifest = await seal(root, slug, "manifest", textEncoder.encode(JSON.stringify({
+    format: "sona-meeting-page-v1", title: "Review", for_person: null, date: null, duration_s: 3,
+    summary: null, decisions: null, notes: null, action_items: null, speakers: ["Speaker"],
+    transcript: [{ s: 0, t: 2.25, text: "Final clip." }, { s: 0, t: 4, text: "No recording here." }],
+    shared_at: "2026-01-01T00:00:00Z", expires_at: null,
+    audio: {
+      type: "audio/mp4", parts: 3, bytes: 9, duration_s: 3,
+      segments: { sample_rate: 16000, parts: parts.map((data, index) => ({
+        start_frame: index * 16000, frames: 16000, bytes: data.length,
+      })) },
+    },
+  })));
+  const requests: number[] = [];
+  let attempt = 0;
+  server.use(
+    http.get(`/${slug}/page.sona`, () => new HttpResponse(manifest)),
+    http.get(`/${slug}/audio.:index.sona`, ({ params }) => {
+      const index = Number(params.index);
+      requests.push(index);
+      const part = encrypted[index];
+      if (part === undefined) throw new Error("asked for nonexistent audio");
+      if (index === 2 && ++attempt === 1) return new HttpResponse(encrypted[1]);
+      if (index === 2 && attempt === 2) return new HttpResponse(part.subarray(0, -1));
+      return new HttpResponse(part);
+    }),
+  );
+  history.replaceState(null, "", `/${slug}/#v=1&k=${key}`);
+  document.body.innerHTML = '<main id="view"></main>';
+  const createURL = Object.getOwnPropertyDescriptor(URL, "createObjectURL");
+  const revokeURL = Object.getOwnPropertyDescriptor(URL, "revokeObjectURL");
+  const blobs: Blob[] = [];
+  Object.defineProperty(URL, "createObjectURL", {
+    configurable: true,
+    value: (blob: Blob) => {
+      blobs.push(blob);
+      return `blob:fixture-${blobs.length}`;
+    },
+  });
+  Object.defineProperty(URL, "revokeObjectURL", { configurable: true, value: () => {} });
+  const play = vi.spyOn(HTMLMediaElement.prototype, "play").mockResolvedValue(undefined);
+  const pause = vi.spyOn(HTMLMediaElement.prototype, "pause").mockImplementation(() => {});
+  const load = vi.spyOn(HTMLMediaElement.prototype, "load").mockImplementation(() => {});
+  try {
+    // The module boots against this test's URL, DOM and response fixtures.
+    await import("../../../share-site/viewer.js?viewer-segments-test");
+    await vi.waitFor(() => expect(document.querySelector("h1")?.textContent).toBe("Review"));
+    const audio = document.querySelector("audio");
+    const button = document.querySelector<HTMLButtonElement>(".recording .playfrom");
+    const seek = document.querySelector<HTMLInputElement>('input[aria-label="Recording position"]');
+    if (!audio || !button || !seek) throw new Error("missing recording controls");
+    Object.defineProperty(audio, "duration", { value: 1 });
+    expect(requests).toEqual([]);
+    expect(document.querySelector<HTMLButtonElement>('button[aria-label="Play from 0:04"]')?.disabled).toBe(true);
+    button.click();
+    await vi.waitFor(() => expect(audio.getAttribute("src")).toBe("blob:fixture-1"));
+    expect(requests).toEqual([0]);
+    expect(blobs[0]?.size).toBe(3);
+    audio.dispatchEvent(new Event("loadedmetadata"));
+    audio.dispatchEvent(new Event("ended"));
+    await vi.waitFor(() => expect(audio.getAttribute("src")).toBe("blob:fixture-2"));
+    audio.dispatchEvent(new Event("loadedmetadata"));
+    expect(requests).toEqual([0, 1]);
+    seek.value = "2.25";
+    seek.dispatchEvent(new Event("change"));
+    await vi.waitFor(() => expect(button.hidden).toBe(false));
+    expect(button.textContent).toBe("Retry loading recording");
+    expect(audio.getAttribute("src")).toBeNull();
+    button.click();
+    await vi.waitFor(() => expect(button.hidden).toBe(false));
+    expect(audio.getAttribute("src")).toBeNull();
+    button.click();
+    await vi.waitFor(() => expect(audio.getAttribute("src")).toBe("blob:fixture-3"));
+    audio.dispatchEvent(new Event("loadedmetadata"));
+    expect(audio.currentTime).toBe(0.25);
+    expect(requests).toEqual([0, 1, 2, 2, 2]);
+  } finally {
+    play.mockRestore();
+    pause.mockRestore();
+    load.mockRestore();
+    if (createURL) Object.defineProperty(URL, "createObjectURL", createURL);
+    else Reflect.deleteProperty(URL, "createObjectURL");
+    if (revokeURL) Object.defineProperty(URL, "revokeObjectURL", revokeURL);
+    else Reflect.deleteProperty(URL, "revokeObjectURL");
   }
 });
 
