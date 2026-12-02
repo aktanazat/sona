@@ -106,28 +106,32 @@ private final class PhoneLibraryDisk: @unchecked Sendable {
         loaded = true
     }
 
-    func keep(_ note: PhoneNote, audio: CapturedAudio?) throws -> Snapshot {
-        try queue.sync { try keepOnQueue(note, audio: audio) }
-    }
-
-    func keepAsync(_ note: PhoneNote, audio: CapturedAudio?) async throws -> Snapshot {
+    private func perform<T: Sendable>(_ work: @escaping @Sendable () throws -> T) async throws -> T {
         try await withCheckedThrowingContinuation { continuation in
             queue.async {
-                do { continuation.resume(returning: try self.keepOnQueue(note, audio: audio)) }
+                do { continuation.resume(returning: try work()) }
                 catch { continuation.resume(throwing: error) }
             }
         }
     }
 
-    func update(_ note: PhoneNote) throws -> Snapshot {
-        try queue.sync { try save(notes.map { $0.id == note.id ? note : $0 }) }
+    func keep(_ note: PhoneNote, audio: CapturedAudio?) async throws -> Snapshot {
+        try await perform { try self.keepOnQueue(note, audio: audio) }
     }
 
-    func delete(_ note: PhoneNote) throws -> (Snapshot, Error?) {
-        try queue.sync {
-            let snapshot = try save(notes.filter { $0.id != note.id })
+    func update(_ note: PhoneNote) async throws -> Snapshot {
+        try await perform {
+            try self.loadIfNeeded()
+            return try self.save(self.notes.map { $0.id == note.id ? note : $0 })
+        }
+    }
+
+    func delete(_ note: PhoneNote) async throws -> (Snapshot, Error?) {
+        try await perform {
+            try self.loadIfNeeded()
+            let snapshot = try self.save(self.notes.filter { $0.id != note.id })
             do {
-                if let file = note.audioFile { try FileManager.default.removeItem(at: directory.appending(path: file)) }
+                if let file = note.audioFile { try FileManager.default.removeItem(at: self.directory.appending(path: file)) }
                 return (snapshot, nil)
             } catch { return (snapshot, error) }
         }
@@ -211,13 +215,13 @@ final class PhoneLibrary: ObservableObject {
         do { apply(try disk.load()) } catch { self.error = error.localizedDescription }
     }
 
-    func keep(kind: PhoneNote.Kind, title: String, text: String, date: Date = Date(), audio: CapturedAudio? = nil) throws {
-        try apply(disk.keep(Self.note(id: UUID(), kind: kind, title: title, text: text, date: date, audio: audio), audio: audio))
+    func keep(kind: PhoneNote.Kind, title: String, text: String, date: Date = Date(), audio: CapturedAudio? = nil) async throws {
+        try apply(await disk.keep(Self.note(id: UUID(), kind: kind, title: title, text: text, date: date, audio: audio), audio: audio))
     }
 
     func keepRecording(id: UUID, title: String, notes: String, date: Date, audio: CapturedAudio) async throws -> PhoneNote {
         let note = Self.note(id: id, kind: .meeting, title: title, text: notes, date: date, audio: audio)
-        let kept = try await disk.keepAsync(note, audio: audio)
+        let kept = try await disk.keep(note, audio: audio)
         apply(kept)
         guard let saved = kept.notes.first(where: { $0.id == id }) else { throw CaptureError.writeFailed }
         return saved
@@ -236,7 +240,7 @@ final class PhoneLibrary: ObservableObject {
         let saving = Task {
             do {
                 if audio != nil || !text.isEmpty {
-                    apply(try await disk.keepAsync(note, audio: audio))
+                    apply(try await disk.keep(note, audio: audio))
                 }
                 if removeSourceAfterSaving, let audio { try FileManager.default.removeItem(at: audio.url) }
                 if let draftError { self.error = draftError }
@@ -275,10 +279,10 @@ final class PhoneLibrary: ObservableObject {
                              durationMs: audio.durationMs)
     }
 
-    func update(_ note: PhoneNote) throws { try apply(disk.update(note)) }
+    func update(_ note: PhoneNote) async throws { try apply(await disk.update(note)) }
 
-    func delete(_ note: PhoneNote) throws {
-        let (snapshot, removalError) = try disk.delete(note)
+    func delete(_ note: PhoneNote) async throws {
+        let (snapshot, removalError) = try await disk.delete(note)
         apply(snapshot)
         if let removalError { throw removalError }
     }

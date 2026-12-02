@@ -11,6 +11,7 @@ struct PhoneLibraryScreen: View {
     @State private var importing = false
     @State private var importBusy = false
     @State private var search = ""
+    @State private var savingDraft = false
     @Environment(\.horizontalSizeClass) private var sizeClass
 
     var body: some View {
@@ -191,8 +192,14 @@ struct PhoneLibraryScreen: View {
                             ToolbarItem(placement: .cancellationAction) { Button("dictation.cancel") { newNote = false } }
                             ToolbarItem(placement: .confirmationAction) {
                                 Button("capture.save") {
-                                    if model.captureTyped(draft, images: []) { draft = ""; newNote = false }
-                                }.disabled(draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                                    guard !savingDraft else { return }
+                                    savingDraft = true
+                                    let text = draft
+                                    Task {
+                                        defer { savingDraft = false }
+                                        if await model.captureTyped(text, images: []), draft == text { draft = ""; newNote = false }
+                                    }
+                                }.disabled(savingDraft || draft.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                             }
                         }
                 }
@@ -357,6 +364,7 @@ private struct PhoneNoteScreen: View {
     @State var note: PhoneNote
     @StateObject private var playback = NotePlayback()
     @State private var saved = false
+    @State private var saving = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -399,9 +407,18 @@ private struct PhoneNoteScreen: View {
         .toolbar {
             ToolbarItem(placement: .bottomBar) {
                 Button("library.saveChanges") {
-                    do { try library.update(note); saved = true } catch { library.error = error.localizedDescription }
+                    guard !saving else { return }
+                    saving = true
+                    let changes = note
+                    Task {
+                        defer { saving = false }
+                        do {
+                            try await library.update(changes)
+                            saved = note == changes
+                        } catch { library.error = error.localizedDescription }
+                    }
                 }
-                .disabled(saved)
+                .disabled(saved || saving)
             }
             ToolbarSpacer(.flexible, placement: .bottomBar)
             ToolbarItemGroup(placement: .bottomBar) {

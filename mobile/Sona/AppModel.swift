@@ -712,7 +712,10 @@ final class AppModel: NSObject, ObservableObject {
             if note.kind == .meeting {
                 try Self.removePendingCapture(at: recorder.captureRoot.appending(path: note.id.uuidString))
             }
-            try library.delete(note)
+            Task {
+                do { try await library.delete(note) }
+                catch { library.error = error.localizedDescription }
+            }
         } catch {
             library.error = error.localizedDescription
         }
@@ -735,7 +738,7 @@ final class AppModel: NSObject, ObservableObject {
         upload: CapturedAudio? = nil
     ) async -> Bool {
         do {
-            try library.keep(kind: .meeting, title: title, text: notes,
+            try await library.keep(kind: .meeting, title: title, text: notes,
                              date: Date(timeIntervalSince1970: Double(recordedAtUtcMs) / 1000), audio: audio)
             let encoded: CapturedAudio
             if let upload { encoded = upload }
@@ -994,11 +997,11 @@ final class AppModel: NSObject, ObservableObject {
     /// Typed text, with any photos already on disk. Text that is one address is a link.
     /// Returns false when there is nothing to keep.
     @discardableResult
-    func captureTyped(_ text: String, images: [CapturedImage]) -> Bool {
+    func captureTyped(_ text: String, images: [CapturedImage]) async -> Bool {
         let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty || !images.isEmpty else { return false }
         do {
-            try library.keep(kind: .note, title: String(text.prefix(80)), text: text)
+            try await library.keep(kind: .note, title: String(text.prefix(80)), text: text)
         } catch { library.error = error.localizedDescription; return false }
         let thought = QueuedThought(
             origin: .typed,

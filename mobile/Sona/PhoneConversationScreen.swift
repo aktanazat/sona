@@ -2,18 +2,25 @@ import SwiftUI
 
 struct PhoneConversationScreen: View {
     let meeting: PhoneMeeting
-    private let turns: [PhoneMeeting.Turn]
-    private let initialTurnID: String?
+    private final class Dialogue {
+        let meeting: PhoneMeeting
+        init(_ meeting: PhoneMeeting) { self.meeting = meeting }
+        lazy var turns = meeting.turns
+    }
+    private let projection: Dialogue
+    private let initialOffset: UInt64?
+    private var turns: [PhoneMeeting.Turn] { projection.turns }
     @State private var showDialogue: Bool
     @State private var showOriginal = false
+    @State private var finding = false
+    @State private var searchText = ""
+    @State private var matches: [String] = []
+    @State private var selectedMatch = 0
 
     init(meeting: PhoneMeeting, initialOffsetNanoseconds: UInt64? = nil) {
         self.meeting = meeting
-        let turns = meeting.turns
-        self.turns = turns
-        initialTurnID = initialOffsetNanoseconds.flatMap { offset in
-            turns.last(where: { $0.segment.start_offset_ns <= offset })?.id ?? turns.first?.id
-        }
+        projection = Dialogue(meeting)
+        initialOffset = initialOffsetNanoseconds
         _showDialogue = State(initialValue: initialOffsetNanoseconds != nil)
     }
 
@@ -41,15 +48,60 @@ struct PhoneConversationScreen: View {
             .navigationBarTitleDisplayMode(.inline)
             .tabBarHiddenWhenPushed()
             .toolbar {
-                ShareLink(item: shareText) {
+                if showDialogue && meeting.transcript_purged_at_utc_ms == nil {
+                    Button { finding.toggle() } label: { Label("Find in transcript", systemImage: "magnifyingglass") }
+                }
+                ShareLink(item: ConversationExport(meeting: meeting, original: showOriginal),
+                          preview: SharePreview(meeting.session.title)) {
                     Label("library.share", systemImage: "square.and.arrow.up")
                 }
             }
             .onAppear {
-                if let initialTurnID { scroll.scrollTo(initialTurnID, anchor: .top) }
+                if let initialOffset, let turn = turns.last(where: { $0.segment.start_offset_ns <= initialOffset }) ?? turns.first {
+                    scroll.scrollTo(turn.id, anchor: .top)
+                }
             }
+            .safeAreaInset(edge: .bottom) {
+                if finding && showDialogue && meeting.transcript_purged_at_utc_ms == nil {
+                    HStack {
+                        TextField("Find in transcript", text: $searchText)
+                            .submitLabel(.search)
+                            .onSubmit { moveMatch(1, scroll) }
+                        if !searchText.isEmpty {
+                            Text("\(matches.isEmpty ? 0 : selectedMatch + 1)/\(matches.count)").monospacedDigit()
+                        }
+                        Button { moveMatch(-1, scroll) } label: { Label("Previous match", systemImage: "chevron.up") }
+                        Button { moveMatch(1, scroll) } label: { Label("Next match", systemImage: "chevron.down") }
+                    }
+                    .labelStyle(.iconOnly)
+                    .padding()
+                    .background(.bar)
+                }
+            }
+            .onChange(of: searchText) { _, _ in findMatches(scroll) }
+            .onChange(of: showOriginal) { _, _ in findMatches(scroll) }
+            .onChange(of: finding) { _, open in if !open { searchText = ""; matches = [] } }
+            .onChange(of: showDialogue) { _, shown in if !shown { finding = false } }
         }
         .tint(Theme.accent)
+    }
+
+    private func findMatches(_ proxy: ScrollViewProxy) {
+        let text = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard finding, !text.isEmpty, meeting.transcript_purged_at_utc_ms == nil else { matches = []; return }
+        matches = turns.compactMap { turn in
+            if !showOriginal && turn.isRemoved { return nil }
+            return turn.originalText.localizedStandardContains(text) || turn.correctedText.localizedStandardContains(text)
+                || turn.speakerName.localizedStandardContains(text) ? turn.id : nil
+        }
+        selectedMatch = 0
+        if let first = matches.first { proxy.scrollTo(first, anchor: .center) }
+    }
+
+    private func moveMatch(_ direction: Int, _ proxy: ScrollViewProxy) {
+        guard !matches.isEmpty else { return }
+        selectedMatch = (selectedMatch + direction + matches.count) % matches.count
+        proxy.scrollTo(matches[selectedMatch], anchor: .center)
     }
 
     private var context: some View {
@@ -103,7 +155,10 @@ struct PhoneConversationScreen: View {
             .pickerStyle(.segmented)
             ForEach(turns) { turn in
                 VStack(alignment: .leading, spacing: 0) {
-                    PhoneConversationTurn(turn: turn, showOriginal: showOriginal)
+                    let hit = finding && matches.indices.contains(selectedMatch) && matches[selectedMatch] == turn.id
+                    let revealOriginal = hit && !turn.correctedText.localizedStandardContains(searchText)
+                        && turn.originalText.localizedStandardContains(searchText)
+                    PhoneConversationTurn(turn: turn, showOriginal: showOriginal || revealOriginal, highlighted: hit)
                     Divider().overlay(Theme.border)
                 }
                 .id(turn.id)
@@ -114,11 +169,19 @@ struct PhoneConversationScreen: View {
             .foregroundStyle(Theme.textSecondary)
     }
 
-    private var shareText: String {
+}
+
+private struct ConversationExport: Transferable {
+    let meeting: PhoneMeeting
+    let original: Bool
+    static var transferRepresentation: some TransferRepresentation {
+        ProxyRepresentation(exporting: { (export: Self) in export.text })
+    }
+    private var text: String {
         let generated = meeting.savedNotes
         let personal = ([meeting.user_notes?.body ?? ""] + (meeting.manual_notes ?? []).map(\.body))
             .filter { !$0.isEmpty }.joined(separator: "\n\n")
-        return [meeting.session.title, generated, personal, showOriginal ? meeting.originalTranscript : meeting.transcript]
+        return [meeting.session.title, generated, personal, original ? meeting.originalTranscript : meeting.transcript]
             .filter { !$0.isEmpty }.joined(separator: "\n\n")
     }
 }

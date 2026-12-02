@@ -16,6 +16,7 @@ struct CaptureScreen: View {
     @State private var picked: [PickedImage] = []
     @State private var selection: [PhotosPickerItem] = []
     @State private var kept = false
+    @State private var saving = false
 
     private struct PickedImage: Identifiable {
         let captured: CapturedImage
@@ -201,6 +202,7 @@ struct CaptureScreen: View {
             }
             .font(.subheadline)
         }
+        .disabled(saving)
         .padding(.horizontal, 12)
         .padding(.top, 8)
         .padding(.bottom, 12)
@@ -243,9 +245,17 @@ struct CaptureScreen: View {
     }
 
     private func keep() {
-        guard model.captureTyped(draft, images: picked.map(\.captured)) else { return }
-        draftFocused = false
-        draft = ""
-        picked = []
+        guard !saving else { return }
+        saving = true
+        let text = draft
+        let images = picked.map(\.captured)
+        Task {
+            defer { saving = false }
+            guard await model.captureTyped(text, images: images) else { return }
+            draftFocused = false
+            if draft == text { draft = "" }
+            let saved = Set(images.map(\.url))
+            picked.removeAll { saved.contains($0.id) }
+        }
     }
 }
