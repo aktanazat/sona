@@ -8,8 +8,7 @@ import Foundation
 /// are read from the file the core writes: `sona.log` in the directory
 /// `get_log_dir_path` names. Reading starts at the end of the file, so only
 /// lines written while the panel is open appear, which is what the old panel
-/// promised too. A rotation (the core keeps one file of 500 KB) shortens the
-/// file, and a shorter file than the last offset is the signal to start over.
+/// promised too. Directory and file events follow rotation without polling an idle log.
 final class LogTailReader: @unchecked Sendable {
     static let logFileName = "sona.log"
 
@@ -23,9 +22,12 @@ final class LogTailReader: @unchecked Sendable {
     private let url: URL
     private let queue = DispatchQueue(label: "sona.log-tail", qos: .utility)
     private let deliver: @MainActor @Sendable ([LogLine]) -> Void
-    private var timer: DispatchSourceTimer?
+    private var directoryEvents: DispatchSourceFileSystemObject?
+    private var fileEvents: DispatchSourceFileSystemObject?
+    private var file: FileHandle?
+    private var scheduled: DispatchWorkItem?
     private var offset: UInt64 = 0
-    private var carried = ""
+    private var carried = Data()
     private var nextID = 0
 
     init(directory: String, fileName: String = LogTailReader.logFileName, deliver: @escaping @MainActor @Sendable ([LogLine]) -> Void) {
@@ -33,39 +35,83 @@ final class LogTailReader: @unchecked Sendable {
         self.deliver = deliver
     }
 
-    /// Starts at the current end of the file and polls for what is appended.
-    func start() {
-        queue.async { [self] in
-            offset = endOfFile() ?? 0
-            let timer = DispatchSource.makeTimerSource(queue: queue)
-            timer.schedule(deadline: .now() + Self.interval, repeating: Self.interval)
-            timer.setEventHandler { [weak self] in self?.poll() }
-            self.timer = timer
-            timer.resume()
+    /// The directory watcher also sees a file first created after the panel opens.
+    func start() async {
+        await withCheckedContinuation { (ready: CheckedContinuation<Void, Never>) in
+            queue.async { [self] in
+                startOnQueue()
+                ready.resume()
+            }
         }
+    }
+
+    private func startOnQueue() {
+        guard directoryEvents == nil else { return }
+        let descriptor = Darwin.open(url.deletingLastPathComponent().path, O_EVTONLY)
+        guard descriptor >= 0 else { return }
+        let watch = DispatchSource.makeFileSystemObjectSource(fileDescriptor: descriptor, eventMask: [.write, .rename], queue: queue)
+        watch.setEventHandler { [weak self] in self?.bindFile(startAtEnd: false) }
+        watch.setCancelHandler { _ = Darwin.close(descriptor) }
+        directoryEvents = watch
+        watch.resume()
+        bindFile(startAtEnd: true)
     }
 
     func stop() {
         queue.async { [self] in
-            timer?.cancel()
-            timer = nil
+            directoryEvents?.cancel()
+            directoryEvents = nil
+            fileEvents?.cancel()
+            fileEvents = nil
+            file = nil
+            scheduled?.cancel()
+            scheduled = nil
         }
     }
 
-    private func endOfFile() -> UInt64? {
-        guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
-        defer { try? handle.close() }
-        return try? handle.seekToEnd()
+    private func bindFile(startAtEnd: Bool) {
+        guard directoryEvents != nil else { return }
+        if let file {
+            var current = stat(), target = stat()
+            if fstat(file.fileDescriptor, &current) == 0, stat(url.path, &target) == 0,
+               current.st_ino == target.st_ino, current.st_dev == target.st_dev { return }
+        }
+        fileEvents?.cancel()
+        fileEvents = nil
+        file = nil
+        carried.removeAll(keepingCapacity: true)
+        guard let handle = try? FileHandle(forReadingFrom: url) else { return }
+        file = handle
+        let watch = DispatchSource.makeFileSystemObjectSource(fileDescriptor: handle.fileDescriptor,
+            eventMask: [.write, .extend, .delete, .rename], queue: queue)
+        watch.setEventHandler { [weak self] in
+            guard let self, self.file === handle else { return }
+            self.bindFile(startAtEnd: false)
+            self.scheduleRead()
+        }
+        watch.setCancelHandler { try? handle.close() }
+        fileEvents = watch
+        offset = startAtEnd ? ((try? handle.seekToEnd()) ?? 0) : 0
+        watch.resume()
+        if !startAtEnd { scheduleRead() }
+    }
+
+    private func scheduleRead() {
+        guard scheduled == nil, file != nil else { return }
+        let work = DispatchWorkItem { [weak self] in
+            self?.scheduled = nil
+            self?.poll()
+        }
+        scheduled = work
+        queue.asyncAfter(deadline: .now() + Self.interval, execute: work)
     }
 
     private func poll() {
-        guard let handle = try? FileHandle(forReadingFrom: url) else { return }
-        defer { try? handle.close() }
-        guard let end = try? handle.seekToEnd() else { return }
+        guard let handle = file, let end = try? handle.seekToEnd() else { return }
         if end < offset {
             // Rotated or truncated: the bytes behind the old offset are gone.
             offset = 0
-            carried = ""
+            carried.removeAll(keepingCapacity: true)
         }
         guard end > offset else { return }
         let wanted = min(Int(end - offset), Self.maxChunk)
@@ -73,18 +119,11 @@ final class LogTailReader: @unchecked Sendable {
               let data = try? handle.read(upToCount: wanted), !data.isEmpty
         else { return }
         offset += UInt64(data.count)
-        var text = carried + String(decoding: data, as: UTF8.self)
-        carried = ""
-        if !text.hasSuffix("\n") {
-            // A line the core is still writing waits for the rest of itself.
-            if let lastBreak = text.lastIndex(of: "\n") {
-                carried = String(text[text.index(after: lastBreak)...])
-                text = String(text[..<text.index(after: lastBreak)])
-            } else {
-                carried = text
-                return
-            }
-        }
+        if offset < end { scheduleRead() }
+        carried.append(data)
+        guard let last = carried.lastIndex(of: 10) else { return }
+        let text = String(decoding: carried[...last], as: UTF8.self)
+        carried.removeSubrange(...last)
         var parsed: [LogLine] = []
         for line in text.components(separatedBy: "\n") where !line.isEmpty {
             parsed.append(Self.parse(line, id: nextID))
@@ -170,18 +209,33 @@ final class DebugStore {
     @ObservationIgnored private var pending: [LogLine] = []
     @ObservationIgnored private var copyReset: Task<Void, Never>?
     @ObservationIgnored private let core: Core
+    @ObservationIgnored private var readers = 0
 
     init(core: Core) {
         self.core = core
         whatsNew = WhatsNewStore(core: core)
-        core.observeSettings(DebugSettingsSnapshot.self) { [weak self] _ in self?.loadSettings() }
-        core.observe(CoreEvent.modelsUpdated) { [weak self] _ in self?.reloadModel() }
-        core.observe(CoreEvent.modelStateChanged) { [weak self] _ in self?.reloadModel() }
+        core.observeSettings(DebugSettingsSnapshot.self) { [weak self] _ in
+            guard let self, readers > 0 else { return }
+            loadSettings()
+        }
+        for event in [CoreEvent.modelsUpdated, CoreEvent.modelStateChanged] {
+            core.observe(event) { [weak self] _ in
+                guard let self, readers > 0 else { return }
+                reloadModel()
+            }
+        }
     }
+
+    func appeared() {
+        readers += 1
+        if readers == 1 { Task { await start() } }
+    }
+    func disappeared() { readers -= 1 }
 
     /// The first load: settings, the core's defaults, and the selected model.
     /// The log is not tailed here; `followLogs` reads it while the page is up.
     func start() async {
+        guard readers > 0 else { return }
         loadSettings()
         await loadDefaults()
         await loadModel()
@@ -348,7 +402,7 @@ final class DebugStore {
         let tail = LogTailReader(directory: directory) { [weak self] lines in
             self?.append(lines)
         }
-        tail.start()
+        await tail.start()
         while !Task.isCancelled {
             try? await Task.sleep(for: .seconds(3600))
         }

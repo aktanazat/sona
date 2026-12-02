@@ -343,6 +343,7 @@ final class WorkflowsStore {
     /// comes back after the log moved on is dropped, not appended.
     @ObservationIgnored private var generation = 0
     @ObservationIgnored private let core: Core
+    @ObservationIgnored private var readers = 0
 
     var hasMoreRuns: Bool { nextCursor != nil }
 
@@ -355,12 +356,20 @@ final class WorkflowsStore {
             CoreEvent.historyUpdate,
         ] {
             core.observe(event) { [weak self] _ in
-                Task { await self?.reload() }
+                guard let self, readers > 0 else { return }
+                Task { await self.reload() }
             }
         }
     }
 
+    func appeared() {
+        readers += 1
+        if readers == 1 { Task { await start() } }
+    }
+    func disappeared() { readers -= 1 }
+
     func start() async {
+        guard readers > 0 else { return }
         await reload()
     }
 

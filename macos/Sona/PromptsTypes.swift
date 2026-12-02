@@ -375,6 +375,7 @@ func promptCellText(_ value: JSONValue) -> String {
         number == number.rounded() && abs(number) < 1e15
             ? String(Int64(number))
             : String(number)
+    case let .wideInteger(integer): NSDecimalNumber(decimal: integer).stringValue
     case let .array(items): items.map(promptCellText).joined(separator: ", ")
     case .null: ""
     case .object: value.message

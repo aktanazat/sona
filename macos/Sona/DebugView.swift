@@ -69,6 +69,8 @@ struct DebugView: View {
                 }
             }
         }
+        .onAppear { store.appeared() }
+        .onDisappear { store.disappeared() }
         .sheet(isPresented: Binding(
             get: { store.whatsNew.note != nil },
             set: { shown in if !shown { store.whatsNew.dismiss() } }

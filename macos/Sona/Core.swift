@@ -8,6 +8,7 @@ enum JSONValue: Codable, Equatable, Sendable {
     case null
     case bool(Bool)
     case number(Double)
+    case wideInteger(Decimal)
     case string(String)
     case array([JSONValue])
     case object([String: JSONValue])
@@ -19,7 +20,15 @@ enum JSONValue: Codable, Equatable, Sendable {
         } else if let bool = try? single.decode(Bool.self) {
             self = .bool(bool)
         } else if let number = try? single.decode(Double.self) {
-            self = .number(number)
+            if abs(number) >= 9_007_199_254_740_992, let exact = try? single.decode(Int64.self),
+               Double(exactly: exact) == nil {
+                self = .wideInteger(Decimal(exact))
+            } else if number >= 9_007_199_254_740_992, let exact = try? single.decode(UInt64.self),
+                      Double(exactly: exact) == nil {
+                self = .wideInteger(Decimal(exact))
+            } else {
+                self = .number(number)
+            }
         } else if let string = try? single.decode(String.self) {
             self = .string(string)
         } else if let array = try? single.decode([JSONValue].self) {
@@ -35,6 +44,7 @@ enum JSONValue: Codable, Equatable, Sendable {
         case .null: try single.encodeNil()
         case let .bool(bool): try single.encode(bool)
         case let .number(number): try single.encode(number)
+        case let .wideInteger(integer): try single.encode(integer)
         case let .string(string): try single.encode(string)
         case let .array(array): try single.encode(array)
         case let .object(object): try single.encode(object)
@@ -64,7 +74,9 @@ extension JSONValue: ExpressibleByNilLiteral, ExpressibleByBooleanLiteral, Expre
     ExpressibleByFloatLiteral, ExpressibleByStringLiteral, ExpressibleByArrayLiteral, ExpressibleByDictionaryLiteral {
     init(nilLiteral: ()) { self = .null }
     init(booleanLiteral value: Bool) { self = .bool(value) }
-    init(integerLiteral value: Int) { self = .number(Double(value)) }
+    init(integerLiteral value: Int) {
+        self = Double(exactly: value).map(Self.number) ?? .wideInteger(Decimal(value))
+    }
     init(floatLiteral value: Double) { self = .number(value) }
     init(stringLiteral value: String) { self = .string(value) }
     init(arrayLiteral elements: JSONValue...) { self = .array(elements) }
@@ -209,20 +221,9 @@ final class Core: @unchecked Sendable {
 
     private struct NoParams: Encodable {}
 
-    private struct SettingsFrame {
+    private struct SettingsFrame: Decodable {
         var revision: UInt64
-        var values: [String: Any]
-
-        init(_ line: Data, key: String) throws {
-            let frame = try JSONSerialization.jsonObject(with: line) as? [String: Any]
-            guard let payload = frame?[key] as? [String: Any],
-                  let revision = payload["revision"] as? UInt64,
-                  let values = payload["values"] as? [String: Any] else {
-                throw DecodingError.dataCorrupted(.init(codingPath: [], debugDescription: "Invalid settings frame"))
-            }
-            self.revision = revision
-            self.values = values
-        }
+        var values: [String: JSONValue]
     }
 
     private struct Pending {
@@ -296,7 +297,7 @@ final class Core: @unchecked Sendable {
                 frame.values[key].map { (key, $0) }
             })
         }
-        return try Self.decoder.decode(type, from: JSONSerialization.data(withJSONObject: values))
+        return try Self.decoder.decode(type, from: JSONEncoder().encode(values))
     }
 
     /// Registers what runs when the socket closes under the shell: once per
@@ -599,7 +600,7 @@ final class Core: @unchecked Sendable {
     // The reader installs settings before it handles the next frame. In
     // particular, a command reply or error cannot race ahead of its delta.
     private func applySettingsSnapshot(_ line: Data) throws {
-        let frame = try SettingsFrame(line, key: "result")
+        let frame = try JSONDecoder().decode(Envelope<SettingsFrame>.self, from: line).result
         let observers = lock.withLock {
             settingsFrame = frame
             defer { receivedSettings = true }
@@ -609,7 +610,7 @@ final class Core: @unchecked Sendable {
     }
 
     private func applySettingsDelta(_ line: Data) {
-        guard let delta = try? SettingsFrame(line, key: "payload") else {
+        guard let delta = try? JSONDecoder().decode(EventFrame<SettingsFrame>.self, from: line).payload else {
             closeSettingsFeed()
             return
         }

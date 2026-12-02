@@ -17,6 +17,8 @@ struct WorkflowsView: View {
             catalogue
             runLog
         }
+        .onAppear { store.appeared() }
+        .onDisappear { store.disappeared() }
     }
 
     @ViewBuilder private var catalogue: some View {
