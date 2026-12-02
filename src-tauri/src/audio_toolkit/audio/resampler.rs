@@ -4,16 +4,11 @@ use std::time::Duration;
 
 const RESAMPLER_CHUNK_SIZE: usize = 1024;
 
-/// How many empty chunks `finish` may feed the resampler to release its delay
-/// line. One round covers 48 kHz; 44.1 kHz needs a second because its internal
-/// FFT input size (1323) exceeds the 1024-sample chunk, so the first round can
-/// come back empty. Eight is slack, not a tuning parameter.
-const MAX_DELAY_FLUSH_ROUNDS: usize = 8;
-
 pub struct FrameResampler {
     resampler: Option<FftFixedIn<f32>>,
     chunk_in: usize,
     in_buf: Vec<f32>,
+    out_buf: Vec<f32>,
     frame_samples: usize,
     pending: Vec<f32>,
     in_hz: usize,
@@ -43,6 +38,9 @@ impl FrameResampler {
         };
 
         Self {
+            out_buf: resampler
+                .as_ref()
+                .map_or_else(Vec::new, |r| vec![0.0; r.output_frames_max()]),
             resampler,
             chunk_in,
             in_buf: Vec::with_capacity(chunk_in),
@@ -57,7 +55,7 @@ impl FrameResampler {
 
     pub fn push(&mut self, mut src: &[f32], mut emit: impl FnMut(&[f32])) {
         if self.resampler.is_none() {
-            self.emit_frames(src, &mut emit);
+            Self::emit_frames(self.frame_samples, &mut self.pending, src, &mut emit);
             return;
         }
         self.in_count += src.len();
@@ -72,9 +70,18 @@ impl FrameResampler {
                 let Some(resampler) = self.resampler.as_mut() else {
                     unreachable!("resampler state cannot change during push");
                 };
-                if let Ok(out) = resampler.process(&[&self.in_buf[..]], None) {
-                    self.out_count += out[0].len();
-                    self.emit_frames(&out[0], &mut emit);
+                if let Ok((_, count)) = resampler.process_into_buffer(
+                    &[self.in_buf.as_slice()],
+                    &mut [self.out_buf.as_mut_slice()],
+                    None,
+                ) {
+                    self.out_count += count;
+                    Self::emit_frames(
+                        self.frame_samples,
+                        &mut self.pending,
+                        &self.out_buf[..count],
+                        &mut emit,
+                    );
                 }
                 self.in_buf.clear();
             }
@@ -99,17 +106,24 @@ impl FrameResampler {
     /// still inside it. Empty chunks release that audio; the expected output
     /// count trims the synthetic remainder that comes out with it.
     fn flush_resampler(&mut self, emit: &mut impl FnMut(&[f32])) {
-        // Owning the resampler for the flush keeps `emit_frames` callable; it
-        // goes back before returning, so the next session sees it unchanged.
-        let Some(mut resampler) = self.resampler.take() else {
+        let Some(resampler) = self.resampler.as_mut() else {
             return;
         };
 
         if !self.in_buf.is_empty() {
-            let processed = resampler.process_partial(Some(&[&self.in_buf[..]]), None);
-            if let Ok(out) = processed {
-                self.out_count += out[0].len();
-                self.emit_frames(&out[0], emit);
+            self.in_buf.resize(self.chunk_in, 0.0);
+            if let Ok((_, count)) = resampler.process_into_buffer(
+                &[self.in_buf.as_slice()],
+                &mut [self.out_buf.as_mut_slice()],
+                None,
+            ) {
+                self.out_count += count;
+                Self::emit_frames(
+                    self.frame_samples,
+                    &mut self.pending,
+                    &self.out_buf[..count],
+                    emit,
+                );
             }
             // Drop the consumed input: a full in_buf would satisfy the
             // next push()'s chunk check immediately, re-processing this
@@ -119,19 +133,26 @@ impl FrameResampler {
 
         if self.in_count > 0 {
             let expected = self.in_count * self.out_hz / self.in_hz + resampler.output_delay();
-            let mut rounds = 0;
-            while self.out_count < expected && rounds < MAX_DELAY_FLUSH_ROUNDS {
-                rounds += 1;
-                let Ok(out) = resampler.process_partial::<&[f32]>(None, None) else {
+            self.in_buf.resize(self.chunk_in, 0.0);
+            while self.out_count < expected {
+                let Ok((_, count)) = resampler.process_into_buffer(
+                    &[self.in_buf.as_slice()],
+                    &mut [self.out_buf.as_mut_slice()],
+                    None,
+                ) else {
                     break;
                 };
-                let take = (expected - self.out_count).min(out[0].len());
+                let take = (expected - self.out_count).min(count);
                 self.out_count += take;
-                self.emit_frames(&out[0][..take], emit);
+                Self::emit_frames(
+                    self.frame_samples,
+                    &mut self.pending,
+                    &self.out_buf[..take],
+                    emit,
+                );
             }
+            self.in_buf.clear();
         }
-
-        self.resampler = Some(resampler);
     }
 
     /// Clear all internal buffers so the next `push()` starts from a clean state.
@@ -148,16 +169,27 @@ impl FrameResampler {
         }
     }
 
-    fn emit_frames(&mut self, mut data: &[f32], emit: &mut impl FnMut(&[f32])) {
+    fn emit_frames(
+        frame_samples: usize,
+        pending: &mut Vec<f32>,
+        mut data: &[f32],
+        emit: &mut impl FnMut(&[f32]),
+    ) {
         while !data.is_empty() {
-            let space = self.frame_samples - self.pending.len();
+            if pending.is_empty() && data.len() >= frame_samples {
+                let (frame, remaining) = data.split_at(frame_samples);
+                emit(frame);
+                data = remaining;
+                continue;
+            }
+            let space = frame_samples - pending.len();
             let take = space.min(data.len());
-            self.pending.extend_from_slice(&data[..take]);
+            pending.extend_from_slice(&data[..take]);
             data = &data[take..];
 
-            if self.pending.len() == self.frame_samples {
-                emit(&self.pending);
-                self.pending.clear();
+            if pending.len() == frame_samples {
+                emit(pending);
+                pending.clear();
             }
         }
     }
