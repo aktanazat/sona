@@ -158,8 +158,8 @@ final class WorkImportStore {
     }
 
     func runImport() async {
-        guard hasOrigin, canImport else { return }
-        let reviewed = report?.totals.madeSentence
+        guard hasOrigin, canImport, let reviewed = report else { return }
+        let key = previewKey
         importing = true
         notice = nil
         error = nil
@@ -168,17 +168,18 @@ final class WorkImportStore {
             let done: WorkImportReport = try await core.request(
                 "work_import", params(UUID().uuidString.lowercased()))
             notice = "Imported \(done.totals.madeSentence.lowercased()) from \(done.name)."
-            files = []
-            live = false
-            report = nil
+            if key == previewKey {
+                files = []
+                live = false
+                report = nil
+            }
             await loadHistory()
         } catch {
+            guard key == previewKey else { return }
             self.error = error.localizedDescription
             reviewedKey = nil
             await preview()
-            if let reviewed, let updated = report?.totals.madeSentence, updated != reviewed {
-                notice = "Previous preview: \(reviewed). Updated preview: \(updated)."
-            }
+            if key == previewKey { notice = report?.difference(from: reviewed) }
         }
     }
 

@@ -278,7 +278,7 @@ async function checkImportReview(core: Core): Promise<void> {
     await apply(existing.planDigest);
     fail("A changed source was imported without review.");
   } catch (error) {
-    if (!String(error).includes("source changed")) throw error;
+    if (!String(error).includes("source changed: tasks or comments")) throw error;
   }
   const fresh = await preview();
   if (fresh.rows[0]?.title !== "Revised title") fail("The new import preview missed the source edit.");

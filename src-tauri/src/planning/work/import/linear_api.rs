@@ -90,7 +90,7 @@ async fn ask(
             "Linear could not be reached. Check the connection and try again.".to_owned()
         })?;
     let status = response.status();
-    let body: Value = response.json().await.map_err(|_| {
+    let mut body: Value = response.json().await.map_err(|_| {
         if status.is_success() {
             "Linear's answer could not be read.".to_owned()
         } else {
@@ -113,8 +113,8 @@ async fn ask(
     if !status.is_success() {
         return Err(refused(status));
     }
-    body.get("data")
-        .cloned()
+    body.get_mut("data")
+        .map(Value::take)
         .ok_or_else(|| "Linear's answer could not be read.".to_owned())
 }
 
@@ -132,26 +132,29 @@ async fn every(
     let mut nodes = Vec::new();
     let mut after = Value::Null;
     loop {
-        let data = ask(client, endpoint, key, &query, json!({ "after": after })).await?;
-        let page = data
-            .get(connection.key)
-            .ok_or_else(|| "Linear's answer could not be read.".to_owned())?;
-        if let Some(found) = page.get("nodes").and_then(Value::as_array) {
-            nodes.extend(found.iter().cloned());
+        let mut data = ask(client, endpoint, key, &query, json!({ "after": after })).await?;
+        let unreadable = || "Linear's answer could not be read.".to_owned();
+        let page = data.get_mut(connection.key).ok_or_else(unreadable)?;
+        nodes.append(
+            page.get_mut("nodes")
+                .and_then(Value::as_array_mut)
+                .ok_or_else(unreadable)?,
+        );
+        let info = page.get_mut("pageInfo").ok_or_else(unreadable)?;
+        match info.get("hasNextPage").and_then(Value::as_bool) {
+            Some(false) => return Ok(nodes),
+            Some(true) => {
+                let next = info
+                    .get_mut("endCursor")
+                    .map(Value::take)
+                    .ok_or_else(unreadable)?;
+                if next.as_str().is_none_or(str::is_empty) || next == after {
+                    return Err(unreadable());
+                }
+                after = next;
+            }
+            None => return Err(unreadable()),
         }
-        let info = page.get("pageInfo");
-        let more = info
-            .and_then(|info| info.get("hasNextPage"))
-            .and_then(Value::as_bool)
-            == Some(true);
-        let cursor = info
-            .and_then(|info| info.get("endCursor"))
-            .cloned()
-            .unwrap_or(Value::Null);
-        if !more || cursor.is_null() {
-            return Ok(nodes);
-        }
-        after = cursor;
     }
 }
 
@@ -169,7 +172,7 @@ pub(crate) async fn fetch(endpoint: &str, key: &str) -> Result<Batch, String> {
             "Linear could not be reached. Check the connection and try again.".to_owned()
         })?;
     let mut root = Map::new();
-    let viewer = ask(
+    let mut viewer = ask(
         &client,
         endpoint,
         key,
@@ -177,11 +180,17 @@ pub(crate) async fn fetch(endpoint: &str, key: &str) -> Result<Batch, String> {
         Value::Null,
     )
     .await?;
-    if let Some(viewer) = viewer.get("viewer") {
-        root.insert("viewer".to_owned(), viewer.clone());
+    if let Some(viewer) = viewer.get_mut("viewer") {
+        root.insert("viewer".to_owned(), viewer.take());
     }
-    for connection in &CONNECTIONS {
-        let nodes = every(&client, endpoint, key, connection).await?;
+    // Only independent connections overlap. Each connection follows its own cursor in order.
+    let pages = futures_util::future::try_join_all(
+        CONNECTIONS
+            .iter()
+            .map(|connection| every(&client, endpoint, key, connection)),
+    )
+    .await?;
+    for (connection, nodes) in CONNECTIONS.iter().zip(pages) {
         root.insert(connection.key.to_owned(), Value::Array(nodes));
     }
     Ok(super::linear::api(&root))
