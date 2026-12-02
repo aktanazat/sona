@@ -179,18 +179,12 @@ struct MeetingOpenWindowsCard: View {
     }
 }
 
-private struct OpenWindowsSettings: Decodable {
-    let meetingOpenWindowsEnabled: Bool?
-}
-
 private struct OpenWindowsSettingParams: Encodable {
     let enabled: Bool
 }
 
 struct MeetingOpenWindowsSettingsSection: View {
     @Environment(AppModel.self) private var model
-    @State private var enabled = true
-    @State private var loaded = false
     @State private var saving = false
     @State private var failure: String?
 
@@ -200,24 +194,14 @@ struct MeetingOpenWindowsSettingsSection: View {
                 ToggleRow(
                     title: "Note the windows open during a meeting",
                     detail: "Review offers them to attach as documents or links. The list stays on this Mac. What you don't attach is deleted after 7 days, or right away when this is off.",
-                    isOn: Binding(get: { enabled }, set: { value in Task { await set(value) } })
+                    isOn: Binding(
+                        get: { model.settings.settings.meetingOpenWindowsEnabled },
+                        set: { value in Task { await set(value) } })
                 )
-                .disabled(!loaded || saving)
+                .disabled(!model.settings.loaded || saving)
                 ShortcutCaptureRow(store: model.settings, id: "meeting_attach_window")
             }
             ErrorNote(failure)
-        }
-        .task { await load() }
-    }
-
-    private func load() async {
-        do {
-            let settings: OpenWindowsSettings = try await model.core.request("get_app_settings")
-            enabled = settings.meetingOpenWindowsEnabled ?? true
-            loaded = true
-            failure = nil
-        } catch {
-            failure = "This setting could not be read."
         }
     }
 
@@ -228,7 +212,6 @@ struct MeetingOpenWindowsSettingsSection: View {
         do {
             try await model.core.request(
                 "change_meeting_open_windows_enabled_setting", OpenWindowsSettingParams(enabled: value))
-            enabled = value
             failure = nil
         } catch {
             failure = "This setting could not be saved."

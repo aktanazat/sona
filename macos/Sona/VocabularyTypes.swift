@@ -7,12 +7,6 @@ import Foundation
 /// `src-tauri/src/settings.rs` and `src-tauri/src/snippets.rs`, with
 /// snake_case turned into camelCase by `Core.decoder`.
 
-/// `settings-changed` carries no useful payload, so the store answers it by
-/// re-reading `get_app_settings`.
-extension CoreEvent {
-    static let vocabularySettingsChanged = "settings-changed"
-}
-
 /// Which vocabulary list a command addresses. Every command on this surface
 /// addresses the global list; a mode's own list belongs to the mode editor.
 struct VocabularyScope: Encodable {
@@ -224,7 +218,13 @@ struct VocabularyRule: Identifiable, Equatable {
 }
 
 /// The settings switches and lists this surface reads.
-struct VocabularySettingsSnapshot: Decodable {
+struct VocabularySettingsSnapshot: SettingsProjection {
+    static let settingsKeys: Set<String> = [
+        "custom_words", "emoji_replacements", "emoji_replacements_enabled", "snippets_enabled",
+        "typed_snippets_enabled", "replacements_enabled", "spoken_edits_enabled", "meeting_vocabulary_enabled",
+        "spoken_send_enabled", "spoken_send_keyword",
+    ]
+
     let customWords: [VocabularyEntry]?
     let emojiReplacements: [EmojiReplacement]?
     let emojiReplacementsEnabled: Bool?
@@ -235,6 +235,17 @@ struct VocabularySettingsSnapshot: Decodable {
     let meetingVocabularyEnabled: Bool?
     let spokenSendEnabled: Bool?
     let spokenSendKeyword: String?
+}
+
+struct VocabularyLists: SettingsProjection {
+    static let settingsKeys: Set<String> = ["snippets", "replacements_rules"]
+    let snippets: [SnippetRecord]
+    let replacementsRules: [TextReplacementRule]
+}
+
+struct VocabularySamples: SettingsProjection {
+    static let settingsKeys: Set<String> = ["persona_samples"]
+    let personaSamples: [PersonaSample]
 }
 
 /// The keys the core matches by, so the editor can refuse exactly what the

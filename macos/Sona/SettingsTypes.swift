@@ -1,14 +1,5 @@
 import Foundation
 
-// MARK: - Events this slice listens to
-
-extension CoreEvent {
-    /// Any settings write, from anywhere: this window, the tray, an agent
-    /// proposal. The payload names one setting, but the shell re-reads the
-    /// whole record rather than trust one field of it.
-    static let settingsChanged = "settings-changed"
-}
-
 // MARK: - The settings record
 
 /// One shortcut as the settings file stores it. `ShortcutBinding` in the
@@ -320,7 +311,9 @@ struct SettingsModelCapability: Decodable {
 /// defaults to rather than failing the whole record: a settings file
 /// written by a newer build must still open here, and a row must never
 /// claim "off" for something that ships on.
-struct AppSettings: Decodable {
+struct AppSettings: SettingsProjection, Equatable {
+    static let settingsKeys = wireKeys(Key.self)
+
     var bindings: [String: BindingRecord] = [:]
     var pushToTalk = true
     var mouseDictationButton: MouseDictationButton = .off
@@ -372,8 +365,9 @@ struct AppSettings: Decodable {
     /// Written on the debug page, read here: it is what puts the fifteen
     /// second unload on the timeout menu.
     var debugMode = false
+    var meetingOpenWindowsEnabled = true
 
-    private enum Key: String, CodingKey {
+    private enum Key: String, CodingKey, CaseIterable {
         case bindings, pushToTalk, audioFeedback, audioFeedbackVolume, soundTheme
         case mouseDictationButton
         case quietSpeechEnabled
@@ -390,6 +384,7 @@ struct AppSettings: Decodable {
         case dictationProjectRoot
         case countWordsPerApp
         case commandAnswersInChat
+        case meetingOpenWindowsEnabled
     }
 
     init() {}
@@ -451,6 +446,7 @@ struct AppSettings: Decodable {
         hudPillPosition = choice(.hudPillPosition, hudPillPosition)
         hudPillHiddenUntilMs = try? box.decodeIfPresent(Int64.self, forKey: .hudPillHiddenUntilMs)
         debugMode = value(.debugMode, debugMode)
+        meetingOpenWindowsEnabled = value(.meetingOpenWindowsEnabled, meetingOpenWindowsEnabled)
     }
 
     /// The binding rows in a stable order: the ones the settings pages name

@@ -6,8 +6,6 @@ import Foundation
 
 /// The events this slice listens to, beyond the ones `CoreTypes` declares.
 extension CoreEvent {
-    /// Carries nothing useful: on it the store re-reads `get_app_settings`.
-    static let privacySettingsChanged = "settings-changed"
     static let privacyCloudSyncChanged = "cloud-sync:changed"
     static let upstreamImportProgressEvent = "upstream-import-progress-event"
     static let audioImportUpdateEvent = "audio-import-update-event"
@@ -113,10 +111,13 @@ struct ContextDiagnostics: Decodable {
 
 // MARK: - Settings this slice reads
 
-/// Only the fields Privacy shows. `get_app_settings` returns far more; a
-/// decoder that ignores the rest is what keeps this slice off every other
-/// screen's contract.
-struct PrivacySettings: Decodable {
+struct PrivacySettings: SettingsProjection {
+    static let cleanupKeys: Set<String> = ["post_process_provider_id", "post_process_providers", "modes", "post_process_secret_states"]
+    static let transcriptionKeys: Set<String> = ["cloud_stt_providers"]
+    static let settingsKeys = cleanupKeys.union(transcriptionKeys).union([
+        "context_policy_ceiling", "context_url_capture_enabled", "external_query_enabled", "external_mutations_enabled",
+    ])
+
     var contextPolicyCeiling: ContextPolicy?
     var contextUrlCaptureEnabled: Bool?
     var externalQueryEnabled: Bool?

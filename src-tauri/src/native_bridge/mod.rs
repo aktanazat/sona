@@ -17,11 +17,12 @@
 
 mod dispatch;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
 use std::net::Shutdown;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -35,6 +36,7 @@ use crate::actions::{DICTATION_DELIVERY_EVENT, DICTATION_INPUT_EVENT, DICTATION_
 use crate::managers::history::HISTORY_STORAGE_EVENT;
 use crate::managers::media_import::MediaImportManager;
 use crate::meeting::learning::WORD_LEARNED_EVENT;
+use crate::settings::SettingsDocument;
 use crate::slow_connection::SLOW_CONNECTION_EVENT;
 use crate::transcription_coordinator::DICTATION_MEETING_SUGGESTION_EVENT;
 use crate::tray::DICTATION_ACTIVITY_EVENT;
@@ -71,7 +73,7 @@ const NAMED_EVENTS: [&str; 34] = [
     "recording-error",
     "recording-ready",
     "secure-input-changed",
-    "settings-changed",
+    "profile-photo-changed",
     "show-main-window",
     "show-overlay",
     "theme-changed",
@@ -153,6 +155,7 @@ impl Args {
 /// events queue for its writer thread, which writes them in order, so frames
 /// never interleave and a client that reads slowly never holds up a sender.
 struct Connection {
+    settings_subscribed: AtomicBool,
     outbox: SyncSender<Frame>,
     socket: UnixStream,
 }
@@ -167,7 +170,11 @@ impl Connection {
                 log::debug!("Native shell connection stopped taking frames: {error}");
             }
         });
-        Ok(Self { outbox, socket })
+        Ok(Self {
+            outbox,
+            socket,
+            settings_subscribed: AtomicBool::new(false),
+        })
     }
 
     /// Queues `frame` and returns at once. A connection that has left
@@ -218,6 +225,84 @@ fn framed(head: &str, body: &str) -> Frame {
 
 type Registry = Arc<Mutex<Vec<Arc<Connection>>>>;
 
+/// The connection-local snapshot checkpoints and broadcast deltas share
+/// the settings-store lock with writes. This revision is not the persisted
+/// compare-and-swap revision: bookkeeping and external reloads can change
+/// the settings without advancing that number.
+pub(crate) struct SettingsFeed {
+    registry: Registry,
+    current: Mutex<Option<(u64, SettingsDocument)>>,
+}
+
+#[derive(Serialize)]
+struct SettingsVersion<T> {
+    revision: u64,
+    values: T,
+}
+
+impl SettingsFeed {
+    fn subscribe(&self, connection: &Connection, id: u64, document: SettingsDocument) {
+        let mut current = lock_recover(&self.current);
+        let (revision, document) = current.get_or_insert((0, document));
+        let result = encode_plain(SettingsVersion {
+            revision: *revision,
+            values: &*document,
+        });
+        match result {
+            Ok(result) => {
+                connection
+                    .settings_subscribed
+                    .store(connection.send(answer(id, &result)), Ordering::Relaxed);
+            }
+            Err(fault) => {
+                connection.send(failure(id, &fault));
+            }
+        }
+    }
+
+    pub(crate) fn publish(
+        &self,
+        read: impl FnOnce() -> Result<SettingsDocument, serde_json::Error>,
+    ) {
+        let mut current = lock_recover(&self.current);
+        let Some((revision, before)) = current.as_mut() else {
+            return;
+        };
+        let after = match read() {
+            Ok(after) => after,
+            Err(error) => {
+                log::warn!("Native settings could not be encoded: {error}");
+                return;
+            }
+        };
+        let values: BTreeMap<_, _> = after
+            .fields()
+            .iter()
+            .filter(|(key, value)| before.fields().get(*key) != Some(*value))
+            .collect();
+        if values.is_empty() {
+            return;
+        }
+        let next = *revision + 1;
+        let frame = match encode_plain(SettingsVersion {
+            revision: next,
+            values,
+        }) {
+            Ok(payload) => framed(r#"{"event":"settings-delta","payload":"#, &payload),
+            Err(error) => {
+                log::warn!("Native settings delta could not be encoded: {error:?}");
+                return;
+            }
+        };
+        *revision = next;
+        *before = after;
+        lock_recover(&self.registry).retain(|connection| {
+            !connection.settings_subscribed.load(Ordering::Relaxed)
+                || connection.send(Arc::clone(&frame))
+        });
+    }
+}
+
 /// Binds the socket and starts serving. Call it only once every manager the
 /// commands read is managed: the dispatch uses `state()`, not `try_state()`.
 pub fn start(app: &AppHandle, path: &Path) -> io::Result<()> {
@@ -230,6 +315,10 @@ pub fn start(app: &AppHandle, path: &Path) -> io::Result<()> {
     }
     let listener = UnixListener::bind(path)?;
     let registry: Registry = Arc::new(Mutex::new(Vec::new()));
+    app.manage(SettingsFeed {
+        registry: Arc::clone(&registry),
+        current: Mutex::new(None),
+    });
 
     for name in dispatch::TYPED_EVENTS.into_iter().chain(NAMED_EVENTS) {
         let registry = Arc::clone(&registry);
@@ -461,6 +550,15 @@ fn serve(app: AppHandle, connection: Arc<Connection>, stream: UnixStream, regist
                 continue;
             }
         };
+        if request.method == "get_settings_snapshot" {
+            let feed = app.state::<SettingsFeed>();
+            if let Err(error) = crate::settings::with_settings_snapshot(&app, |settings| {
+                feed.subscribe(&connection, request.id, settings);
+            }) {
+                connection.send(failure(request.id, &Fault::Bridge(error.to_string())));
+            }
+            continue;
+        }
         let app = app.clone();
         let connection = Arc::clone(&connection);
         tauri::async_runtime::spawn(async move {
@@ -587,6 +685,113 @@ mod tests {
     use std::os::unix::net::UnixStream;
     use std::sync::{mpsc, Arc};
     use std::time::Duration;
+
+    #[test]
+    fn native_settings_readers_receive_only_canonical_changes_in_order() {
+        use super::{BufReader, Mutex, SettingsFeed};
+        use crate::settings::{
+            reload_after_external_write, try_update_settings, update_settings,
+            with_settings_snapshot, SETTINGS_STORE_PATH,
+        };
+        use tauri::Manager;
+
+        let profile = tempfile::tempdir().expect("a temporary profile");
+        let path = profile.path().join(SETTINGS_STORE_PATH);
+        std::fs::write(
+            &path,
+            br#"{"settings":{"post_process_api_keys":{"openai":"fixture-secret"}}}"#,
+        )
+        .expect("seed a settings file that still has a legacy credential");
+        let mut context = tauri::test::mock_context(tauri::test::noop_assets());
+        context.config_mut().identifier = profile.path().to_string_lossy().into_owned();
+        let app = tauri::test::mock_builder()
+            .plugin(tauri_plugin_store::Builder::default().build())
+            .build(context)
+            .expect("the settings store");
+        let handle = app.handle();
+        app.manage(SettingsFeed {
+            registry: Registry::default(),
+            current: Mutex::new(None),
+        });
+        let feed = app.state::<SettingsFeed>();
+        let subscribe = |id| {
+            let (core, client) = UnixStream::pair().expect("a native connection");
+            client
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .expect("a read deadline");
+            let connection = Arc::new(Connection::open(&core).expect("a framed connection"));
+            super::lock_recover(&feed.registry).push(Arc::clone(&connection));
+            with_settings_snapshot(handle, |settings| feed.subscribe(&connection, id, settings))
+                .expect("the initial settings snapshot");
+            BufReader::new(client)
+        };
+        let frame = |client: &mut BufReader<UnixStream>| {
+            let mut line = String::new();
+            client.read_line(&mut line).expect("the next native frame");
+            serde_json::from_str::<serde_json::Value>(&line).expect("a JSON object")
+        };
+
+        let mut first = subscribe(1);
+        let mut second = subscribe(2);
+        let initial = frame(&mut first);
+        assert_eq!(frame(&mut second)["result"], initial["result"]);
+        assert_ne!(initial["result"]["values"]["audio_feedback_volume"], 0.25);
+        assert!(initial["result"]["values"]
+            .get("post_process_api_keys")
+            .is_none());
+
+        update_settings(handle, |settings| settings.audio_feedback_volume = 0.25)
+            .expect("save the slider");
+        let delta = frame(&mut first);
+        assert_eq!(delta, frame(&mut second));
+        assert_eq!(
+            delta,
+            serde_json::json!({
+                "event": "settings-delta",
+                "payload": { "revision": 1, "values": {
+                    "audio_feedback_volume": 0.25,
+                    "settings_revision": initial["result"]["values"]["settings_revision"].as_u64().unwrap() + 1,
+                }},
+            }),
+        );
+        let mut late = subscribe(3);
+        let current = frame(&mut late);
+        assert_eq!(current["result"]["revision"], delta["payload"]["revision"]);
+        assert_eq!(current["result"]["values"]["audio_feedback_volume"], 0.25);
+
+        let mut external: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).expect("settings are on disk"))
+                .expect("the saved settings are readable");
+        external["settings"]["history_limit"] = serde_json::json!(42);
+        let staged = path.with_extension("new");
+        std::fs::write(&staged, serde_json::to_vec(&external).unwrap()).unwrap();
+        std::fs::rename(&staged, &path).expect("an external writer replaces the file");
+        reload_after_external_write(handle).expect("reload the external write");
+        let external_delta = frame(&mut first);
+        assert_eq!(external_delta, frame(&mut second));
+        assert_eq!(
+            external_delta["payload"],
+            serde_json::json!({ "revision": 2, "values": { "history_limit": 42 } }),
+        );
+
+        let refused = try_update_settings(handle, |settings| {
+            settings.audio_feedback_volume = 0.75;
+            Err::<(), String>("refused".into())
+        });
+        assert_eq!(refused, Err("refused".to_owned()));
+
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).expect("block the save without blocking the store in memory");
+        update_settings(handle, |settings| settings.audio_feedback_volume = 0.5)
+            .expect_err("the mutation cannot reach disk");
+        let memory_delta = frame(&mut first);
+        assert_eq!(memory_delta, frame(&mut second));
+        assert_eq!(memory_delta["payload"]["revision"], 3);
+        assert_eq!(
+            memory_delta["payload"]["values"]["audio_feedback_volume"],
+            0.5
+        );
+    }
 
     #[test]
     fn a_client_that_stops_reading_is_closed_instead_of_stalling_the_sender() {

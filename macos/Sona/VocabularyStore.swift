@@ -82,16 +82,25 @@ final class VocabularyStore {
 
     init(core: Core) {
         self.core = core
-        core.observe(CoreEvent.vocabularySettingsChanged) { [weak self] _ in
-            self?.settingsChanged()
+        core.observeSettings(VocabularySettingsSnapshot.self) { [weak self] _ in
+            guard let self, settingsLoaded else { return }
+            loadSettings()
+        }
+        core.observeSettings(VocabularyLists.self) { [weak self] _ in
+            guard let self, listsLoaded else { return }
+            loadLists()
+        }
+        core.observeSettings(VocabularySamples.self) { [weak self] _ in
+            guard let self, !samplesLoading else { return }
+            refreshSamples()
         }
     }
 
     /// Called once by the integrator after the core is up.
-    func start() async {
-        await loadSettings()
-        await loadLists()
-        await loadSamples()
+    func start() {
+        loadSettings()
+        loadLists()
+        loadSamples()
     }
 
     /// Read on every visit: the list follows the meetings, not this page.
@@ -456,7 +465,7 @@ final class VocabularyStore {
                 return
             }
             try await core.request("update_spoken_send_keyword", ["keyword": word])
-            try await fetchSettings()
+            try fetchSettings()
             onSaved()
         })
     }
@@ -621,7 +630,7 @@ final class VocabularyStore {
     // MARK: Writing samples
 
     func reloadSamples() {
-        Task { await loadSamples() }
+        loadSamples()
     }
 
     /// A blank row is kept local until it has text: the core drops blank
@@ -676,70 +685,59 @@ final class VocabularyStore {
 
     // MARK: Loading
 
-    private func fetchSettings() async throws {
-        let settings: VocabularySettingsSnapshot = try await core.request("get_app_settings")
+    private func fetchSettings() throws {
+        let settings: VocabularySettingsSnapshot = try core.settings()
         apply(settings)
     }
 
-    private func loadSettings() async {
+    private func loadSettings() {
         do {
-            try await fetchSettings()
+            try fetchSettings()
             error = nil
             retry = nil
         } catch {
             self.error = error.localizedDescription
             retry = { [weak self] in
-                Task { await self?.loadSettings() }
+                self?.loadSettings()
             }
         }
         settingsLoaded = true
         loading = !(settingsLoaded && listsLoaded)
     }
 
-    private func loadLists() async {
+    private func loadLists() {
         do {
-            let savedEntries: [VocabularyEntry] = try await core.request(
-                "list_vocabulary_entries",
-                VocabularyScopeRequest(scope: .global)
-            )
-            let savedSnippets: [SnippetRecord] = try await core.request("list_snippets")
-            let savedRewrites: [TextReplacementRule] = try await core.request("get_text_replacements")
-            (entries, syncedEntries, pendingEntries) = VocabularyDraft.resolveRefresh(
-                current: entries,
-                synced: syncedEntries,
-                incoming: savedEntries
-            )
-            snippets = savedSnippets
-            snippetDrafts = snippetDrafts.filter { id, _ in savedSnippets.contains { $0.id == id } }
+            let saved: VocabularyLists = try core.settings()
+            snippets = saved.snippets
+            snippetDrafts = snippetDrafts.filter { id, _ in saved.snippets.contains { $0.id == id } }
             (rewrites, syncedRewrites, pendingRewrites) = VocabularyDraft.resolveRefresh(
                 current: rewrites,
                 synced: syncedRewrites,
-                incoming: savedRewrites
+                incoming: saved.replacementsRules
             )
             error = nil
             retry = nil
         } catch {
             self.error = error.localizedDescription
             retry = { [weak self] in
-                Task { await self?.loadLists() }
+                self?.loadLists()
             }
         }
         listsLoaded = true
         loading = !(settingsLoaded && listsLoaded)
     }
 
-    private func loadSamples() async {
-        samplesLoading = true
-        await refreshSamples()
+    private func loadSamples() {
+        refreshSamples()
         samplesLoading = false
     }
 
     /// A sample being typed is kept: the saved list replaces the editor's
     /// only while the editor still matches what was last saved; mid-edit,
     /// every untouched sample follows the saved list.
-    private func refreshSamples() async {
+    private func refreshSamples() {
         do {
-            let saved: [PersonaSample] = try await core.request("get_persona_samples")
+            let saved = try core.settings(VocabularySamples.self).personaSamples
             samples = samples == syncedSamples
                 ? saved
                 : VocabularyDraft.merge(
@@ -779,17 +777,6 @@ final class VocabularyStore {
         typedSnippetsEnabled = settings.typedSnippetsEnabled ?? false
         replacementsEnabled = settings.replacementsEnabled ?? true
         meetingWordsEnabled = settings.meetingVocabularyEnabled ?? true
-    }
-
-    /// `settings-changed` carries no useful payload, and the CLI writes
-    /// snippets, rewrites and samples behind this page, so every list is read
-    /// again. A refresh never moves a row while one is being edited.
-    private func settingsChanged() {
-        Task {
-            await loadSettings()
-            await loadLists()
-            await refreshSamples()
-        }
     }
 
     // MARK: Writes
@@ -879,9 +866,6 @@ final class VocabularyStore {
             } catch {
                 throw VocabularyWriteFailure(reason: "\(failure) \(error.localizedDescription)")
             }
-            // The switch lives in the settings file, so the switch's new
-            // value is read back rather than assumed.
-            try await fetchSettings()
         }, retry: retry)
     }
 

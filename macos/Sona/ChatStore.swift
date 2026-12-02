@@ -93,8 +93,8 @@ final class ChatStore {
                 Task { await self.read() }
             }
         }
-        core.observe(CoreEvent.chatSettingsChanged) { [weak self] _ in
-            Task { await self?.readSettings() }
+        core.observeSettings(ChatSettings.self) { [weak self] _ in
+            self?.readSettings()
         }
         core.observe(CoreEvent.chatVoice) { [weak self] line in
             guard let self, self.voice != nil else { return }
@@ -105,7 +105,7 @@ final class ChatStore {
 
     func start() async {
         guard !isPlanning, !Task.isCancelled else { return }
-        await readSettings()
+        readSettings()
         guard !isPlanning, !Task.isCancelled else { return }
         await read()
         guard !isPlanning, !Task.isCancelled else { return }
@@ -260,10 +260,10 @@ final class ChatStore {
         }
     }
 
-    private func readSettings() async {
+    private func readSettings() {
         do {
             let pairing = modelPairing
-            settings = try await core.request("get_app_settings")
+            settings = try core.settings()
             if pairing != modelPairing {
                 modelCatalog = nil
                 modelError = nil
@@ -316,7 +316,6 @@ final class ChatStore {
             defer { savingModel = false }
             do {
                 try await core.request("agent_panel_select_model", ["selection": selection])
-                await readSettings()
             } catch {
                 modelError = "Couldn't save that model choice. Try again."
             }
@@ -811,7 +810,6 @@ final class ChatStore {
             do {
                 try await core.request(
                     "change_meeting_remote_intelligence_enabled_setting", ["enabled": true])
-                await readSettings()
             } catch {
                 report(error)
             }
@@ -1007,13 +1005,13 @@ final class AgentPairingStore {
 
     init(core: Core) {
         self.core = core
-        core.observe(CoreEvent.chatSettingsChanged) { [weak self] _ in
-            Task { await self?.readSettings() }
+        core.observeSettings(ChatSettings.relayKeys.union(["agent_panel_last_successful_connection_at"])) { [weak self] _ in
+            self?.readSettings()
         }
     }
 
     func start() async {
-        await readSettings()
+        readSettings()
         await readIdentity()
     }
 
@@ -1053,7 +1051,6 @@ final class AgentPairingStore {
             defer { busy = false }
             do {
                 try await core.request("change_agent_panel_enabled_setting", ["enabled": enabled])
-                await readSettings()
                 await readIdentity()
             } catch {
                 report(error)
@@ -1118,9 +1115,9 @@ final class AgentPairingStore {
 
     // MARK: - Plumbing
 
-    private func readSettings() async {
+    private func readSettings() {
         do {
-            hold(try await core.request("get_app_settings"))
+            hold(try core.settings())
         } catch {
             report(error)
         }
@@ -1171,10 +1168,6 @@ final class AgentPairingStore {
         defer { busy = false }
         do {
             let receipt = try await work()
-            /* The receipt carries the committed pairing, but the saved
-             * settings are what every other screen reads, so they are what
-             * the fields are re-seeded from. */
-            await readSettings()
             return receipt
         } catch {
             report(error)

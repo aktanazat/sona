@@ -5,8 +5,6 @@ import Observation
 extension CoreEvent {
     /// The whole snapshot, every time anything about a mode changes.
     static let modesChanged = "modes-changed-event"
-    /// Carries nothing usable; the answer is to ask for the settings again.
-    static let modesSettingsChanged = "settings-changed"
 }
 
 /// Every mode, the one in force, and the editor's unsaved draft.
@@ -69,7 +67,7 @@ extension CoreEvent {
             guard let snapshot: ModesSnapshot = try? Core.payload(line) else { return }
             self?.adopt(snapshot)
         }
-        core.observe(CoreEvent.modesSettingsChanged) { [weak self] _ in
+        core.observeSettings(ModeAppSettings.self) { [weak self] _ in
             self?.refreshSettings()
         }
         core.observe(CoreEvent.modelsUpdated) { [weak self] _ in
@@ -96,10 +94,9 @@ extension CoreEvent {
     private func load() async {
         do {
             async let snapshot: ModesSnapshot = core.request("get_modes")
-            async let settings: ModeAppSettings = core.request("get_app_settings")
             async let models: [ModelInfo] = core.request("get_available_models")
             adopt(try await snapshot)
-            self.settings = try await settings
+            self.settings = try core.settings()
             self.models = try await models
             error = nil
         } catch {
@@ -121,11 +118,7 @@ extension CoreEvent {
     }
 
     private func refreshSettings() {
-        Task {
-            if let next: ModeAppSettings = try? await core.request("get_app_settings") {
-                settings = next
-            }
-        }
+        if let next = try? core.settings(ModeAppSettings.self) { settings = next }
     }
 
     private func refreshModels() {

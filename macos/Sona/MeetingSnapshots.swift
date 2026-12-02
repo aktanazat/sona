@@ -47,7 +47,9 @@ private struct SnapshotSettingParams: Encodable {
     let enabled: Bool
 }
 
-private struct SnapshotSettings: Decodable {
+private struct SnapshotSettings: SettingsProjection {
+    static let settingsKeys: Set<String> = ["meeting_screen_snapshots_enabled", "meeting_screen_text_enabled"]
+
     let meetingScreenSnapshotsEnabled: Bool?
     let meetingScreenTextEnabled: Bool?
 }
@@ -131,9 +133,9 @@ private final class MeetingSnapshotStore {
             else { return }
             Task { await self.reload(sessionId) }
         }
-        core.observe("settings-changed") { [weak self] _ in
+        core.observeSettings(SnapshotSettings.self) { [weak self] _ in
             guard let self, self.settingsLoaded else { return }
-            Task { await self.loadSettings() }
+            self.loadSettings()
         }
         core.observe("meeting:removed") { [weak self] data in
             guard let self,
@@ -227,9 +229,9 @@ private final class MeetingSnapshotStore {
         } catch { errors[sessionId] = snapshotError(error) }
     }
 
-    func loadSettings() async {
+    func loadSettings() {
         do {
-            let settings: SnapshotSettings = try await core.request("get_app_settings")
+            let settings: SnapshotSettings = try core.settings()
             enabled = settings.meetingScreenSnapshotsEnabled ?? false
             textEnabled = settings.meetingScreenTextEnabled ?? true
             if !textEnabled { marks = marks.mapValues { _ in [] } }
@@ -516,13 +518,13 @@ struct MeetingSnapshotSettingsSection: View {
             }
             ErrorNote(store.settingsError)
             if store.settingsError != nil {
-                Button("Try again") { Task { await store.loadSettings() } }.buttonStyle(.quiet)
+                Button("Try again") { store.loadSettings() }.buttonStyle(.quiet)
             }
             if store.enabled {
                 Button("Open Screen Recording settings", action: openSnapshotPermissionSettings).buttonStyle(.quiet)
             }
         }
-        .task { await store.loadSettings() }
+        .task { store.loadSettings() }
     }
 }
 

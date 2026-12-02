@@ -6,13 +6,9 @@ import ServiceManagement
 
 /// Everything the settings pages read and write.
 ///
-/// The core owns the settings file; this holds the last copy it handed over
-/// and nothing else. A row writes through its own command and the record is
-/// read back, so what a control shows is what the core stored — not what the
-/// click meant. `settings-changed` fires for every write from anywhere (this
-/// window, the tray, an agent proposal). A few writes name their setting for
-/// the webview's own listeners; here every payload means one thing, a re-read
-/// is due, and it is never skipped.
+/// A projection of the shell's shared settings snapshot. A row may preview
+/// an edit locally; the core's committed value (or unchanged value after a
+/// refusal) settles the control.
 @MainActor
 @Observable
 final class SettingsStore {
@@ -63,6 +59,7 @@ final class SettingsStore {
     private(set) var loginItem: LoginItemState = .matching
 
     @ObservationIgnored let core: Core
+    @ObservationIgnored private var confirmedSettings = AppSettings()
     /// The shortcut recorder's ear, while one is recording. Registered once
     /// in `init` and pointed at whichever row is capturing.
     @ObservationIgnored var onHandyKeys: ((HandyKeysEvent) -> Void)?
@@ -74,10 +71,13 @@ final class SettingsStore {
 
     init(core: Core) {
         self.core = core
-        core.observe(CoreEvent.settingsChanged) { [weak self] line in
+        core.observeSettings(AppSettings.self) { [weak self] keys in
             guard let self else { return }
-            let change: SettingsChangeNotice? = try? Core.payload(line)
-            Task { await self.reload(after: change?.setting) }
+            refresh()
+            if keys.contains("autostart_enabled") { reconcileLoginItem() }
+            if !keys.isDisjoint(with: ["selected_microphone", "clamshell_microphone", "microphone_preferences"]) {
+                Task { await self.refreshChannels() }
+            }
         }
         core.observe(CoreEvent.handyKeys) { [weak self] line in
             guard let self, let event: HandyKeysEvent = try? Core.payload(line) else { return }
@@ -114,19 +114,13 @@ final class SettingsStore {
         }
     }
 
-    /// The payload of `settings-changed`: which setting was written.
-    private struct SettingsChangeNotice: Decodable {
-        let setting: String?
-    }
-
     // MARK: - Reading
 
     /// The first load. Everything a settings page needs that is not in the
     /// settings record itself is read once here, and re-read when the thing
     /// it describes changes.
     func start() async {
-        await refresh()
-        loaded = true
+        refresh()
         reconcileLoginItem()
         await ask { self.defaults = try await self.core.request("get_default_settings") }
         await refreshMicrophones()
@@ -137,22 +131,18 @@ final class SettingsStore {
         await ask { self.laptop = try await self.core.request("is_laptop") }
     }
 
-    func refresh() async {
-        await ask { self.settings = try await self.core.request("get_app_settings") }
-    }
-
-    /// A write landed somewhere. Re-read the record, and when a microphone was
-    /// reset, the enumeration that write invalidates.
-    private func reload(after setting: String?) async {
-        let selected = settings.selectedMicrophone
-        let preferences = settings.microphonePreferences
-        await refresh()
-        if setting == "selected_microphone" {
-            await refreshMicrophones()
+    func refresh() {
+        do {
+            confirmedSettings = try core.settings()
+            loaded = true
+            if errorIsFromRead { error = nil }
+        } catch {
+            if self.error == nil || errorIsFromRead {
+                self.error = error.localizedDescription
+                errorIsFromRead = true
+            }
         }
-        if selected != settings.selectedMicrophone || preferences != settings.microphonePreferences {
-            await refreshChannels()
-        }
+        if settings != confirmedSettings { settings = confirmedSettings }
     }
 
     func refreshMicrophones() async {
@@ -294,7 +284,7 @@ final class SettingsStore {
     ) async {
         settings[keyPath: field] = value
         await send(method, params, key: key)
-        await refresh()
+        refresh()
     }
 
     /// A command with nothing in the settings record to show first.
@@ -341,7 +331,6 @@ final class SettingsStore {
 
     func setMouseDictationButton(_ button: MouseDictationButton) async {
         await send("change_mouse_dictation_button", ["button": .string(button.rawValue)], key: "mouse_dictation_button")
-        await refresh()
     }
 
     func setQuietSpeechEnabled(_ enabled: Bool) async {
@@ -403,8 +392,6 @@ final class SettingsStore {
     private func changeMicrophone(_ change: [String: JSONValue]) async {
         guard !isBusy("microphone_configuration") else { return }
         await send("change_microphone", ["change": .object(change)], key: "microphone_configuration")
-        await refresh()
-        await refreshChannels()
     }
 
     func selectMicrophone(_ choice: MicrophoneChoice) async {
@@ -509,7 +496,6 @@ final class SettingsStore {
             \.autostartEnabled, enabled, "change_autostart_setting",
             ["enabled": .bool(enabled)], key: "autostart_enabled"
         )
-        if error == nil { reconcileLoginItem() }
     }
 
     // MARK: - Login item
@@ -648,14 +634,11 @@ final class SettingsStore {
     /// it comes back; the record carries it to every row that shows it.
     func hideHudPillForAnHour() async {
         await send("hide_hud_pill_for_an_hour", key: "hud_pill_hidden_until_ms")
-        await refresh()
     }
 
     /// Ends a one-hour hide early.
     func showHudPillNow() async {
-        settings.hudPillHiddenUntilMs = nil
         await send("show_hud_pill_now", key: "hud_pill_hidden_until_ms")
-        await refresh()
     }
 
     func setPlaybackWhileRecording(_ behavior: PlaybackWhileRecording) async {
@@ -708,7 +691,6 @@ final class SettingsStore {
             self.error = error.localizedDescription
         }
         busy.remove(key)
-        await refresh()
     }
 
     /// The device is written first: `gpu` with no device is normalized back
@@ -754,13 +736,11 @@ final class SettingsStore {
             refuse("Couldn't set the shortcut: \(error.localizedDescription)")
         }
         busy.remove(key)
-        await refresh()
         return stored
     }
 
     func resetBinding(_ id: String) async {
         await send("reset_binding", ["id": .string(id)], key: "binding_\(id)")
-        await refresh()
     }
 
     /// Arm the core's own key listener. The message it returns is the reason

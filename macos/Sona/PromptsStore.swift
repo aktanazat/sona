@@ -48,17 +48,15 @@ final class PromptsStore {
 
     init(core: Core) {
         self.core = core
-        core.observe(CoreEvent.promptSettingsChanged) { [weak self] _ in
-            Task { await self?.loadDictation() }
-        }
+        core.observeSettings(PromptAppSettings.self) { [weak self] _ in self?.loadDictation() }
     }
 
     /// The first load: both libraries and the records to run against.
     func start() async {
         async let library: Void = refresh()
-        async let postProcessing: Void = loadDictation()
+        loadDictation()
         async let targets: Void = loadTargets()
-        _ = await (library, postProcessing, targets)
+        _ = await (library, targets)
     }
 
     // MARK: - Saved prompts
@@ -254,14 +252,10 @@ final class PromptsStore {
 
     // MARK: - Post-processing prompts
 
-    /// Reads the post-processing library out of the core's settings. The
-    /// commands that write it answer with nothing, so this is how a write is
-    /// confirmed — and it is what `settings-changed` re-runs.
-    func loadDictation() async {
-        dictationLoading = true
+    func loadDictation() {
         defer { dictationLoading = false }
         do {
-            let settings: PromptAppSettings = try await core.request("get_app_settings")
+            let settings: PromptAppSettings = try core.settings()
             dictation = settings.postProcessPrompts ?? []
             selectedDictationId = settings.postProcessSelectedPromptId
             activeMode = settings.modes?.first { $0.id == settings.activeModeId }
@@ -292,7 +286,6 @@ final class PromptsStore {
                 try await core.request(
                     "add_post_process_prompt", ["name": name, "prompt": body])
             }
-            await loadDictation()
             return true
         } catch {
             draftError = promptErrorSentence(error)
@@ -309,7 +302,6 @@ final class PromptsStore {
         defer { saving = false }
         do {
             try await core.request("delete_post_process_prompt", ["id": entry.id])
-            await loadDictation()
             return true
         } catch {
             self.error = promptErrorSentence(error)
@@ -327,7 +319,6 @@ final class PromptsStore {
         do {
             let snapshot: ModesSnapshot = try await core.request(
                 "set_post_process_selected_prompt", ["id": entry.id])
-            await loadDictation()
             let mode = snapshot.modes.first { $0.id == snapshot.activeModeId }
             useNote = mode.map { "\($0.name) now uses \(entry.name)." }
         } catch {

@@ -127,10 +127,15 @@ enum Sheet: Identifiable, Hashable {
     var id: Self { self }
 }
 
-/// `hud_pill_state`: the mode the idle pill records under. Whether it shows
-/// and where come from the settings record, which the pill already follows.
-struct HudPillState: Decodable {
-    let modeName: String?
+private struct PillModeSettings: SettingsProjection {
+    struct Choice: Decodable {
+        let id: String
+        let name: String
+    }
+
+    static let settingsKeys: Set<String> = ["active_mode_id", "modes"]
+    let activeModeId: String
+    let modes: [Choice]
 }
 
 /// `recording-error`: the failure lane. `errorType` names it; nothing else in
@@ -563,7 +568,7 @@ final class AppModel {
             CoreEvent.verificationStarted, CoreEvent.verificationCompleted,
             CoreEvent.extractionStarted, CoreEvent.extractionCompleted, CoreEvent.extractionFailed,
             CoreEvent.modelDeleted, CoreEvent.recordingError, CoreEvent.pasteError, CoreEvent.rewriteSkipped,
-            CoreEvent.transcriptionError, CoreEvent.settingsChanged, CoreEvent.modesChanged,
+            CoreEvent.transcriptionError,
             CoreEvent.meetingNavigationRequested, CoreEvent.dictationDurationWarning,
             CoreEvent.dictationCancelWarning,
             CoreEvent.commandAnswered, CoreEvent.showMainWindow, CoreEvent.dictationDelivery,
@@ -571,6 +576,14 @@ final class AppModel {
             CoreEvent.wordLearned, CoreEvent.noteDictationFailed,
         ] {
             core.observe(name) { [weak self] line in self?.handle(name, line) }
+        }
+        core.observeSettings(PillModeSettings.self) { [weak self] _ in self?.loadPill() }
+        core.observeSettings(["meeting_prep"]) { [weak self] _ in
+            guard let self, prep.preferences != nil else { return }
+            Task { await self.prep.loadPreferences() }
+        }
+        core.observe("profile-photo-changed") { [weak self] _ in
+            Task { await self?.profilePhoto.load() }
         }
         observeReminders()
         library.recovered = { [weak self] ids in self?.announceRecovered(ids) }
@@ -1267,7 +1280,7 @@ final class AppModel {
             return
         }
         ready = true
-        Task { await showWhatsNew() }
+        showWhatsNew()
         pill.onClick = { [weak self] in self?.toggleCapture() }
         pill.onDock = { [weak self] edge in
             guard let self else { return }
@@ -1312,7 +1325,7 @@ final class AppModel {
         }
         Task { await self.loadModels() }
         Task { await library.coreStarted() }
-        call { try await self.loadPill() }
+        loadPill()
         windowStoresDue = true
         loadWindowStoresIfShown()
     }
@@ -1325,7 +1338,7 @@ final class AppModel {
         Task { await overview.start() }
         Task { await evening.start() }
         Task { await meetings.start() }
-        Task { await vocabulary.start() }
+        vocabulary.start()
         Task { await prompts.start() }
         Task { await workflows.start() }
         Task { await shared.start() }
@@ -1369,8 +1382,8 @@ final class AppModel {
         quietReviewScheduler.setPaused(false)
     }
 
-    private func showWhatsNew() async {
-        await debug.whatsNew.start()
+    private func showWhatsNew() {
+        debug.whatsNew.start()
         if debug.whatsNew.shouldShowOnLaunch, sheet == nil {
             sheet = .whatsNew
         }
@@ -1416,18 +1429,14 @@ final class AppModel {
         modelsLoaded = true
     }
 
-    /// What the idle pill shows and what its menu offers: the active mode's
-    /// name, and every mode by name for the right-click menu. `get_modes` is
-    /// a settings read, so the menu costs no keychain prompt at launch.
-    private func loadPill() async throws {
-        let state: HudPillState = try await core.request("hud_pill_state")
-        pillMode = state.modeName
-        let snapshot: ModesSnapshot = try await core.request("get_modes")
-        pillModes = snapshot.modes.map { PillMode(id: $0.id, name: $0.name, active: $0.id == snapshot.activeModeId) }
+    private func loadPill() {
+        guard let settings = try? core.settings(PillModeSettings.self) else { return }
+        let selected = settings.modes.first { $0.id == settings.activeModeId } ?? settings.modes.first
+        pillMode = selected?.name
+        pillModes = settings.modes.map { PillMode(id: $0.id, name: $0.name, active: $0.id == selected?.id) }
     }
 
-    /// The pill's menu chose a mode. The core answers with `modes-changed`,
-    /// which reads the pill again; a refusal lands in `coreError`.
+    /// The pill's menu chose a mode. A refusal lands in `coreError`.
     func choosePillMode(_ id: String) {
         call { try await self.core.request("set_active_mode", ["modeId": id]) }
     }
@@ -1663,12 +1672,6 @@ final class AppModel {
                 Task { await loadModels() }
             case CoreEvent.modelsUpdated:
                 Task { await loadModels() }
-            case CoreEvent.settingsChanged, CoreEvent.modesChanged:
-                call { try await self.loadPill() }
-                Task {
-                    await profilePhoto.load()
-                    if prep.preferences != nil { await prep.loadPreferences() }
-                }
             case CoreEvent.dictationDurationWarning:
                 let event: DictationDurationWarningEvent = try Core.payload(line)
                 pillWarningSeconds = event.remainingSeconds

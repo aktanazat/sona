@@ -8,9 +8,6 @@ extension CoreEvent {
     /// The bridge's own heartbeat: `{"status": AgentBridgeStatus}`. The core
     /// sends it whenever the runtime, a session, a request or the queue moved.
     static let agentBridgeUpdate = "agent-bridge-update-event"
-    /// Carries nothing useful, so the store re-reads `get_app_settings` and
-    /// keeps the bridge policy subset.
-    static let agentBridgeSettingsChanged = "settings-changed"
 }
 
 enum AgentBridgeAgent: String, Decodable, CaseIterable, Hashable, Sendable {
@@ -324,8 +321,13 @@ enum WorkAutonomy: String, Codable, CaseIterable, Hashable, Sendable {
     }
 }
 
-/// The fields of `get_app_settings` this slice reads.
-struct AgentBridgeAppSettings: Decodable, Sendable {
+struct AgentBridgeAppSettings: SettingsProjection, Sendable {
+    static let settingsKeys: Set<String> = [
+        "agent_bridge", "work_agent_changes", "work_sona_changes", "work_close_parents",
+        "work_close_subtasks", "work_start_parent", "work_digest_enabled", "work_digest_day",
+        "work_auto_close_stale_days", "work_auto_archive_days", "work_triage_auto_apply",
+    ]
+
     let agentBridge: AgentBridgeSettings?
     let workAgentChanges: WorkAutonomy?
     let workSonaChanges: WorkAutonomy?

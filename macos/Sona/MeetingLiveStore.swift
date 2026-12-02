@@ -150,10 +150,13 @@ private extension Int64 {
     var seconds: TimeInterval { TimeInterval(self) / 1_000_000_000 }
 }
 
-/// The fields of the app settings this slice reads. `settings-changed`
-/// carries no useful payload, so the store re-reads `get_app_settings` and
-/// decodes only these.
-struct MeetingStartAppSettings: Decodable {
+/// The settings the next meeting preview shows.
+struct MeetingStartAppSettings: SettingsProjection {
+    static let settingsKeys: Set<String> = [
+        "meeting_notes_template", "meeting_notes_custom_template_id",
+        "meeting_disclosure_enabled", "meeting_disclosure_message",
+    ]
+
     /// The template the preview card names for a series. Absent means the app
     /// default, which the card reads as "App default".
     let meetingNotesTemplate: MeetingNotesTemplate?
@@ -410,13 +413,11 @@ final class MeetingLiveStore {
                   payload.destination == .preflight, let sessionId = payload.sessionId else { return }
             Task { await self.openGate(sessionId) }
         }
-        // The choice reads the server switch, the pairing and the engine here,
-        // all of which a settings write can move.
-        core.observe(CoreEvent.meetingLiveSettingsChanged) { [weak self] _ in
-            Task {
-                await self?.loadSettings()
-                await self?.loadEngine()
-            }
+        core.observeSettings(MeetingStartAppSettings.self) { [weak self] _ in self?.loadSettings() }
+        core.observeSettings(ChatSettings.relayKeys.union([
+            "meeting_local_engine", "meeting_remote_intelligence_enabled",
+        ])) { [weak self] _ in
+            Task { await self?.loadEngine() }
         }
         core.observe(CoreEvent.sonaCaptureRequested) { [weak self] _ in
             self?.captureRequested = true
@@ -435,7 +436,7 @@ final class MeetingLiveStore {
     /// left unfinished, whether anything here can write notes, and the panel's
     /// own recording if one is running.
     func start() async {
-        await loadSettings()
+        loadSettings()
         await loadDetection()
         await loadSuggestions()
         await loadRecovery()
@@ -445,9 +446,9 @@ final class MeetingLiveStore {
 
     // MARK: - Reading the core
 
-    private func loadSettings() async {
+    private func loadSettings() {
         do {
-            settings = try await core.request("get_app_settings")
+            settings = try core.settings()
         } catch {
             // The preview card's Notes row is the only reader; without the
             // settings it names the app default, which is what absent means.
