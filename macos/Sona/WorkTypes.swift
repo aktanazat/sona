@@ -45,8 +45,9 @@ enum WorkPatchValue<T: Equatable & Sendable>: Equatable, Sendable {
     case set(T)
     case clear
 }
+extension WorkPatchValue: Hashable where T: Hashable {}
 
-struct WorkPatch: Equatable {
+struct WorkPatch: Hashable {
     var title: String?
     var details: WorkPatchValue<String>?
     var status: WorkStatus?

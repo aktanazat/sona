@@ -608,17 +608,22 @@ enum TaskListing {
             }
             return groups
         case .label:
-            let used = Set(rows.flatMap(\.labelIds))
+            var byLabel: [String: [WorkItemRow]] = [:]
+            var bare: [WorkItemRow] = []
+            for row in rows {
+                if row.labelIds.isEmpty { bare.append(row) }
+                for id in row.labelIds { byLabel[id, default: []].append(row) }
+            }
+            let used = Set(byLabel.keys)
             let ids = showEmpty ? used.union(labels.keys) : used
             var groups = ids
                 .map { id in (id: id, name: labels[id]?.name ?? "Label") }
                 .sorted(by: byName)
                 .map { id, name in
                     TaskGroup(id: "label:\(id)", title: name, mark: .label(labels[id]?.hue),
-                              rows: rows.filter { $0.labelIds.contains(id) }, patch: WorkPatch(labelIds: [id]),
+                              rows: byLabel[id] ?? [], patch: WorkPatch(labelIds: [id]),
                               addsLabel: id)
                 }
-            let bare = rows.filter(\.labelIds.isEmpty)
             if !bare.isEmpty || showEmpty {
                 groups.append(TaskGroup(id: "label:none", title: "No labels", mark: .label(nil), rows: bare,
                                         patch: WorkPatch(labelIds: [])))

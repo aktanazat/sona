@@ -754,11 +754,21 @@ private struct TaskBoardBody: View {
         let laneGroups = TaskListing.grouped(
             rows, display: byLane, now: now, projects: work.projects, people: work.people, cycles: work.cycles,
             labels: model.workLabels, milestones: model.milestones)
-        return laneGroups.map { lane in
-            let inLane = Set(lane.rows.map(\.id))
-            let columns = groups.map { column in
+        var membership: [String: [Int]] = [:]
+        for (index, lane) in laneGroups.enumerated() {
+            for row in lane.rows { membership[row.id, default: []].append(index) }
+        }
+        let buckets = groups.map { column in
+            var bucket: [Int: [WorkItemRow]] = [:]
+            for row in column.rows {
+                for index in membership[row.id] ?? [] { bucket[index, default: []].append(row) }
+            }
+            return bucket
+        }
+        return laneGroups.enumerated().map { index, lane in
+            let columns = groups.enumerated().map { position, column in
                 TaskGroup(id: "\(lane.id)|\(column.id)", title: column.title, mark: column.mark,
-                          rows: column.rows.filter { inLane.contains($0.id) },
+                          rows: buckets[position][index] ?? [],
                           patch: Self.both(column.patch, lane.patch), addsLabel: column.addsLabel ?? lane.addsLabel)
             }
             return Lane(id: lane.id, lane: lane, columns: columns)

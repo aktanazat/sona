@@ -9,7 +9,23 @@ import Observation
 @MainActor
 @Observable
 final class WorkStore {
-    private(set) var items: [WorkItemRow]?
+    private(set) var items: [WorkItemRow]? {
+        didSet { childrenIndex = nil }
+    }
+    @ObservationIgnored private var childrenIndex: [String: [WorkItemRow]]?
+
+    func visibleChildren(of parent: String) -> [WorkItemRow] {
+        let rows = items
+        if childrenIndex == nil {
+            var groups: [String: [WorkItemRow]] = [:]
+            for row in rows ?? [] where row.archivedAtMs == nil {
+                if let id = row.parentId { groups[id, default: []].append(row) }
+            }
+            for key in groups.keys { groups[key]?.sort { $0.number < $1.number } }
+            childrenIndex = groups
+        }
+        return childrenIndex?[parent] ?? []
+    }
     private(set) var labels: [WorkLabel] = []
     private(set) var projects: [WorkProjectChoice] = []
     private(set) var people: [WorkPersonChoice] = []
@@ -1959,12 +1975,17 @@ final class WorkStore {
     /// The patch that puts back every field `patch` sets, one per distinct
     /// set of old values.
     private static func reversal(of patch: WorkPatch, on rows: [WorkItemRow]) -> [(ids: [String], patch: WorkPatch)] {
+        if rows.count == 1, let row = rows.first {
+            return [([row.id], inverse(of: patch, on: row))]
+        }
+        var indices: [WorkPatch: Int] = [:]
         var groups: [(ids: [String], patch: WorkPatch)] = []
         for row in rows {
             let inverse = inverse(of: patch, on: row)
-            if let index = groups.firstIndex(where: { $0.patch == inverse }) {
+            if let index = indices[inverse] {
                 groups[index].ids.append(row.id)
             } else {
+                indices[inverse] = groups.count
                 groups.append((ids: [row.id], patch: inverse))
             }
         }

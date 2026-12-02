@@ -1071,9 +1071,18 @@ final class ProjectsStore {
             core.observe(event) { [weak self] line in
                 guard let self else { return }
                 self.invalidateSuggestions()
-                if event != "planning-changed-event" { self.sourcesRevision += 1 }
-                let changed = event == "planning-changed-event"
-                    ? (try? Core.payload(line) as PlanningChange)?.projectId : nil
+                if event != "planning-changed-event" {
+                    self.sourcesRevision += 1
+                    Task {
+                        if let id = self.selectedProjectId { await self.loadDetail(id) }
+                        if event != CoreEvent.scratchpadChanged, let range = self.calendarRange {
+                            await self.loadCalendar(range)
+                        }
+                        if self.reviewingLinks { await self.loadSuggestions() }
+                    }
+                    return
+                }
+                let changed = (try? Core.payload(line) as PlanningChange)?.projectId
                 Task {
                     await self.refresh()
                     if let changed, !changed.isEmpty { await self.loadDetails([changed]) }
