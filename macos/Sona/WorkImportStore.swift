@@ -16,7 +16,7 @@ final class WorkImportStore {
             guard source != oldValue else { return }
             files = []
             live = false
-            report = nil
+            refreshSource()
             previewError = nil
         }
     }
@@ -26,6 +26,9 @@ final class WorkImportStore {
     private(set) var live = false
 
     private(set) var report: WorkImportReport?
+    private var snapshotId = UUID()
+    private var reviewedKey: PreviewKey?
+    var canImport: Bool { reviewedKey == previewKey && report?.planDigest != nil && !previewing && !importing }
     private(set) var previewing = false
     private(set) var previewError: String?
 
@@ -56,7 +59,7 @@ final class WorkImportStore {
 
     /// Everything the preview depends on; a change runs it again.
     var previewKey: PreviewKey {
-        PreviewKey(source: source, files: files, live: live, options: options)
+        PreviewKey(source: source, files: files, live: live, options: options, snapshotId: snapshotId)
     }
 
     struct PreviewKey: Hashable {
@@ -64,6 +67,7 @@ final class WorkImportStore {
         let files: [URL]
         let live: Bool
         let options: WorkImportOptions
+        let snapshotId: UUID
     }
 
     // MARK: - Where the work comes from
@@ -83,12 +87,14 @@ final class WorkImportStore {
     func add(_ urls: [URL]) {
         let fresh = urls.filter { !files.contains($0) }
         guard !fresh.isEmpty else { return }
+        refreshSource()
         files += fresh
         live = false
         notice = nil
     }
 
     func readLinearWorkspace() {
+        refreshSource()
         files = []
         live = true
         notice = nil
@@ -97,8 +103,17 @@ final class WorkImportStore {
     func clearOrigin() {
         files = []
         live = false
-        report = nil
+        refreshSource()
         previewError = nil
+    }
+
+    func refreshSource() {
+        let previous = snapshotId
+        snapshotId = UUID()
+        reviewedKey = nil
+        report = nil
+        previewing = false
+        Task { try? await core.request("work_import_release", ["snapshotId": previous.uuidString]) }
     }
 
     func saveTemplate() async {
@@ -125,11 +140,12 @@ final class WorkImportStore {
         }
         let key = previewKey
         previewing = true
-        defer { previewing = false }
+        defer { if key == previewKey { previewing = false } }
         do {
             let result: WorkImportReport = try await core.request("work_import_preview", params(nil))
             guard key == previewKey else { return }
             report = result
+            reviewedKey = key
             previewError = nil
             if !result.numbersKeepable, options.keepNumbers {
                 options.keepNumbers = false
@@ -142,7 +158,8 @@ final class WorkImportStore {
     }
 
     func runImport() async {
-        guard hasOrigin, !importing else { return }
+        guard hasOrigin, canImport else { return }
+        let reviewed = report?.totals.madeSentence
         importing = true
         notice = nil
         error = nil
@@ -157,6 +174,11 @@ final class WorkImportStore {
             await loadHistory()
         } catch {
             self.error = error.localizedDescription
+            reviewedKey = nil
+            await preview()
+            if let reviewed, let updated = report?.totals.madeSentence, updated != reviewed {
+                notice = "Previous preview: \(reviewed). Updated preview: \(updated)."
+            }
         }
     }
 
@@ -166,6 +188,8 @@ final class WorkImportStore {
             paths: files.map(\.path),
             live: live,
             options: options,
+            snapshotId: snapshotId.uuidString,
+            planDigest: operationId == nil ? nil : report?.planDigest,
             operationId: operationId)
     }
 
@@ -223,6 +247,7 @@ final class WorkImportStore {
         defer { keyBusy = false }
         do {
             linearKey = try await core.request("work_import_linear_key_set", TokenParams(token: token))
+            if live { refreshSource() }
             return true
         } catch {
             keyError = error.localizedDescription
@@ -249,6 +274,8 @@ private struct ImportParams: Encodable {
     let paths: [String]
     let live: Bool
     let options: WorkImportOptions
+    let snapshotId: String
+    let planDigest: String?
     let operationId: String?
 }
 

@@ -252,6 +252,43 @@ class Core {
   }
 }
 
+async function checkImportReview(core: Core): Promise<void> {
+  const file = join(PROFILE, "review.csv");
+  const params = {
+    source: "csv", paths: [file], live: false, snapshotId: crypto.randomUUID(),
+    options: {
+      copy: { labels: true, projects: true, milestones: true, cycles: true, initiatives: true, comments: true, documents: true, views: true },
+      include: { active: true, stale: true, completed: true }, updateExisting: false, keepNumbers: false, label: null, me: [],
+    },
+  };
+  const preview = () => core.call("work_import_preview", params) as Promise<{
+    planDigest: string; readAtMs: number; rows: { title: string }[]; totals: unknown;
+  }>;
+  const apply = (digest: string) => core.call("work_import", {
+    ...params, planDigest: digest, operationId: crypto.randomUUID(),
+  });
+  writeFileSync(file, "ID,Title\n1,First title\n");
+  const first = await preview();
+  writeFileSync(file, "ID,Title\n1,Revised title\n");
+  params.options.include.completed = false;
+  const existing = await preview();
+  if (first.readAtMs !== existing.readAtMs || existing.rows[0]?.title !== "First title")
+    fail("Changing an import option replaced the reviewed source.");
+  try {
+    await apply(existing.planDigest);
+    fail("A changed source was imported without review.");
+  } catch (error) {
+    if (!String(error).includes("source changed")) throw error;
+  }
+  const fresh = await preview();
+  if (fresh.rows[0]?.title !== "Revised title") fail("The new import preview missed the source edit.");
+  const done = await apply(fresh.planDigest) as { totals: unknown; id: string };
+  if (!done.id || JSON.stringify(fresh.totals) !== JSON.stringify(done.totals))
+    fail("The import did not match the reviewed plan.");
+  await core.call("work_import_release", { snapshotId: params.snapshotId });
+  step("import snapshot reused on option changes; edited source refused; reviewed result committed");
+}
+
 async function driveCore(): Promise<void> {
   const core = await Core.launch();
   try {
@@ -303,6 +340,16 @@ async function main(): Promise<void> {
   checkMeetings("off");
   await driveCore();
   checkMeetings("on");
+  checkNothingLeft();
+  freshProfile();
+  const reviewCore = await Core.launch();
+  try {
+    await checkImportReview(reviewCore);
+    await reviewCore.shutdown();
+  } finally {
+    if (reviewCore.child.exitCode === null && reviewCore.child.signalCode === null)
+      reviewCore.child.kill("SIGKILL");
+  }
   checkNothingLeft();
   step("PASS");
 }
