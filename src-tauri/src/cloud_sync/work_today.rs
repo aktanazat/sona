@@ -31,7 +31,7 @@ use std::{
     fs, io,
     os::unix::fs::PermissionsExt,
     path::Path,
-    sync::Arc,
+    sync::{atomic::Ordering, Arc},
 };
 use tauri::{AppHandle, Manager};
 use uuid::Uuid;
@@ -639,6 +639,7 @@ impl CloudSyncRuntime {
                     at_utc_ms: utc_now_ms(),
                 });
                 write_handled(&directory, &state)?;
+                self.work_action_revision.fetch_add(1, Ordering::Relaxed);
             }
         }
         super::acknowledge_remote_revision(&access.store, object_id, revision_id, sequence)
@@ -658,8 +659,79 @@ impl CloudSyncRuntime {
         if state.handled.len() == before {
             return Ok(());
         }
-        write_handled(&directory, &state)
+        write_handled(&directory, &state)?;
+        self.work_action_revision.fetch_add(1, Ordering::Relaxed);
+        Ok(())
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Inputs {
+    history: i64,
+    kept_local: Option<i64>,
+    actions: u64,
+}
+
+pub(super) struct Checkpoint {
+    inputs: Inputs,
+    checked_at_ms: i64,
+    tomorrow_ms: i64,
+    next_snooze_ms: Option<i64>,
+}
+
+impl Checkpoint {
+    fn covers(&self, inputs: Inputs, now_ms: i64, tomorrow_ms: i64) -> bool {
+        self.inputs == inputs
+            && inputs.kept_local.is_some()
+            && now_ms >= self.checked_at_ms
+            && tomorrow_ms == self.tomorrow_ms
+            && self.next_snooze_ms.is_none_or(|until| now_ms < until)
+    }
+}
+
+fn next_snooze(conn: &Connection, now_ms: i64) -> rusqlite::Result<Option<i64>> {
+    // Read notices can still affect grouping, and an unshown task can enter
+    // the first page once it wakes. Neither deadline requires hydrating rows.
+    conn.query_row(
+        "SELECT min(until) FROM (
+            SELECT min(snoozed_until_ms) AS until FROM planning_tasks
+              WHERE archived_at_ms IS NULL AND trashed_at_ms IS NULL AND snoozed_until_ms > ?1
+            UNION ALL
+            SELECT min(snoozed_until_ms) FROM planning_notifications
+              WHERE archived_at_ms IS NULL AND snoozed_until_ms > ?1
+        )",
+        [now_ms],
+        |row| row.get(0),
+    )
+}
+
+struct DraftRows {
+    rows: TodayRows,
+    observed: Option<Checkpoint>,
+}
+
+fn rows_if_needed(
+    settled: Option<&Checkpoint>,
+    inputs: Inputs,
+    now: i64,
+    privacy: impl FnOnce() -> Option<KeptLocal>,
+    hydrate: impl FnOnce(Option<&KeptLocal>) -> Result<(TodayRows, Option<i64>), CloudRuntimeError>,
+) -> Result<Option<DraftRows>, CloudRuntimeError> {
+    let (_, tomorrow_ms) = items::today_bounds(now).map_err(|_| CloudRuntimeError::Storage)?;
+    if settled.is_some_and(|prior| prior.covers(inputs, now, tomorrow_ms)) {
+        return Ok(None);
+    }
+    let kept = privacy();
+    let (rows, next_snooze_ms) = hydrate(kept.as_ref())?;
+    // A failed privacy read still hides meeting-sourced work. Do not settle
+    // that fallback: retry the fence even if its revision is stable.
+    let observed = kept.as_ref().and(inputs.kept_local).map(|_| Checkpoint {
+        inputs,
+        checked_at_ms: now,
+        tomorrow_ms,
+        next_snooze_ms,
+    });
+    Ok(Some(DraftRows { rows, observed }))
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -724,6 +796,7 @@ fn persist(directory: &Path, state: &TodayState) -> Result<(), CloudRuntimeError
 pub(super) async fn sync(
     runtime: &CloudSyncRuntime,
     access: &CloudAccess,
+    checkpoint: &mut Option<Checkpoint>,
 ) -> Result<(), CloudRuntimeError> {
     let directory = phone_sync_directory(&runtime.app).map_err(|_| CloudRuntimeError::File)?;
     ensure_directory(&directory)?;
@@ -740,15 +813,39 @@ pub(super) async fn sync(
             ..TodayState::default()
         };
     }
-    if state.pending.is_none() {
+    let settled = checkpoint.take();
+    let observed = if state.pending.is_none() {
         let history = runtime
             .app
             .try_state::<Arc<HistoryManager>>()
             .ok_or(CloudRuntimeError::SetupRequired)?;
         let now = utc_now_ms();
-        let kept = KeptLocal::read(&access.store).ok();
-        let rows = crate::planning::history(&history, |conn| today_rows(conn, kept.as_ref(), now))
-            .map_err(|_| CloudRuntimeError::Storage)?;
+        let prior = settled
+            .as_ref()
+            .filter(|_| state.completed_digest.is_some());
+        let inputs = Inputs {
+            kept_local: access.store.phone_kept_local_revision().ok(),
+            history: history
+                .with_connection(|conn| Ok(HistoryManager::phone_work_today_revision_in(conn)?))
+                .map_err(|_| CloudRuntimeError::Storage)?,
+            actions: runtime.work_action_revision.load(Ordering::Relaxed),
+        };
+        let Some(DraftRows { rows, observed }) = rows_if_needed(
+            prior,
+            inputs,
+            now,
+            || KeptLocal::read(&access.store).ok(),
+            |kept| {
+                crate::planning::history(&history, |conn| {
+                    Ok((today_rows(conn, kept, now)?, next_snooze(conn, now)?))
+                })
+                .map_err(|_| CloudRuntimeError::Storage)
+            },
+        )?
+        else {
+            *checkpoint = settled;
+            return Ok(());
+        };
         let handled =
             read_handled(&directory, &access.state.vault_id, &access.state.device_id)?.handled;
         let mut today = WorkToday {
@@ -763,6 +860,7 @@ pub(super) async fn sync(
             serde_json::to_vec(&today).map_err(|_| CloudRuntimeError::IntegrityFailure)?,
         );
         if state.completed_digest.as_deref() == Some(&sha256_base64url(&plaintext)) {
+            *checkpoint = observed;
             return Ok(());
         }
         // Compared at the previous timestamp, so an unchanged day is not a new revision.
@@ -773,7 +871,10 @@ pub(super) async fn sync(
         let digest = sha256_base64url(&plaintext);
         state.pending = Some(stage(access, &plaintext, digest, now)?);
         persist(&directory, &state)?;
-    }
+        observed
+    } else {
+        None
+    };
     let pending = state
         .pending
         .as_mut()
@@ -790,7 +891,9 @@ pub(super) async fn sync(
     state.completed_digest = Some(pending.digest.clone());
     state.completed_produced_at_utc_ms = Some(pending.produced_at_utc_ms);
     state.pending = None;
-    persist(&directory, &state)
+    persist(&directory, &state)?;
+    *checkpoint = observed;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -860,6 +963,125 @@ mod tests {
 
     fn titles(tasks: &[TodayTask]) -> Vec<&str> {
         tasks.iter().map(|task| task.title.as_str()).collect()
+    }
+
+    fn history_fixture() -> Connection {
+        let mut conn = Connection::open_in_memory().expect("a scratch history database");
+        rusqlite_migration::Migrations::new(crate::managers::history::MIGRATIONS.to_vec())
+            .to_latest(&mut conn)
+            .expect("the history schema");
+        conn
+    }
+
+    fn fixture_rows(
+        conn: &Connection,
+        meetings: &super::super::MeetingStore,
+        settled: Option<&Checkpoint>,
+        now: i64,
+    ) -> Option<DraftRows> {
+        rows_if_needed(
+            settled,
+            Inputs {
+                history: HistoryManager::phone_work_today_revision_in(conn).expect("work source"),
+                kept_local: Some(
+                    meetings
+                        .phone_kept_local_revision()
+                        .expect("privacy source"),
+                ),
+                actions: 0,
+            },
+            now,
+            || KeptLocal::read(meetings).ok(),
+            |kept| {
+                Ok((
+                    today_rows(conn, kept, now).unwrap(),
+                    next_snooze(conn, now).unwrap(),
+                ))
+            },
+        )
+        .expect("the background rows")
+    }
+
+    #[test]
+    fn the_paired_work_scan_leaves_idle_rows_unread_until_local_midnight() {
+        let conn = history_fixture();
+        let (_directory, meetings) = crate::meeting::store::workflow_core_tests::store();
+        let (_, midnight) = items::today_bounds(AT).unwrap();
+        task(
+            &conn,
+            "Send tomorrow",
+            WorkStatus::NotStarted,
+            &WorkOwner::Myself,
+            Some(midnight),
+            None,
+        );
+        let initial = fixture_rows(&conn, &meetings, None, midnight - 2).unwrap();
+        assert!(initial.rows.due.is_empty());
+        conn.execute(
+            "INSERT INTO transcription_history (file_name, timestamp, title, transcription_text)
+             VALUES ('scratch.wav', 0, 'Synthetic', 'not a planner edit')",
+            [],
+        )
+        .unwrap();
+
+        // Refuse task hydration during the idle scan. The actual metadata lookup
+        // is still allowed and a regression re-entering the projection fails here.
+        use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
+        conn.authorizer(Some(|context: AuthContext<'_>| match context.action {
+            AuthAction::Read {
+                table_name: "planning_tasks",
+                ..
+            } => Authorization::Deny,
+            _ => Authorization::Allow,
+        }));
+        assert!(fixture_rows(&conn, &meetings, initial.observed.as_ref(), midnight - 1).is_none());
+        conn.authorizer(None::<fn(AuthContext<'_>) -> Authorization>);
+
+        let next = fixture_rows(&conn, &meetings, initial.observed.as_ref(), midnight).unwrap();
+        assert_eq!(titles(&next.rows.due), ["Send tomorrow"]);
+    }
+
+    #[test]
+    fn the_paired_work_scan_wakes_a_task_and_a_notice_at_their_own_snoozes() {
+        let conn = history_fixture();
+        let (_directory, meetings) = crate::meeting::store::workflow_core_tests::store();
+        let (midnight, _) = items::today_bounds(AT).unwrap();
+        let now = midnight + 1_000;
+        let id = task(
+            &conn,
+            "Collect receipts",
+            WorkStatus::Triage,
+            &WorkOwner::Myself,
+            None,
+            None,
+        );
+        conn.execute(
+            "UPDATE planning_tasks SET snoozed_until_ms = ?1 WHERE id = ?2",
+            rusqlite::params![now + 1, id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO planning_notifications (id, task_id, kind, actor, from_value, to_value,
+                created_at_ms, snoozed_until_ms)
+             VALUES ('unblocked', ?1, 'unblocked', 'sona', 'Review itinerary', 'done', ?2, ?3)",
+            rusqlite::params![id, now, now + 2],
+        )
+        .unwrap();
+
+        let snoozed = fixture_rows(&conn, &meetings, None, now).unwrap();
+        assert!(snoozed.rows.triage.is_empty());
+        assert!(snoozed.rows.inbox.is_empty());
+        let task_awake =
+            fixture_rows(&conn, &meetings, snoozed.observed.as_ref(), now + 1).unwrap();
+        assert_eq!(titles(&task_awake.rows.triage), ["Collect receipts"]);
+        assert!(task_awake.rows.inbox.is_empty());
+        let both_awake =
+            fixture_rows(&conn, &meetings, task_awake.observed.as_ref(), now + 2).unwrap();
+        assert_eq!(both_awake.rows.inbox[0].title, "Collect receipts");
+        let corrected_clock =
+            fixture_rows(&conn, &meetings, both_awake.observed.as_ref(), now).unwrap();
+        assert!(corrected_clock.rows.triage.is_empty());
+        assert!(corrected_clock.rows.inbox.is_empty());
     }
 
     #[test]
@@ -987,8 +1209,7 @@ mod tests {
     #[test]
     fn a_changed_decision_reaches_the_phone_only_from_a_meeting_that_may_leave() {
         use crate::meeting::store::workflow_core_tests::{meeting, store};
-        let conn = Connection::open_in_memory().expect("an in-memory history database");
-        schema::apply_all(&conn).expect("the planner schema");
+        let conn = history_fixture();
         let (_directory, meetings) = store();
         let launch = meeting(&meetings, "Launch sync", AT);
         inbox::decisions_changed(&conn, &launch.uuid().to_string(), "Launch sync", 1, AT)
@@ -1022,6 +1243,8 @@ mod tests {
                 },
             )
             .expect("the calendar facts");
+        let published = fixture_rows(&conn, &meetings, None, AT).unwrap();
+        assert_eq!(published.rows.inbox.len(), 1);
         meetings
             .set_series_remote_opt_out(
                 &crate::meeting::series_types::MeetingSeriesRemoteOptOutSetRequest {
@@ -1033,7 +1256,8 @@ mod tests {
                 AT,
             )
             .expect("keep the series here");
-        assert!(shown(Some(&kept())).is_empty());
+        let revoked = fixture_rows(&conn, &meetings, published.observed.as_ref(), AT).unwrap();
+        assert!(revoked.rows.inbox.is_empty());
     }
 
     #[test]

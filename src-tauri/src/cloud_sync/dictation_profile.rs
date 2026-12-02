@@ -1,4 +1,6 @@
 use super::*;
+use crate::modes::{CleanupLevel, PromptPreset, Tone};
+use std::borrow::Cow;
 use std::os::unix::fs::PermissionsExt;
 use tauri::Manager;
 use zeroize::Zeroizing;
@@ -17,9 +19,130 @@ struct Style<'a> {
 struct Profile<'a> {
     version: u32,
     vocabulary: &'a [settings::VocabularyEntry],
-    replacements: Vec<&'a settings::ReplacementRule>,
-    snippets: Vec<&'a crate::snippets::Snippet>,
+    replacements: &'a [settings::ReplacementRule],
+    snippets: &'a [crate::snippets::Snippet],
     styles: Vec<Style<'a>>,
+}
+
+#[derive(PartialEq, Eq)]
+struct StyleSource<'a> {
+    id: Cow<'a, str>,
+    name: Cow<'a, str>,
+    remote: Option<RemoteStyle<'a>>,
+}
+
+#[derive(PartialEq, Eq)]
+struct RemoteStyle<'a> {
+    tone: Tone,
+    preset: PromptPreset,
+    custom_prompt: Option<Cow<'a, str>>,
+    literal_punctuation: bool,
+    cleanup_level: Option<CleanupLevel>,
+}
+
+impl StyleSource<'_> {
+    fn into_owned(self) -> StyleSource<'static> {
+        StyleSource {
+            id: Cow::Owned(self.id.into_owned()),
+            name: Cow::Owned(self.name.into_owned()),
+            remote: self.remote.map(|source| RemoteStyle {
+                tone: source.tone,
+                preset: source.preset,
+                custom_prompt: source
+                    .custom_prompt
+                    .map(|text| Cow::Owned(text.into_owned())),
+                literal_punctuation: source.literal_punctuation,
+                cleanup_level: source.cleanup_level,
+            }),
+        }
+    }
+
+    fn render(&self, samples: &[settings::PersonaSample]) -> Style<'_> {
+        Style {
+            id: &self.id,
+            name: &self.name,
+            prompt: match &self.remote {
+                None => crate::local_cleanup::SYSTEM_PROMPT.to_owned(),
+                Some(source) => crate::prompt_renderer::writing_style(
+                    source.tone,
+                    source.preset,
+                    source.custom_prompt.as_deref(),
+                    samples,
+                    source.literal_punctuation,
+                    source.cleanup_level,
+                ),
+            },
+        }
+    }
+}
+
+pub(super) struct Inputs {
+    vocabulary: Vec<settings::VocabularyEntry>,
+    replacements: Vec<settings::ReplacementRule>,
+    snippets: Vec<crate::snippets::Snippet>,
+    styles: Vec<StyleSource<'static>>,
+    samples: Vec<settings::PersonaSample>,
+}
+
+impl Inputs {
+    /// Compare only the settings that enter the profile. A stable pass
+    /// neither copies the settings nor renders writing prompts.
+    fn changed(settings: &settings::AppSettings, settled: Option<&Self>) -> Option<Self> {
+        let styles = settings.modes.iter().filter_map(|mode| {
+            if !mode.llm.enabled || mode.llm.cleanup_level == Some(CleanupLevel::None) {
+                return None;
+            }
+            let provider = mode
+                .llm
+                .provider_id
+                .as_deref()
+                .unwrap_or(&settings.post_process_provider_id);
+            Some(StyleSource {
+                id: Cow::Borrowed(&mode.id),
+                name: Cow::Borrowed(&mode.name),
+                remote: (provider != settings::LOCAL_CLEANUP_PROVIDER_ID).then(|| RemoteStyle {
+                    tone: mode.tone,
+                    preset: mode.prompt.preset,
+                    custom_prompt: mode.prompt.custom_prompt.as_deref().map(Cow::Borrowed),
+                    literal_punctuation: mode.asr.literal_punctuation,
+                    cleanup_level: mode.llm.cleanup_level,
+                }),
+            })
+        });
+        let replacements = settings
+            .replacements_rules
+            .iter()
+            .filter(|rule| settings.replacements_enabled && rule.enabled && rule.is_usable());
+        let snippets = settings
+            .snippets
+            .iter()
+            .filter(|snippet| settings.snippets_enabled && snippet.enabled && snippet.is_usable());
+        let samples = if styles.clone().any(|style| style.remote.is_some()) {
+            settings.persona_samples.as_slice()
+        } else {
+            &[]
+        };
+        if settled.is_some_and(|prior| {
+            let mut old_styles = prior.styles.iter();
+            prior.vocabulary == settings.custom_words
+                && prior.samples == samples
+                && replacements.clone().eq(&prior.replacements)
+                && snippets.clone().eq(&prior.snippets)
+                && styles
+                    .clone()
+                    .all(|style| old_styles.next().is_some_and(|old| style == *old))
+                && old_styles.next().is_none()
+        }) {
+            return None;
+        }
+        Some(Self {
+            vocabulary: settings.custom_words.clone(),
+            replacements: replacements.cloned().collect(),
+            snippets: snippets.cloned().collect(),
+            styles: styles.map(StyleSource::into_owned).collect(),
+            samples: samples.to_vec(),
+        })
+    }
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -43,52 +166,17 @@ struct PendingProfile {
     chunks: Vec<Vec<u8>>,
 }
 
-fn profile_bytes(
-    settings: &settings::AppSettings,
-) -> Result<Zeroizing<Vec<u8>>, CloudRuntimeError> {
-    let styles = settings
-        .modes
-        .iter()
-        .filter(|mode| {
-            mode.llm.enabled && mode.llm.cleanup_level != Some(crate::modes::CleanupLevel::None)
-        })
-        .map(|mode| Style {
-            id: &mode.id,
-            name: &mode.name,
-            prompt: if mode
-                .llm
-                .provider_id
-                .as_deref()
-                .unwrap_or(&settings.post_process_provider_id)
-                == settings::LOCAL_CLEANUP_PROVIDER_ID
-            {
-                crate::local_cleanup::SYSTEM_PROMPT.to_string()
-            } else {
-                crate::prompt_renderer::writing_style(
-                    mode.tone,
-                    mode.prompt.preset,
-                    mode.prompt.custom_prompt.as_deref(),
-                    &settings.persona_samples,
-                    mode.asr.literal_punctuation,
-                    mode.llm.cleanup_level,
-                )
-            },
-        })
-        .collect();
+fn profile_bytes(inputs: &Inputs) -> Result<Zeroizing<Vec<u8>>, CloudRuntimeError> {
     let profile = Profile {
         version: 1,
-        vocabulary: &settings.custom_words,
-        replacements: settings
-            .replacements_rules
+        vocabulary: &inputs.vocabulary,
+        replacements: &inputs.replacements,
+        snippets: &inputs.snippets,
+        styles: inputs
+            .styles
             .iter()
-            .filter(|rule| settings.replacements_enabled && rule.enabled && rule.is_usable())
+            .map(|style| style.render(&inputs.samples))
             .collect(),
-        snippets: settings
-            .snippets
-            .iter()
-            .filter(|snippet| settings.snippets_enabled && snippet.enabled && snippet.is_usable())
-            .collect(),
-        styles,
     };
     let bytes = Zeroizing::new(
         serde_json::to_vec(&profile).map_err(|_| CloudRuntimeError::IntegrityFailure)?,
@@ -181,6 +269,7 @@ fn persist(directory: &Path, state: &ProfileState) -> Result<(), CloudRuntimeErr
 pub(super) async fn sync(
     runtime: &CloudSyncRuntime,
     access: &CloudAccess,
+    checkpoint: &mut Option<Inputs>,
 ) -> Result<(), CloudRuntimeError> {
     let directory = runtime
         .app
@@ -204,16 +293,29 @@ pub(super) async fn sync(
             ..ProfileState::default()
         };
     }
-    if state.pending.is_none() {
-        let settings = settings::get_settings(&runtime.app);
-        let plaintext = profile_bytes(&settings)?;
+    let settled = checkpoint.take();
+    let observed = if state.pending.is_none() {
+        let prior = settled
+            .as_ref()
+            .filter(|_| state.completed_digest.is_some());
+        let Some(inputs) = settings::with_current_settings(&runtime.app, |settings| {
+            Inputs::changed(settings, prior)
+        }) else {
+            *checkpoint = settled;
+            return Ok(());
+        };
+        let plaintext = profile_bytes(&inputs)?;
         let digest = sha256_base64url(&plaintext);
         if state.completed_digest.as_deref() == Some(&digest) {
+            *checkpoint = Some(inputs);
             return Ok(());
         }
         state.pending = Some(stage(access, &plaintext, digest)?);
         persist(&directory, &state)?;
-    }
+        Some(inputs)
+    } else {
+        None
+    };
     let pending = state
         .pending
         .as_mut()
@@ -359,5 +461,37 @@ pub(super) async fn sync(
         .map_err(map_store_error)?;
     state.completed_digest = Some(pending.digest.clone());
     state.pending = None;
-    persist(&directory, &state)
+    persist(&directory, &state)?;
+    *checkpoint = observed;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn idle_profile_ignores_disabled_rules_and_serializes_enabled_edits() {
+        let mut settings = settings::get_default_settings();
+        settings.replacements_enabled = false;
+        settings.replacements_rules = vec![settings::ReplacementRule {
+            spoken: "sona".to_owned(),
+            written: "Sona".to_owned(),
+            enabled: true,
+        }];
+        let last = Inputs::changed(&settings, None).unwrap();
+        let initial: serde_json::Value =
+            serde_json::from_slice(&profile_bytes(&last).unwrap()).unwrap();
+        assert_eq!(initial["replacements"], serde_json::json!([]));
+
+        settings.hud_pill_enabled = !settings.hud_pill_enabled;
+        settings.replacements_rules[0].written = "SONA".to_owned();
+        assert!(Inputs::changed(&settings, Some(&last)).is_none());
+
+        settings.replacements_enabled = true;
+        let current = Inputs::changed(&settings, Some(&last)).unwrap();
+        let published: serde_json::Value =
+            serde_json::from_slice(&profile_bytes(&current).unwrap()).unwrap();
+        assert_eq!(published["replacements"][0]["written"], "SONA");
+    }
 }

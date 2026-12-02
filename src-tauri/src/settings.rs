@@ -3020,8 +3020,16 @@ fn serialize_settings_preserving_legacy_secrets(
 }
 
 pub fn get_settings<R: tauri::Runtime>(app: &AppHandle<R>) -> AppSettings {
+    with_current_settings(app, AppSettings::clone)
+}
+
+/// Read fields from the current typed settings without cloning the document.
+pub(crate) fn with_current_settings<T, R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    read: impl FnOnce(&AppSettings) -> T,
+) -> T {
     let _settings_lock = lock_settings_store();
-    get_settings_locked(app)
+    with_cached_settings_locked(app, read)
 }
 
 /// Hold the settings lock until the native socket has queued the snapshot.

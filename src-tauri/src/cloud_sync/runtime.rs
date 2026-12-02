@@ -6,8 +6,8 @@ use std::{
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     sync::{
-        atomic::{AtomicBool, Ordering},
-        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        Arc, Condvar, Mutex, Weak,
     },
     thread,
     time::Duration,
@@ -446,6 +446,7 @@ pub(crate) struct CloudSyncRuntime {
     operational_error: Mutex<Option<CloudSyncErrorKind>>,
     background_scan: BackgroundScanGate,
     phone_thought_gate: Mutex<()>,
+    work_action_revision: AtomicU64,
     agent_asks: agent_asks::AskQueue,
 }
 
@@ -459,6 +460,46 @@ struct CloudAccess {
     state: crate::meeting::store::CloudState,
     client: CloudClient,
     keys: CloudSyncKeys,
+}
+
+/// A settled input stamp is only a shortcut for this scan loop and vault.
+/// Ciphertext, pending identifiers and the last completed digest live on disk.
+#[derive(Default)]
+struct ProjectionCheckpoints {
+    identity: Option<ProjectionIdentity>,
+    profile: Option<dictation_profile::Inputs>,
+    memory: Option<memory_index::Inputs>,
+    work: Option<work_today::Checkpoint>,
+}
+
+struct ProjectionIdentity {
+    store: Weak<MeetingStore>,
+    endpoint: String,
+    vault_id: String,
+    device_id: String,
+}
+
+impl ProjectionCheckpoints {
+    fn bind(&mut self, access: &CloudAccess) {
+        let store = Arc::downgrade(&access.store);
+        if self.identity.as_ref().is_some_and(|identity| {
+            identity.store.ptr_eq(&store)
+                && identity.endpoint == access.state.endpoint
+                && identity.vault_id == access.state.vault_id
+                && identity.device_id == access.state.device_id
+        }) {
+            return;
+        }
+        *self = Self {
+            identity: Some(ProjectionIdentity {
+                store,
+                endpoint: access.state.endpoint.clone(),
+                vault_id: access.state.vault_id.clone(),
+                device_id: access.state.device_id.clone(),
+            }),
+            ..Self::default()
+        };
+    }
 }
 
 struct PreparedOutboxClaim {
@@ -988,6 +1029,7 @@ impl CloudSyncRuntime {
             operational_error: Mutex::new(None),
             background_scan: BackgroundScanGate::default(),
             phone_thought_gate: Mutex::new(()),
+            work_action_revision: AtomicU64::new(0),
             agent_asks: agent_asks::AskQueue::default(),
         }
     }
@@ -1022,19 +1064,21 @@ impl CloudSyncRuntime {
         let _ = thread::Builder::new()
             .name("sona-cloud-sync".to_owned())
             .spawn(move || {
+                let mut projections = ProjectionCheckpoints::default();
                 while let Some(wake) = runtime
                     .background_scan
                     .wait(&runtime.stopped, BACKGROUND_SCAN_INTERVAL)
                 {
                     let started = std::time::Instant::now();
                     if wake == BackgroundScanWake::Configured {
+                        projections = ProjectionCheckpoints::default();
                         if let Ok(store) =
                             tauri::async_runtime::block_on(runtime.meetings.cloud_store())
                         {
                             let _ = store.recover_claimed_cloud_outbox(utc_now_ms());
                         }
                     }
-                    let _ = tauri::async_runtime::block_on(runtime.sync_once());
+                    let _ = tauri::async_runtime::block_on(runtime.sync_once(&mut projections));
                     runtime.answer_agent_asks();
                     log::debug!(
                         "Cloud sync background scan finished in {:?}",
@@ -1827,10 +1871,15 @@ impl CloudSyncRuntime {
         .map(|_| ())
     }
 
-    async fn sync_once(&self) -> Result<(), CloudRuntimeError> {
+    async fn sync_once(
+        &self,
+        projections: &mut ProjectionCheckpoints,
+    ) -> Result<(), CloudRuntimeError> {
         let Some(access) = self.active_access().await? else {
+            *projections = ProjectionCheckpoints::default();
             return Ok(());
         };
+        projections.bind(&access);
         if !self.ensure_capabilities(&access).await? {
             return Ok(());
         }
@@ -1839,9 +1888,9 @@ impl CloudSyncRuntime {
             self.pull_changes(&access).await?;
             self.recover_refused_phone_audio(&access).await?;
             self.backfill_phone_thoughts(&access).await?;
-            dictation_profile::sync(self, &access).await?;
-            memory_index::sync(self, &access).await?;
-            work_today::sync(self, &access).await?;
+            dictation_profile::sync(self, &access, &mut projections.profile).await?;
+            memory_index::sync(self, &access, &mut projections.memory).await?;
+            work_today::sync(self, &access, &mut projections.work).await?;
             self.sort_phone_thoughts(&access).await?;
         }
         Ok(())
