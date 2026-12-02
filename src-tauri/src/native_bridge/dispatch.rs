@@ -10,6 +10,10 @@ use tauri_specta::Event as _;
 
 use super::{encode_plain, off_main_thread, on_main_thread, reply, Args, Fault};
 
+fn agent_bridge(app: &AppHandle) -> Result<tauri::State<'_, crate::agent_bridge::AgentBridgeManager>, Fault> {
+    app.try_state().ok_or_else(|| Fault::Bridge("Agent bridge is unavailable.".into()))
+}
+
 /// Every typed event the core emits, by the name the bindings export.
 pub(super) const TYPED_EVENTS: [&str; 55] = [
     crate::chat_voice::ChatVoiceEvent::NAME,
@@ -212,7 +216,7 @@ pub(super) async fn call(
         "get_agent_bridge_status" => {
             let handle = app.clone();
             on_main_thread(app, move || {
-                encode_plain(crate::agent_bridge::get_agent_bridge_status(handle.state()))
+                encode_plain(crate::agent_bridge::get_agent_bridge_status(agent_bridge(&handle)?))
             })
             .await?
         }
@@ -220,7 +224,7 @@ pub(super) async fn call(
             let handle = app.clone();
             on_main_thread(app, move || {
                 encode_plain(crate::agent_bridge::get_agent_bridge_sessions(
-                    handle.state(),
+                    agent_bridge(&handle)?,
                 ))
             })
             .await?
@@ -229,7 +233,7 @@ pub(super) async fn call(
             let handle = app.clone();
             on_main_thread(app, move || {
                 encode_plain(crate::agent_bridge::get_agent_bridge_requests(
-                    handle.state(),
+                    agent_bridge(&handle)?,
                 ))
             })
             .await?
@@ -238,7 +242,7 @@ pub(super) async fn call(
             let handle = app.clone();
             on_main_thread(app, move || {
                 encode_plain(crate::agent_bridge::get_agent_bridge_pending_messages(
-                    handle.state(),
+                    agent_bridge(&handle)?,
                 ))
             })
             .await?
@@ -250,7 +254,7 @@ pub(super) async fn call(
             on_main_thread(app, move || {
                 reply(crate::agent_bridge::set_agent_bridge_master(
                     handle.clone(),
-                    handle.state(),
+                    agent_bridge(&handle)?,
                     enabled,
                 ))
             })
@@ -264,7 +268,7 @@ pub(super) async fn call(
             on_main_thread(app, move || {
                 reply(crate::agent_bridge::set_agent_bridge_agent_enabled(
                     handle.clone(),
-                    handle.state(),
+                    agent_bridge(&handle)?,
                     agent,
                     enabled,
                 ))
@@ -278,7 +282,7 @@ pub(super) async fn call(
             let handle = app.clone();
             on_main_thread(app, move || {
                 reply(crate::agent_bridge::set_agent_bridge_session_voice(
-                    handle.state(),
+                    agent_bridge(&handle)?,
                     session_id,
                     enabled,
                 ))
@@ -292,7 +296,7 @@ pub(super) async fn call(
             on_main_thread(app, move || {
                 reply(crate::agent_bridge::authorize_agent_bridge_project(
                     handle.clone(),
-                    handle.state(),
+                    agent_bridge(&handle)?,
                     selected_path,
                 ))
             })
@@ -305,7 +309,7 @@ pub(super) async fn call(
             on_main_thread(app, move || {
                 reply(crate::agent_bridge::remove_agent_bridge_project(
                     handle.clone(),
-                    handle.state(),
+                    agent_bridge(&handle)?,
                     canonical_project_hash,
                 ))
             })
@@ -318,7 +322,7 @@ pub(super) async fn call(
             let handle = app.clone();
             on_main_thread(app, move || {
                 reply(crate::agent_bridge::create_agent_bridge_reply_preview(
-                    handle.state(),
+                    agent_bridge(&handle)?,
                     session_id,
                     text,
                 ))
@@ -333,7 +337,7 @@ pub(super) async fn call(
             let handle = app.clone();
             on_main_thread(app, move || {
                 reply(crate::agent_bridge::confirm_agent_bridge_reply(
-                    handle.state(),
+                    agent_bridge(&handle)?,
                     pending_id,
                     session_id,
                     text,
@@ -347,7 +351,7 @@ pub(super) async fn call(
             let handle = app.clone();
             on_main_thread(app, move || {
                 reply(crate::agent_bridge::cancel_agent_bridge_message(
-                    handle.state(),
+                    agent_bridge(&handle)?,
                     pending_id,
                 ))
             })
@@ -359,7 +363,7 @@ pub(super) async fn call(
             let handle = app.clone();
             on_main_thread(app, move || {
                 reply(crate::agent_bridge::dismiss_agent_bridge_request(
-                    handle.state(),
+                    agent_bridge(&handle)?,
                     request_id,
                 ))
             })
@@ -373,7 +377,7 @@ pub(super) async fn call(
             on_main_thread(app, move || {
                 reply(crate::agent_bridge::create_agent_bridge_permission_rule(
                     handle.clone(),
-                    handle.state(),
+                    agent_bridge(&handle)?,
                     request_id,
                     decision,
                 ))
@@ -387,7 +391,7 @@ pub(super) async fn call(
             on_main_thread(app, move || {
                 reply(crate::agent_bridge::delete_agent_bridge_permission_rule(
                     handle.clone(),
-                    handle.state(),
+                    agent_bridge(&handle)?,
                     rule_id,
                 ))
             })
@@ -402,7 +406,7 @@ pub(super) async fn call(
             on_main_thread(app, move || {
                 reply(crate::agent_bridge::respond_agent_bridge_permission(
                     handle.clone(),
-                    handle.state(),
+                    agent_bridge(&handle)?,
                     request_id,
                     rule_id,
                     decision,
@@ -418,7 +422,7 @@ pub(super) async fn call(
             on_main_thread(app, move || {
                 reply(crate::agent_bridge::respond_agent_bridge_questions(
                     handle.clone(),
-                    handle.state(),
+                    agent_bridge(&handle)?,
                     request_id,
                     response,
                 ))
