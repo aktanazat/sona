@@ -68,6 +68,7 @@ final class PrivacyStore {
     private(set) var error: String?
 
     @ObservationIgnored private let core: Core
+    @ObservationIgnored private var readers = 0
     @ObservationIgnored private var settingsLoaded = false
     @ObservationIgnored private var cleanupRead = 0
     @ObservationIgnored private var transcriptionRead = 0
@@ -75,11 +76,11 @@ final class PrivacyStore {
     init(core: Core) {
         self.core = core
         core.observeSettings(PrivacySettings.self) { [weak self] keys in
-            guard let self, settingsLoaded else { return }
+            guard let self, readers > 0, settingsLoaded else { return }
             Task { await self.loadSettings(changed: keys) }
         }
         core.observe(CoreEvent.historyStorage) { [weak self] _ in
-            guard let self else { return }
+            guard let self, readers > 0 else { return }
             Task { await self.loadStorage() }
         }
         for event in [
@@ -87,12 +88,12 @@ final class PrivacyStore {
             CoreEvent.historyUpdate, CoreEvent.scratchpadChanged, CoreEvent.historyStorage,
         ] {
             core.observe(event) { [weak self] _ in
-                guard let self, self.inventory != nil else { return }
+                guard let self, readers > 0, self.inventory != nil else { return }
                 Task { await self.refreshInventory() }
             }
         }
         core.observe(CoreEvent.privacyCloudSyncChanged) { [weak self] _ in
-            guard let self else { return }
+            guard let self, readers > 0 else { return }
             Task { await self.loadCloudSync() }
         }
         core.observe(CoreEvent.upstreamImportProgressEvent) { [weak self] line in
@@ -101,9 +102,16 @@ final class PrivacyStore {
         }
     }
 
+    func appeared() {
+        readers += 1
+        if readers == 1 { Task { await start() } }
+    }
+    func disappeared() { readers -= 1 }
+
     /// The first load. Every read is its own task: the page fills in as the
     /// core answers rather than waiting for the slowest one.
     func start() async {
+        guard readers > 0 else { return }
         async let settings: Void = loadSettings()
         async let diagnostics: Void = loadDiagnostics()
         async let storage: Void = loadStorage()

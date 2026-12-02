@@ -6,6 +6,39 @@ import XCTest
 /// Counts the work the app does for one user action, so a regression shows
 /// as a number rather than a feeling.
 final class SpeedTests: XCTestCase {
+    func testSettingsWireValuesKeepIntegersThatDoNotFitADouble() throws {
+        let bytes = Data(#"{"signed":-9007199254740993,"unsigned":18446744073709551615}"#.utf8)
+        let values = try JSONDecoder().decode([String: JSONValue].self, from: bytes)
+        struct Projection: Decodable { let signed: Int64; let unsigned: UInt64 }
+        let result = try JSONDecoder().decode(Projection.self, from: JSONEncoder().encode(values))
+        XCTAssertEqual(result.signed, -9_007_199_254_740_993)
+        XCTAssertEqual(result.unsigned, UInt64.max)
+    }
+
+    func testLiveLogFollowsCreationAndReplacementBeyondTheOldOffset() async throws {
+        let directory = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appending(path: "sona.log")
+        let first = expectation(description: "created log")
+        let rotated = expectation(description: "full first line after rotation")
+        let tail = LogTailReader(directory: directory.path) { lines in
+            for line in lines {
+                switch line.message {
+                case "created": first.fulfill()
+                case "replacement longer than the original file": rotated.fulfill()
+                default: XCTFail("Unexpected log content: \(line.message)")
+                }
+            }
+        }
+        await tail.start()
+        defer { tail.stop() }
+        try Data("created\n".utf8).write(to: url)
+        await fulfillment(of: [first], timeout: 5)
+        try Data("replacement longer than the original file\n".utf8).write(to: url, options: .atomic)
+        await fulfillment(of: [rotated], timeout: 5)
+    }
+
     func testALaunchWritesOnlyTheSpotlightRowsThatChanged() throws {
         let file = FileManager.default.temporaryDirectory
             .appending(path: "sona-speed-\(UUID().uuidString)/spotlight-index.json")

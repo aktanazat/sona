@@ -37,6 +37,8 @@ struct PrivacyView: View {
             }
         }
         .task { await store.refreshInventory() }
+        .onAppear { store.appeared() }
+        .onDisappear { store.disappeared() }
         .alert("Put the adopted data back?", isPresented: $confirmingRevert) {
             Button("Revert and quit", role: .destructive) {
                 Task { await store.revertIdentity() }
