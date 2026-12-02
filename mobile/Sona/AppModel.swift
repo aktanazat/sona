@@ -609,7 +609,15 @@ final class AppModel: NSObject, ObservableObject {
                       !recorder.capturesStartedThisRun.contains(id)
                 else { continue }
                 do {
-                    let journal = try await Task.detached { try PhoneCaptureJournal.load(from: folder) }.value
+                    let journal = try await Task.detached {
+                        let journal = try PhoneCaptureJournal.load(from: folder)
+                        try journal.confirmWatchIntake(under: root)
+                        return journal
+                    }.value
+                    if journal.watchSource != nil {
+                        if try await keepWatchCapture(journal) { queuedRecovery = true }
+                        continue
+                    }
                     let ownsDraft = UserDefaults.standard.string(forKey: Self.draftCaptureKey) == id.uuidString
                     let typed = ownsDraft ? meetingTitle.trimmingCharacters(in: .whitespacesAndNewlines) : ""
                     let title = typed.isEmpty
@@ -656,6 +664,7 @@ final class AppModel: NSObject, ObservableObject {
         let encoded: CapturedAudio
         if let upload {
             let destination = directory.appending(path: UploadAudioFormat.fileName)
+            try Self.removePendingCapture(at: destination)
             try FileManager.default.copyItem(at: upload.url, to: destination)
             var copy = upload
             copy.url = destination
@@ -1257,28 +1266,33 @@ extension AppModel: WCSessionDelegate {
     /// A watch recording joins the same outbox as a phone recording. Newer watches
     /// already encode their file; older watches send WAV and the phone encodes it.
     nonisolated func session(_ session: WCSession, didReceive file: WCSessionFile) {
-        let recordedAtUtcMs =
-            (file.metadata?["recorded_at_utc_ms"] as? NSNumber)?.int64Value
+        let metadata = file.metadata ?? [:]
+        let recordedAtUtcMs = (metadata["recorded_at_utc_ms"] as? NSNumber)?.int64Value
             ?? Int64(Date().timeIntervalSince1970 * 1000)
-        let durationMs = (file.metadata?["duration_ms"] as? NSNumber)?.int64Value
+        let durationMs = (metadata["duration_ms"] as? NSNumber)?.int64Value
         let format: PhoneCaptureJournal.WatchSource =
-            file.metadata?["audio_codec"] as? String == UploadAudioFormat.codec ? .aac : .wave
-        let journal: PhoneCaptureJournal
+            metadata["audio_codec"] as? String == UploadAudioFormat.codec ? .aac : .wave
+        var attempt: WatchRecordingAttempt?
+        let journal: PhoneCaptureJournal?
         do {
+            attempt = try WatchRecordingAttempt.read(metadata)
             journal = try PhoneCaptureJournal.receiveWatch(
-                source: file.fileURL,
-                format: format,
-                recordedAtUtcMs: recordedAtUtcMs
+                source: file.fileURL, format: format, recordedAtUtcMs: recordedAtUtcMs,
+                durationMs: durationMs, deliveryID: attempt?.captureID
             )
         } catch {
+            if let attempt {
+                session.sendWatchReceipt(WatchRecordingReceipt(attempt: attempt, outcome: .intakeFailed))
+            }
             Task { @MainActor [weak self] in self?.library.error = error.localizedDescription }
             return
         }
+        if let attempt {
+            session.sendWatchReceipt(WatchRecordingReceipt(attempt: attempt, outcome: .arrived))
+        }
+        guard let journal else { return }
         Task { @MainActor [weak self] in
             guard let self else { return }
-            guard !self.savingCaptureIDs.contains(journal.id) else { return }
-            self.savingCaptureIDs.insert(journal.id)
-            defer { self.savingCaptureIDs.remove(journal.id) }
             /* The watch's file can arrive with Sona in the background, which would be
              * suspended before the recording is converted, queued and uploaded. */
             var working = UIBackgroundTaskIdentifier.invalid
@@ -1289,21 +1303,29 @@ extension AppModel: WCSessionDelegate {
             working = UIApplication.shared.beginBackgroundTask(withName: "Save watch recording") { release() }
             defer { release() }
             do {
-                let root = self.recorder.captureRoot
-                let source = journal.directory(under: root)
-                    .appending(path: format.rawValue)
-                let prepared = try await Task.detached(priority: .utility) {
-                    try prepareWatchAudio(
-                        source: source, destination: journal.audioURL(under: root), durationMs: durationMs
-                    )
-                }.value
-                let kept = try await self.keepCapture(
-                    journal, audio: prepared.capture,
-                    title: AppModel.title(prefix: NSLocalizedString("title.watch", comment: ""), utcMs: recordedAtUtcMs),
-                    upload: prepared.upload
-                )
-                if kept { await self.drain() }
+                if try await self.keepWatchCapture(journal) { await self.drain() }
             } catch { self.library.error = error.localizedDescription }
         }
+    }
+
+    private func keepWatchCapture(_ journal: PhoneCaptureJournal) async throws -> Bool {
+        let root = recorder.captureRoot
+        let directory = journal.directory(under: root)
+        guard let format = journal.watchSource, !savingCaptureIDs.contains(journal.id),
+              FileManager.default.fileExists(atPath: directory.path)
+        else { return false }
+        savingCaptureIDs.insert(journal.id)
+        defer { savingCaptureIDs.remove(journal.id) }
+        let source = directory.appending(path: format.rawValue)
+        let prepared = try await Task.detached(priority: .utility) {
+            try prepareWatchAudio(
+                source: source, destination: journal.audioURL(under: root), durationMs: journal.watchDurationMs
+            )
+        }.value
+        return try await keepCapture(
+            journal, audio: prepared.capture,
+            title: AppModel.title(prefix: NSLocalizedString("title.watch", comment: ""), utcMs: journal.recordedAtUtcMs),
+            upload: prepared.upload
+        )
     }
 }

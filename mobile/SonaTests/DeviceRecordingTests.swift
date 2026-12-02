@@ -1,4 +1,5 @@
 import AVFoundation
+import Testing
 import XCTest
 
 /// The shape of a `device_recording` object is a cross-process contract: the desktop
@@ -379,10 +380,9 @@ final class DeviceRecordingTests: XCTestCase {
         addTeardownBlock { try? FileManager.default.removeItem(at: root) }
         let bytes = Data("not a decodable recording".utf8)
         try bytes.write(to: source)
-        let journal = try PhoneCaptureJournal.receiveWatch(
+        let journal = try XCTUnwrap(PhoneCaptureJournal.receiveWatch(
             source: source, format: .aac, recordedAtUtcMs: 1234, root: root
-        )
-        try FileManager.default.removeItem(at: source)
+        ))
         XCTAssertThrowsError(try journal.recoverAudio(under: root))
 
         let pending = try PhoneCaptureJournal.pending(under: root)
@@ -395,6 +395,153 @@ final class DeviceRecordingTests: XCTestCase {
             try Data(contentsOf: recovered.directory(under: root).appending(path: "watch.aac")),
             bytes
         )
+    }
+}
+
+struct WatchDeliveryTests {
+    @Test func onlyMatchingIntakeReleasesWatchAudioAcrossRestarts() throws {
+        let root = try temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let journal = WatchRecordingJournal(root: root)
+        let first = WatchRecordingAttempt(captureID: UUID())
+        let audio = journal.audioURL(for: first.captureID)
+        let bytes = Data([1, 7, 42])
+        try bytes.write(to: audio)
+
+        // A prior app or interrupted save leaves only the audio file.
+        var recording = try #require(journal.recordings().first)
+        #expect(recording.state == .kept(nil))
+        #expect(recording.id == first.captureID)
+        recording.state = .queued(first.attemptID)
+        try journal.save(recording)
+        let restarted = WatchRecordingJournal(root: root)
+        let queued = try #require(restarted.recordings().first)
+        #expect(queued.state == .queued(first.attemptID))
+        #expect(try Data(contentsOf: audio) == bytes)
+
+        let failed = try restarted.markFailed(first, reason: .transport, for: queued)
+        #expect(failed.state == .kept(.transport))
+        #expect(try Data(contentsOf: audio) == bytes)
+        let retry = WatchRecordingAttempt(captureID: failed.id)
+        recording = failed
+        recording.state = .queued(retry.attemptID)
+        try restarted.save(recording)
+
+        let stale = WatchRecordingReceipt(attempt: first, outcome: .intakeFailed)
+        #expect(try restarted.receive(stale, for: recording).state == .queued(retry.attemptID))
+        let unrelated = WatchRecordingReceipt(attempt: WatchRecordingAttempt(captureID: UUID()), outcome: .arrived)
+        #expect(try restarted.receive(unrelated, for: recording).state == .queued(retry.attemptID))
+        let refused = WatchRecordingReceipt(attempt: retry, outcome: .intakeFailed)
+        let held = try restarted.receive(refused, for: recording)
+        #expect(held.state == .kept(.intake))
+        #expect(try Data(contentsOf: audio) == bytes)
+
+        let arrival = WatchRecordingReceipt(attempt: first, outcome: .arrived)
+        let decoded = try #require(WatchRecordingReceipt(userInfo: arrival.userInfo))
+        let received = try restarted.receive(decoded, for: held)
+        #expect(received.state == .arrived)
+        #expect(!FileManager.default.fileExists(atPath: audio.path))
+        let settled = try #require(WatchRecordingJournal(root: root).recordings().first)
+        #expect(try restarted.receive(refused, for: settled).state == .arrived)
+    }
+
+    @Test func acceptedRecordingIsNotImportedAgainAfterHandoff() throws {
+        let root = try temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = root.appending(path: "incoming.aac")
+        let bytes = Data([3, 1, 4])
+        try bytes.write(to: file)
+        let captureID = UUID()
+        let first = try #require(try PhoneCaptureJournal.receiveWatch(
+            source: file, format: .aac, recordedAtUtcMs: 100, durationMs: 200,
+            deliveryID: captureID, root: root
+        ))
+        let directory = first.directory(under: root)
+        let restarted = try PhoneCaptureJournal.load(from: directory)
+        #expect(restarted.id == captureID)
+        #expect(restarted.recordedAtUtcMs == 100)
+        #expect(restarted.watchDurationMs == 200)
+        #expect(try Data(contentsOf: directory.appending(path: "watch.aac")) == bytes)
+        try bytes.write(to: file)
+        #expect(try PhoneCaptureJournal.receiveWatch(
+            source: file, format: .aac, recordedAtUtcMs: 100, deliveryID: captureID, root: root
+        ) == nil)
+
+        // The regular capture pipeline moves this directory into the upload queue.
+        try FileManager.default.moveItem(at: directory, to: root.appending(path: "queued"))
+        #expect(try PhoneCaptureJournal.receiveWatch(
+            source: file, format: .aac, recordedAtUtcMs: 100, deliveryID: captureID, root: root
+        ) == nil)
+        #expect(try PhoneCaptureJournal.pending(under: root).isEmpty)
+    }
+
+    @Test func failedIntakeCanBeRetriedWithTheSameCaptureID() throws {
+        let root = try temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = root.appending(path: "incoming.wav")
+        let id = UUID()
+        #expect(throws: (any Error).self) {
+            _ = try PhoneCaptureJournal.receiveWatch(
+                source: file, format: .wave, recordedAtUtcMs: 100, deliveryID: id, root: root
+            )
+        }
+        #expect(try PhoneCaptureJournal.pending(under: root).isEmpty)
+        try Data([0x52, 0x49, 0x46, 0x46]).write(to: file)
+        let retry = try #require(try PhoneCaptureJournal.receiveWatch(
+            source: file, format: .wave, recordedAtUtcMs: 100, deliveryID: id, root: root
+        ))
+        #expect(retry.id == id)
+        #expect(try PhoneCaptureJournal.pending(under: root) == [retry.directory(under: root)])
+    }
+
+    @Test func aReceiptWriteFailureLeavesTheWatchAudioUntouched() throws {
+        let root = try temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let journal = WatchRecordingJournal(root: root)
+        let attempt = WatchRecordingAttempt(captureID: UUID())
+        let audio = journal.audioURL(for: attempt.captureID)
+        let bytes = Data([1, 7, 42])
+        try bytes.write(to: audio)
+        let recording = try #require(journal.recordings().first)
+        try FileManager.default.createDirectory(
+            at: audio.deletingPathExtension().appendingPathExtension("json"), withIntermediateDirectories: false
+        )
+        let receipt = WatchRecordingReceipt(attempt: attempt, outcome: .arrived)
+        #expect(throws: (any Error).self) { _ = try journal.receive(receipt, for: recording) }
+        #expect(try Data(contentsOf: audio) == bytes)
+    }
+
+    @Test func interruptedIntakeIsRecoverableWithoutAnotherFileTransfer() throws {
+        let root = try temporaryRoot()
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appending(path: "incoming.aac")
+        let id = UUID()
+        let blockedReceipt = root.appending(path: ".watch-receipts").appending(path: id.uuidString)
+        let bytes = Data([5, 9, 2])
+        try bytes.write(to: source)
+        try FileManager.default.createDirectory(at: blockedReceipt, withIntermediateDirectories: true)
+        #expect(throws: (any Error).self) {
+            _ = try PhoneCaptureJournal.receiveWatch(
+                source: source, format: .aac, recordedAtUtcMs: 100, deliveryID: id, root: root
+            )
+        }
+        let folder = try #require(PhoneCaptureJournal.pending(under: root).first)
+        let recovered = try PhoneCaptureJournal.load(from: folder)
+        #expect(recovered.id == id)
+        #expect(try Data(contentsOf: folder.appending(path: "watch.aac")) == bytes)
+        try FileManager.default.removeItem(at: blockedReceipt)
+        try recovered.confirmWatchIntake(under: root)
+        try FileManager.default.moveItem(at: folder, to: root.appending(path: "outbox"))
+        try bytes.write(to: source)
+        #expect(try PhoneCaptureJournal.receiveWatch(
+            source: source, format: .aac, recordedAtUtcMs: 100, deliveryID: id, root: root
+        ) == nil)
+    }
+
+    private func temporaryRoot() throws -> URL {
+        let root = FileManager.default.temporaryDirectory.appending(path: "watch-delivery-\(UUID())")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+        return root
     }
 }
 
