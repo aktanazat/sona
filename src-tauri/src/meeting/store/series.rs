@@ -281,6 +281,14 @@ impl MeetingStore {
         Ok(records)
     }
 
+    pub(crate) fn phone_kept_local_revision(&self) -> Result<i64, StoreError> {
+        let connection = self.connection()?;
+        let mut statement = connection.prepare_cached(
+            "SELECT kept_local FROM meeting_phone_snapshot_revisions WHERE singleton = 1",
+        )?;
+        Ok(statement.query_row([], |row| row.get(0))?)
+    }
+
     /// D14. Every meeting whose series is kept on this Mac, in one read: the
     /// set a reader outside the app checks each row it returns against.
     pub(crate) fn kept_local_sessions(&self) -> Result<HashSet<MeetingSessionId>, StoreError> {

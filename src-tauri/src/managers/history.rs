@@ -400,6 +400,7 @@ pub(crate) static MIGRATIONS: &[M] = &[
     // Within a session, rowid is the append order even when clocks move backwards.
     M::up("CREATE INDEX planning_agent_activity_order ON planning_agent_activities(session_id);"),
     M::up("ALTER TABLE delivery_attempts ADD COLUMN observation_ms INTEGER;"),
+    M::up(include_str!("history/phone_snapshot_revisions.sql")),
 ];
 
 const MAX_HISTORY_PAGE_SIZE: usize = 100;
@@ -1176,6 +1177,22 @@ impl HistoryManager {
         action: impl FnOnce(&mut Connection) -> Result<T>,
     ) -> Result<T> {
         self.storage.with_connection(action)
+    }
+
+    pub(crate) fn phone_memory_revision(&self) -> Result<i64> {
+        self.with_connection(|conn| {
+            let mut statement = conn.prepare_cached(
+                "SELECT memory FROM history_phone_snapshot_revisions WHERE singleton = 1",
+            )?;
+            Ok(statement.query_row([], |row| row.get(0))?)
+        })
+    }
+
+    pub(crate) fn phone_work_today_revision_in(conn: &Connection) -> rusqlite::Result<i64> {
+        let mut statement = conn.prepare_cached(
+            "SELECT work_today FROM history_phone_snapshot_revisions WHERE singleton = 1",
+        )?;
+        statement.query_row([], |row| row.get(0))
     }
 
     fn init_database(&self) -> Result<()> {

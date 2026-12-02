@@ -31,6 +31,12 @@ struct MemoryIndex<'a> {
     notes: Vec<MemoryNote>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct Inputs {
+    meetings: i64,
+    notes: i64,
+}
+
 #[derive(Default, Serialize, Deserialize)]
 struct IndexState {
     vault_id: String,
@@ -146,9 +152,43 @@ fn persist(directory: &Path, state: &IndexState) -> Result<(), CloudRuntimeError
     )
 }
 
+struct Draft {
+    plaintext: Zeroizing<Vec<u8>>,
+    digest: String,
+    produced_at_utc_ms: i64,
+}
+
+fn draft_if_needed<'a>(
+    state: &IndexState,
+    inputs: Inputs,
+    settled: Option<Inputs>,
+    hydrate: impl FnOnce() -> Result<MemoryIndex<'a>, CloudRuntimeError>,
+    now: impl FnOnce() -> i64,
+) -> Result<Option<Draft>, CloudRuntimeError> {
+    if settled == Some(inputs) && state.completed_digest.is_some() {
+        return Ok(None);
+    }
+    let mut index = hydrate()?;
+    index.produced_at_utc_ms = state.completed_produced_at_utc_ms.unwrap_or(0);
+    let mut plaintext = Zeroizing::new(Vec::new());
+    encode_snapshot(&index, &mut plaintext)?;
+    if state.completed_digest.as_deref() == Some(&sha256_base64url(&plaintext)) {
+        return Ok(None);
+    }
+    // Compare at the previous timestamp, not a new revision every scan.
+    index.produced_at_utc_ms = now();
+    encode_snapshot(&index, &mut plaintext)?;
+    Ok(Some(Draft {
+        digest: sha256_base64url(&plaintext),
+        produced_at_utc_ms: index.produced_at_utc_ms,
+        plaintext,
+    }))
+}
+
 pub(super) async fn sync(
     runtime: &CloudSyncRuntime,
     access: &CloudAccess,
+    checkpoint: &mut Option<Inputs>,
 ) -> Result<(), CloudRuntimeError> {
     let directory = phone_sync_directory(&runtime.app).map_err(|_| CloudRuntimeError::File)?;
     fs::create_dir_all(&directory).map_err(|_| CloudRuntimeError::File)?;
@@ -167,37 +207,59 @@ pub(super) async fn sync(
             ..IndexState::default()
         };
     }
-    if state.pending.is_none() {
+    let settled = checkpoint.take();
+    let observed = if state.pending.is_none() {
         let history = runtime
             .app
             .try_state::<Arc<HistoryManager>>()
             .ok_or(CloudRuntimeError::SetupRequired)?;
-        let mut index = access
-            .store
-            .with_memory_index_snapshot(|records, connection| {
-                Ok(MemoryIndex {
-                    format_version: 1,
-                    kind: "memory_index",
-                    source_device_id: &access.state.device_id,
-                    produced_at_utc_ms: state.completed_produced_at_utc_ms.unwrap_or(0),
-                    records,
-                    notes: notes_in_snapshot(&history, connection)?,
-                })
-            })
-            .map_err(map_store_error)?;
-        let mut plaintext = Zeroizing::new(Vec::new());
-        encode_snapshot(&index, &mut plaintext)?;
-        let digest = sha256_base64url(&plaintext);
-        if state.completed_digest.as_deref() == Some(&digest) {
+        // Read before hydrating: a write during or after the snapshot must
+        // remain visible to the next pass, even if this one also saw it.
+        let inputs = Inputs {
+            meetings: access
+                .store
+                .phone_memory_revision()
+                .map_err(map_store_error)?,
+            notes: history
+                .phone_memory_revision()
+                .map_err(|_| CloudRuntimeError::Storage)?,
+        };
+        let Some(draft) = draft_if_needed(
+            &state,
+            inputs,
+            settled,
+            || {
+                access
+                    .store
+                    .with_memory_index_snapshot(|records, connection| {
+                        Ok(MemoryIndex {
+                            format_version: 1,
+                            kind: "memory_index",
+                            source_device_id: &access.state.device_id,
+                            produced_at_utc_ms: 0,
+                            records,
+                            notes: notes_in_snapshot(&history, connection)?,
+                        })
+                    })
+                    .map_err(map_store_error)
+            },
+            utc_now_ms,
+        )?
+        else {
+            *checkpoint = Some(inputs);
             return Ok(());
-        }
-        // Reuse the previous timestamp for comparison, not a new revision every scan.
-        index.produced_at_utc_ms = utc_now_ms();
-        encode_snapshot(&index, &mut plaintext)?;
-        let digest = sha256_base64url(&plaintext);
-        state.pending = Some(stage(access, &plaintext, digest, index.produced_at_utc_ms)?);
+        };
+        state.pending = Some(stage(
+            access,
+            &draft.plaintext,
+            draft.digest,
+            draft.produced_at_utc_ms,
+        )?);
         persist(&directory, &state)?;
-    }
+        Some(inputs)
+    } else {
+        None
+    };
     let pending = state
         .pending
         .as_mut()
@@ -214,5 +276,120 @@ pub(super) async fn sync(
     state.completed_digest = Some(pending.digest.clone());
     state.completed_produced_at_utc_ms = Some(pending.produced_at_utc_ms);
     state.pending = None;
-    persist(&directory, &state)
+    persist(&directory, &state)?;
+    *checkpoint = observed;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::meeting::store::memory_index::meeting_source_in;
+    use crate::meeting::store::workflow_core_tests::{reviewable_meeting, store};
+    use crate::meeting::types::{MeetingOperationId, MeetingRetentionPolicy};
+    use std::cell::Cell;
+
+    #[test]
+    fn idle_memory_skips_hydration_but_a_restart_checks_the_completed_digest() {
+        let (_directory, meetings) = store();
+        let inputs = Inputs {
+            meetings: meetings.phone_memory_revision().unwrap(),
+            notes: 0,
+        };
+        let reads = Cell::new(0);
+        let hydrate = || {
+            reads.set(reads.get() + 1);
+            meetings
+                .with_memory_index_snapshot(|records, _| {
+                    Ok(MemoryIndex {
+                        format_version: 1,
+                        kind: "memory_index",
+                        source_device_id: "fixture-mac",
+                        produced_at_utc_ms: 0,
+                        records,
+                        notes: Vec::new(),
+                    })
+                })
+                .map_err(map_store_error)
+        };
+        let initial = draft_if_needed(&IndexState::default(), inputs, None, hydrate, || 5)
+            .unwrap()
+            .unwrap();
+        let completed = IndexState {
+            completed_digest: Some(initial.digest),
+            completed_produced_at_utc_ms: Some(initial.produced_at_utc_ms),
+            ..IndexState::default()
+        };
+        let restored = serde_json::from_slice(&serde_json::to_vec(&completed).unwrap()).unwrap();
+        assert!(
+            draft_if_needed(&restored, inputs, Some(inputs), hydrate, || 6)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            reads.get(),
+            1,
+            "the stable scan did not load any source rows"
+        );
+        assert!(
+            draft_if_needed(&restored, inputs, None, hydrate, || 6)
+                .unwrap()
+                .is_none(),
+            "after restart the old digest still prevents a new upload"
+        );
+        assert_eq!(reads.get(), 2);
+    }
+
+    #[test]
+    fn retained_conversation_source_disappears_from_memory_after_purge() {
+        let (_directory, meetings) = store();
+        let meeting = reviewable_meeting(&meetings, "Synthetic design review", 1);
+        let meeting_id = meeting.uuid().to_string();
+        meetings
+            .with_memory_index_snapshot(|_, conn| {
+                conn.execute(
+                    "UPDATE meeting_sessions SET ended_at_utc_ms = 2 WHERE id = ?1",
+                    [&meeting_id],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let before = meetings.phone_memory_revision().unwrap();
+        let source_title = || {
+            meetings
+                .with_memory_index_snapshot(|_, conn| {
+                    Ok(meeting_source_in(conn, "fixture-note", &meeting_id)?
+                        .map(|source| source.title))
+                })
+                .unwrap()
+        };
+        assert_eq!(source_title().as_deref(), Some("Synthetic design review"));
+
+        let policy = meetings.transcript_retention_policy().unwrap();
+        meetings
+            .set_transcript_retention_policy(
+                MeetingOperationId::new(),
+                10,
+                policy.revision,
+                &MeetingRetentionPolicy::DeleteAfterDays { days: 1 },
+            )
+            .unwrap();
+        let eligible_at = meetings
+            .transcript_retention_policy()
+            .unwrap()
+            .deletion_begins_at_utc_ms
+            .unwrap()
+            .max(2 + 86_400_000);
+        assert!(meetings
+            .purge_transcript_at(meeting, eligible_at - 1)
+            .unwrap()
+            .is_none());
+        assert_eq!(source_title().as_deref(), Some("Synthetic design review"));
+        assert!(meetings
+            .purge_transcript_at(meeting, eligible_at)
+            .unwrap()
+            .is_some());
+        assert_ne!(meetings.phone_memory_revision().unwrap(), before);
+        assert_eq!(source_title(), None);
+    }
 }

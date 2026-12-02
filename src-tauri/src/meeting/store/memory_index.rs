@@ -42,6 +42,14 @@ pub(crate) struct MemorySourceDescription {
 }
 
 impl MeetingStore {
+    pub(crate) fn phone_memory_revision(&self) -> Result<i64, StoreError> {
+        let connection = self.connection()?;
+        let mut statement = connection.prepare_cached(
+            "SELECT memory FROM meeting_phone_snapshot_revisions WHERE singleton = 1",
+        )?;
+        Ok(statement.query_row([], |row| row.get(0))?)
+    }
+
     /// Holds the meeting snapshot before the caller takes the history lock.
     pub(crate) fn with_memory_index_snapshot<T>(
         &self,

@@ -79,6 +79,7 @@ pub(crate) use said::{SaidWords, Within};
 #[cfg(test)]
 pub(crate) mod schema_tests;
 mod search_projection;
+use search_projection::rebuild_search_documents_in;
 pub(crate) mod series;
 #[cfg(test)]
 mod series_tests;
@@ -1731,6 +1732,7 @@ static MIGRATIONS: &[M] = &[
          CREATE INDEX meeting_records_track_duration_idx ON meeting_track_records(track_id, duration_ns DESC)
             WHERE start_offset_ns IS NOT NULL;",
     ),
+    M::up(include_str!("store/phone_snapshot_revisions.sql")),
 ];
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum StoreError {
@@ -9865,56 +9867,6 @@ fn mark_artifacts_out_of_date(
          SET answer_state = 'out_of_date'
          WHERE session_id = ?1 AND answer_state != 'forgotten'",
         params![id(session_id)],
-    )?;
-    Ok(())
-}
-
-fn rebuild_search_documents_in(
-    transaction: &Transaction<'_>,
-    session_id: MeetingSessionId,
-) -> Result<(), StoreError> {
-    transaction.execute(
-        "DELETE FROM meeting_search_documents WHERE session_id = ?1",
-        params![id(session_id)],
-    )?;
-    let title: String = transaction.query_row(
-        "SELECT title FROM meeting_sessions WHERE id = ?1",
-        params![id(session_id)],
-        |row| row.get(0),
-    )?;
-    transaction.execute(
-        "INSERT INTO meeting_search_documents (session_id, entity_kind, entity_id, content)
-         VALUES (?1, 'title', ?1, ?2)",
-        params![id(session_id), title],
-    )?;
-    transaction.execute(
-        "INSERT INTO meeting_search_documents (session_id, entity_kind, entity_id, content)
-         SELECT n.session_id, 'note', n.note_id, n.body FROM meeting_notes n WHERE n.session_id = ?1",
-        params![id(session_id)],
-    )?;
-    let session_id_text = id(session_id);
-    let mut statement = transaction.prepare_cached(
-        "INSERT INTO meeting_search_documents (session_id, entity_kind, entity_id, content)
-         VALUES (?1, 'segment', ?2, ?3)",
-    )?;
-    for segment in effective_segments_for_session(transaction, session_id)?
-        .into_iter()
-        .filter(|segment| !segment.removed)
-    {
-        statement.execute(params![
-            session_id_text,
-            id(segment.base.segment_id),
-            segment
-                .replacement_text
-                .as_deref()
-                .unwrap_or(&segment.base.text),
-        ])?;
-    }
-    transaction.execute(
-        "INSERT INTO meeting_search_projection_state (session_id, input_revision)
-         SELECT id, revision FROM meeting_sessions WHERE id = ?1
-         ON CONFLICT(session_id) DO UPDATE SET input_revision = excluded.input_revision",
-        params![session_id_text],
     )?;
     Ok(())
 }
