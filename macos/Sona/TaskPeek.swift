@@ -71,11 +71,7 @@ struct TaskPeek: View {
 
     @ViewBuilder
     private var subtasks: some View {
-        let children = {
-            var rows = model.work.items?.filter { $0.parentId == row.id && $0.archivedAtMs == nil } ?? []
-            rows.sort { $0.number < $1.number }
-            return rows
-        }()
+        let children = model.work.visibleChildren(of: row.id)
         if !children.isEmpty {
             VStack(alignment: .leading, spacing: 8) {
                 Text("Sub-tasks")
