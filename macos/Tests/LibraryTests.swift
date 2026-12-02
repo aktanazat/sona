@@ -58,6 +58,31 @@ final class LibraryTests: XCTestCase {
         XCTAssertNil(deleted.entry)
     }
 
+    func testLaterSearchPageJoinsAnEarlierDayWithoutMovingOrDuplicatingIt() throws {
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        func row(_ id: Int, _ time: Int, _ text: String) throws -> HistoryRow {
+            let data = Data(#"{"id":\#(id),"timestamp":\#(time),"saved":false,"title":"Dictation","transcription_text":"\#(text)"}"#.utf8)
+            return try decoder.decode(HistoryRow.self, from: data)
+        }
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(secondsFromGMT: 0))
+        var groups = HistoryDays()
+        groups.append([
+            try row(7, 180_000, "first result"),
+            try row(6, 90_000, "second result"),
+        ], kept: [5], calendar: calendar)
+        groups.append([
+            try row(5, 178_000, ""),
+            try row(4, 176_000, "later result"),
+            try row(3, 10_000, ""),
+        ], kept: [5], calendar: calendar)
+
+        XCTAssertEqual(groups.entries.map(\.id.timeIntervalSince1970), [172_800, 86_400, 0])
+        XCTAssertEqual(groups.entries.map { $0.spoken.map(\.id) }, [[7, 4], [6], []])
+        XCTAssertEqual(groups.entries.map { $0.silent.map(\.id) }, [[], [], [3]])
+    }
+
     func testCaptureTimingKeepsMillisecondsAndDoesNotInventMissingStages() throws {
         let decoder = JSONDecoder()
         decoder.keyDecodingStrategy = .convertFromSnakeCase

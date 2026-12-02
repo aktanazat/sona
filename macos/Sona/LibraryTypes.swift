@@ -113,9 +113,32 @@ enum LibraryTextView {
 /// each.
 struct HistoryDay: Identifiable {
     let id: Date
-    let heading: String
-    let spoken: [HistoryRow]
-    let silent: [HistoryRow]
+    var heading: String { id.relativeDay }
+    var spoken: [HistoryRow] = []
+    var silent: [HistoryRow] = []
+}
+
+/// Accumulates pages in the order they were read. Search can return an
+/// already-seen day after a different day, so only looking at the last group is not enough.
+struct HistoryDays {
+    private(set) var entries: [HistoryDay] = []
+    private var positions: [Date: Int] = [:]
+
+    mutating func append(_ rows: [HistoryRow], kept: Set<Int64>, calendar: Calendar) {
+        for row in rows {
+            let day = calendar.startOfDay(for: row.item.date)
+            let index = positions[day, default: entries.endIndex]
+            if index == entries.endIndex {
+                entries.append(HistoryDay(id: day))
+                positions[day] = index
+            }
+            if !row.silent {
+                entries[index].spoken.append(row)
+            } else if !kept.contains(row.id) {
+                entries[index].silent.append(row)
+            }
+        }
+    }
 }
 
 // MARK: - Kept recordings

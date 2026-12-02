@@ -45,8 +45,6 @@ final class RecorderStore {
     private(set) var selectionPending = false
     /// An OS permission prompt or re-check is in flight.
     private(set) var permissionPending = false
-    /// The local clock, moved four times a second while recording.
-    private(set) var tick: Date = .now
 
     @ObservationIgnored private let core: Core
     /// Bumped on every open and close: a reply that lands after the sheet has
@@ -57,7 +55,6 @@ final class RecorderStore {
     @ObservationIgnored private var latestNativeSnapshot: RecorderSnapshot?
     /// When the elapsed value in `state.snapshot` was measured.
     @ObservationIgnored private var snapshotAt: Date = .now
-    @ObservationIgnored private var ticker: Task<Void, Never>?
 
     init(core: Core) {
         self.core = core
@@ -89,10 +86,10 @@ final class RecorderStore {
     /// The elapsed time: the core's `elapsedMs`, carried forward locally while
     /// recording so the clock does not stutter between heartbeats. A pause
     /// keeps the native value fixed, which is what the core measures too.
-    var elapsed: TimeInterval {
+    func elapsed(at now: Date) -> TimeInterval {
         let base = Double(state.snapshot.elapsedMs) / 1000
         guard state.snapshot.phase == .recording else { return base }
-        return base + max(0, tick.timeIntervalSince(snapshotAt))
+        return base + max(0, now.timeIntervalSince(snapshotAt))
     }
 
     /// The device the summary names, when one is on and known.
@@ -368,32 +365,13 @@ final class RecorderStore {
         if preflight.microphoneDevices.isEmpty { microphoneEnabled = false }
     }
 
-    /// The machine's only door. Re-bases the local clock whenever the phase or
-    /// the elapsed value moved, and keeps the tick running only while recording.
+    /// The machine's only door. Rebase the display on the core's capture clock.
     private func dispatch(_ action: RecorderAction) {
         let previous = state.snapshot
         state = state.applying(action)
         if !state.revealFailed { revealNote = nil }
         if state.snapshot.phase != previous.phase || state.snapshot.elapsedMs != previous.elapsedMs {
             snapshotAt = .now
-            tick = .now
-        }
-        syncTicker()
-    }
-
-    private func syncTicker() {
-        guard state.snapshot.phase == .recording else {
-            ticker?.cancel()
-            ticker = nil
-            return
-        }
-        guard ticker == nil else { return }
-        ticker = Task { [weak self] in
-            while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 250_000_000)
-                guard let self, !Task.isCancelled else { return }
-                tick = .now
-            }
         }
     }
 

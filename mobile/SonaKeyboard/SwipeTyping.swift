@@ -19,8 +19,17 @@ struct SwipeDecoder {
         let points = Self.resample(path, count: Self.samples)
         let dense = Self.resample(path, count: max(Self.samples, Int(length / (keyWidth / 4))))
         let firsts = Array(nearest(to: points[0], within: keyWidth * 1.1).prefix(3))
-        let lasts = Set(nearest(to: points[points.count - 1], within: keyWidth * 1.1))
-        let passed = Set(dense.flatMap { nearest(to: $0, within: keyWidth * 0.8) })
+        var lasts: Set<Character> = []
+        var passed: Set<Character> = []
+        for (letter, centre) in centres {
+            let last = points[points.count - 1]
+            if hypot(centre.x - last.x, centre.y - last.y) <= keyWidth * 1.1 {
+                lasts.insert(letter)
+            }
+            if dense.contains(where: { hypot(centre.x - $0.x, centre.y - $0.y) <= keyWidth * 0.8 }) {
+                passed.insert(letter)
+            }
+        }
 
         var seen: Set<String> = []
         var scored: [(word: String, score: CGFloat)] = []
@@ -32,7 +41,11 @@ struct SwipeDecoder {
             else { return }
             let shape = Self.resample(letters.compactMap { centres[$0] }, count: Self.samples)
             let distance = zip(points, shape).reduce(0) { $0 + hypot($1.0.x - $1.1.x, $1.0.y - $1.1.y) }
-            scored.append((word, distance / CGFloat(Self.samples) / keyWidth + 0.3 * rarity))
+            let score = distance / CGFloat(Self.samples) / keyWidth + 0.3 * rarity
+            let position = scored.firstIndex { score < $0.score } ?? scored.endIndex
+            guard position < 4 else { return }
+            if scored.count == 4 { scored.removeLast() }
+            scored.insert((word, score), at: position)
         }
         for prefix in prefixes(firsts: firsts, passed: passed) {
             let found = dictionary(prefix)
@@ -41,7 +54,7 @@ struct SwipeDecoder {
             }
         }
         for name in names { consider(name, rarity: 0) }
-        return scored.sorted { $0.score < $1.score }.prefix(4).map(\.word)
+        return scored.map(\.word)
     }
 
     /// Two-letter prefixes from a starting key and a key the path crossed, with the

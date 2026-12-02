@@ -1061,8 +1061,9 @@ final class MeetingsStore {
             if isOpen(sessionId), !Task.isCancelled, atMilliseconds != nil || segmentId != nil {
                 openSource(atMilliseconds: atMilliseconds, segmentId: segmentId)
             }
-            await loadUserNotes()
-            await loadPeople()
+            async let notes: Void = loadUserNotes()
+            async let people: Void = loadPeople()
+            _ = await (notes, people)
             if isOpen(sessionId) { reviewLoading = false }
         }
     }
@@ -1126,9 +1127,10 @@ final class MeetingsStore {
             }
             reviewFailure = nil
             settleTab(next)
-            await loadAnalytics(next)
-            await loadLoops(next)
-            await loadUntracked(next)
+            async let analytics: Void = loadAnalytics(next)
+            async let loops: Void = loadLoops(next)
+            async let untracked: Void = loadUntracked(next)
+            _ = await (analytics, loops, untracked)
         } catch {
             guard isOpen(sessionId) else { return }
             if (error as? CoreError)?.remote(as: MeetingCommandError.self) == .notFound {

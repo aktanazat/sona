@@ -3,13 +3,20 @@ import SwiftUI
 struct PhoneConversationScreen: View {
     let meeting: PhoneMeeting
     private final class Dialogue {
-        let meeting: PhoneMeeting
-        init(_ meeting: PhoneMeeting) { self.meeting = meeting }
-        lazy var turns = meeting.turns
+        private var snapshot: PhoneMeeting?
+        private var turns: [PhoneMeeting.Turn] = []
+
+        func rows(for meeting: PhoneMeeting) -> [PhoneMeeting.Turn] {
+            if snapshot != meeting {
+                turns = meeting.turns
+                snapshot = meeting
+            }
+            return turns
+        }
     }
-    private let projection: Dialogue
+    @State private var projection = Dialogue()
     private let initialOffset: UInt64?
-    private var turns: [PhoneMeeting.Turn] { projection.turns }
+    private var turns: [PhoneMeeting.Turn] { projection.rows(for: meeting) }
     @State private var showDialogue: Bool
     @State private var showOriginal = false
     @State private var finding = false
@@ -19,7 +26,6 @@ struct PhoneConversationScreen: View {
 
     init(meeting: PhoneMeeting, initialOffsetNanoseconds: UInt64? = nil) {
         self.meeting = meeting
-        projection = Dialogue(meeting)
         initialOffset = initialOffsetNanoseconds
         _showDialogue = State(initialValue: initialOffsetNanoseconds != nil)
     }
@@ -493,12 +499,7 @@ private struct PhoneConversationEvidenceScreen: View {
         self.offsetNanoseconds = offsetNanoseconds
         let segment = meeting.transcript_segments.first { $0.segment_id == segmentID }
         earlierRevision = segment != nil && segment?.transcript_revision_id != meeting.session.current_transcript_revision_id
-        let revision = meeting.turns(revisionID: segment?.transcript_revision_id)
-        if let index = revision.firstIndex(where: { $0.id == segmentID }) {
-            turns = Array(revision[max(0, index - 2)...min(revision.count - 1, index + 2)])
-        } else {
-            turns = []
-        }
+        turns = meeting.turns(revisionID: segment?.transcript_revision_id, around: segmentID)
     }
 
     var body: some View {

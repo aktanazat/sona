@@ -55,10 +55,7 @@ struct RecorderSheet: View {
             if store.hasCapture {
                 HStack(spacing: 8) {
                     Text("Elapsed").metaText()
-                    Text(store.elapsed.clock)
-                        .font(TypeScale.body(13))
-                        .monospacedDigit()
-                        .foregroundStyle(Theme.ink)
+                    elapsedClock
                 }
             }
             HStack(spacing: 8) {
@@ -74,6 +71,21 @@ struct RecorderSheet: View {
         }
         .padding(.horizontal, 24)
         .padding(.top, 20)
+    }
+
+    private var elapsedClock: some View {
+        Group {
+            if store.phase == .recording {
+                TimelineView(.periodic(from: .now, by: 0.25)) { context in
+                    Text(store.elapsed(at: context.date).clock)
+                }
+            } else {
+                Text(store.elapsed(at: .now).clock)
+            }
+        }
+        .font(TypeScale.body(13))
+        .monospacedDigit()
+        .foregroundStyle(Theme.ink)
     }
 
     // MARK: - Body
@@ -163,7 +175,7 @@ struct RecorderSheet: View {
 
     /// "3:12 · 1920 × 1080".
     private var savedFacts: String {
-        let clock = store.elapsed.clock
+        let clock = store.elapsed(at: .now).clock
         guard let dimensions = store.snapshot.dimensions else { return clock }
         return "\(clock) · \(dimensions)"
     }

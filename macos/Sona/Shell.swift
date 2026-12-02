@@ -681,7 +681,7 @@ struct Sidebar: View {
         let focus = model.workFocus
         switch favorite.kind {
         case .task:
-            if let row = model.workRows([favorite.targetId]).first {
+            if let row = model.work.item(for: favorite.targetId) {
                 SidebarItem(icon: "star", title: row.title, selected: favoriteOpen(favorite)) {
                     model.openTask(row.id)
                 }

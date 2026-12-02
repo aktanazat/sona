@@ -30,6 +30,7 @@ private final class KeyboardState: ObservableObject {
     /// strip gives way to it until the next key.
     @Published var seenMessage: String?
     var warm: Bool { session.isWarm(at: Date()) }
+    var hasWarmLease: Bool { lastWarm }
     var newMessage: String? {
         guard hasFullAccess, let message = session.message ?? notice, message != seenMessage else { return nil }
         return message
@@ -245,7 +246,13 @@ final class KeyboardViewController: UIInputViewController {
         ticker?.cancel()
         ticker = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(1))
+                let delay: Duration = if let self, self.requestedAt != nil || self.state.hasWarmLease
+                    || self.state.draft != nil || self.state.route == .appSession {
+                    .seconds(1)
+                } else {
+                    .seconds(KeyboardSessionState.heartbeatLifetime)
+                }
+                try? await Task.sleep(for: delay)
                 guard !Task.isCancelled else { return }
                 self?.reload(fallback: true)
             }
@@ -751,7 +758,7 @@ final class KeyboardViewController: UIInputViewController {
             }
             if dictation.phase == .idle, state.warm, state.session.requestID != nil,
                state.session.phase == .listening || state.session.phase == .finishing {
-                state.route = .appSession
+                if state.route != .appSession { state.route = .appSession }
             }
             switch draft {
             case .waiting(let draft):
@@ -759,8 +766,9 @@ final class KeyboardViewController: UIInputViewController {
                 // Never send a delayed result to a different text field or app.
                 if let documentID, draft.documentID == documentID { insertDraft(arriving: true) }
             case .expired:
-                state.draft = nil
-                state.notice = KeyboardDraftError.expired.localizedDescription
+                if state.draft != nil { state.draft = nil }
+                let message = KeyboardDraftError.expired.localizedDescription
+                if state.notice != message { state.notice = message }
             case .missing:
                 if state.draft != nil { state.draft = nil }
             }
@@ -837,8 +845,9 @@ final class KeyboardViewController: UIInputViewController {
     /// Sona's own draft errors say what happened; anything else from the shared storage
     /// is one plain sentence, never the system's wording.
     private func show(_ error: Error) {
-        state.notice = (error as? KeyboardDraftError)?.localizedDescription
+        let notice = (error as? KeyboardDraftError)?.localizedDescription
             ?? NSLocalizedString("keyboard.storageFailed", comment: "")
+        if state.notice != notice { state.notice = notice }
     }
 
     /// The recognizer language for the next recording: the one picked for it, else the typing language.

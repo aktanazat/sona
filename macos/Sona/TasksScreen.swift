@@ -114,6 +114,36 @@ private struct TasksList: View {
 
     var body: some View {
         let focus = model.workFocus
+        TasksListing()
+        .overlay(alignment: .trailing) {
+            if focus.peeking, focus.tab == .cycle, model.cycleShown == nil {
+                if let number = focus.cycleHighlighted, let cycle = model.work.cycles.first(where: { $0.number == number }) {
+                    CyclePeek(cycle: cycle)
+                        .transition(reduceMotion ? .opacity : .move(edge: .trailing).combined(with: .opacity))
+                }
+            } else if focus.peeking, let id = focus.highlighted, let row = model.workRows([id]).first {
+                TaskPeek(row: row, place: .tasks)
+                    .transition(reduceMotion ? .opacity : .move(edge: .trailing).combined(with: .opacity))
+            }
+        }
+        .overlay(alignment: .bottom) {
+            if focus.selecting {
+                BulkActionBar(place: .tasks)
+                    .padding(.bottom, 20)
+                    .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
+            }
+        }
+        .animation(Motion.regular, value: focus.peeking)
+        .animation(Motion.regular, value: focus.selecting)
+    }
+
+}
+
+private struct TasksListing: View {
+    @Environment(AppModel.self) private var model
+
+    var body: some View {
+        let focus = model.workFocus
         let store = model.work
         let now = store.now
         let draft = focus.listing(store.views)
@@ -140,28 +170,7 @@ private struct TasksList: View {
             content(groups, draft: draft, now: now)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .overlay(alignment: .trailing) {
-            if focus.peeking, focus.tab == .cycle, model.cycleShown == nil {
-                if let number = focus.cycleHighlighted, let cycle = model.work.cycles.first(where: { $0.number == number }) {
-                    CyclePeek(cycle: cycle)
-                        .transition(reduceMotion ? .opacity : .move(edge: .trailing).combined(with: .opacity))
-                }
-            } else if focus.peeking, let id = focus.highlighted, let row = model.workRows([id]).first {
-                TaskPeek(row: row, place: .tasks)
-                    .transition(reduceMotion ? .opacity : .move(edge: .trailing).combined(with: .opacity))
-            }
-        }
-        .overlay(alignment: .bottom) {
-            if focus.selecting {
-                BulkActionBar(place: .tasks)
-                    .padding(.bottom, 20)
-                    .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
-            }
-        }
-        .animation(Motion.regular, value: focus.peeking)
-        .animation(Motion.regular, value: focus.selecting)
     }
-
 
     @ViewBuilder
     private func content(_ groups: [TaskGroup], draft: WorkViewDraft?, now: Int64) -> some View {
@@ -458,16 +467,13 @@ struct TaskListBody<Row: View, Lead: View>: View {
 
     var body: some View {
         let focus = model.workFocus
-        let open = groups.filter { !focus.collapsed.contains($0.id) }
-        let visible = open.flatMap { group in
-            (group.subgroups?.filter { !focus.collapsed.contains($0.id) } ?? [group]).flatMap { shown($0) }
-        }.map(\.item.id)
+        let (entries, visible) = projection(collapsed: focus.collapsed)
         ScrollViewReader { proxy in
             Group {
                 if scrolls {
-                    ScrollView { stack }
+                    ScrollView { stack(entries) }
                 } else {
-                    stack
+                    stack(entries)
                 }
             }
             .onChange(of: focus.scrollTarget) { _, id in
@@ -479,7 +485,20 @@ struct TaskListBody<Row: View, Lead: View>: View {
         .onChange(of: visible, initial: true) { _, ids in focus.show(ids) }
     }
 
-    private var stack: some View {
+    private func projection(collapsed: Set<String>) -> ([String: [GroupedRow]], [String]) {
+        var entries: [String: [GroupedRow]] = [:]
+        var visible: [String] = []
+        for group in groups where !collapsed.contains(group.id) {
+            for section in group.subgroups ?? [group] where !collapsed.contains(section.id) {
+                let shown = shown(section, collapsed: collapsed)
+                entries[section.id] = shown
+                visible.append(contentsOf: shown.lazy.map(\.item.id))
+            }
+        }
+        return (entries, visible)
+    }
+
+    private func stack(_ entries: [String: [GroupedRow]]) -> some View {
         let focus = model.workFocus
         return LazyVStack(alignment: .leading, spacing: 0, pinnedViews: headers && scrolls ? [.sectionHeaders] : []) {
             lead()
@@ -493,11 +512,11 @@ struct TaskListBody<Row: View, Lead: View>: View {
                                     revision: model.people.photoRevision, toggle: { toggle(sub.id) })
                                     .padding(.leading, 22)
                                 if !focus.collapsed.contains(sub.id) {
-                                    rows(sub)
+                                    rows(sub, entries[sub.id] ?? [])
                                 }
                             }
                         } else {
-                            rows(group)
+                            rows(group, entries[group.id] ?? [])
                         }
                     }
                 } header: {
@@ -518,8 +537,8 @@ struct TaskListBody<Row: View, Lead: View>: View {
         .animation(Motion.regular, value: model.work.items?.map(\.id))
     }
 
-    private func rows(_ group: TaskGroup) -> some View {
-        ForEach(shown(group)) { entry in
+    private func rows(_ group: TaskGroup, _ entries: [GroupedRow]) -> some View {
+        ForEach(entries) { entry in
             HStack(spacing: 0) {
                 if !group.depth.isEmpty {
                     nestMark(entry)
@@ -558,8 +577,7 @@ struct TaskListBody<Row: View, Lead: View>: View {
 
     /// A group's rows as the list shows them: the sub-tasks of a folded
     /// parent left out.
-    private func shown(_ group: TaskGroup) -> [GroupedRow] {
-        let collapsed = model.workFocus.collapsed
+    private func shown(_ group: TaskGroup, collapsed: Set<String>) -> [GroupedRow] {
         var entries: [GroupedRow] = []
         var foldedAt: Int?
         for (index, item) in group.rows.enumerated() {

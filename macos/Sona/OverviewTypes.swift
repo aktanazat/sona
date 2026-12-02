@@ -450,59 +450,6 @@ struct FeedReceipt: Decodable, Identifiable {
         default: workflowId
         }
     }
-
-    /// What the recent list will show: a run that succeeded, changed
-    /// something, and that the reader can act on. Skipping a detected meeting
-    /// is the exception that leaves no session to open and is still worth a
-    /// line.
-    var belongsInFeed: Bool {
-        status == "ok" && hasEffect && (jumpTarget?.meetingId != nil || workflowId == "meeting_activity")
-    }
-}
-
-/// Where the next page of runs starts.
-struct FeedCursor: Codable {
-    let startedAtUtcMs: Int64
-    let runId: String
-
-    private enum WireKey: String, CodingKey {
-        case startedAtUtcMs = "started_at_utc_ms"
-        case runId = "run_id"
-    }
-
-    func encode(to encoder: Encoder) throws {
-        var container = encoder.container(keyedBy: WireKey.self)
-        try container.encode(startedAtUtcMs, forKey: .startedAtUtcMs)
-        try container.encode(runId, forKey: .runId)
-    }
-}
-
-struct FeedRuns: Decodable {
-    let entries: [FeedReceipt]
-    let nextCursor: FeedCursor?
-}
-
-/// Every workflow, one page at a time.
-struct FeedRunsRequest: Encodable {
-    let cursor: FeedCursor?
-    let limit: Int
-
-    private enum WireKey: String, CodingKey {
-        case workflowId = "workflow_id"
-        case cursor
-        case limit
-    }
-
-    func encode(to encoder: Encoder) throws {
-        var container = encoder.container(keyedBy: WireKey.self)
-        try container.encodeNil(forKey: .workflowId)
-        try container.encode(cursor, forKey: .cursor)
-        try container.encode(limit, forKey: .limit)
-    }
-}
-
-struct FeedRunsParams: Encodable {
-    let request: FeedRunsRequest
 }
 
 /// A promise somebody made out loud that nothing has answered yet.

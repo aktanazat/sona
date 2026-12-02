@@ -102,6 +102,7 @@ struct KeyboardDictationQueueTests {
         await importing.value
 
         #expect(try queue.pending().isEmpty)
-        #expect(Set(library.notes.map(\.id)) == [first.id, second.id])
+        let notes = try await library.loadedNotes()
+        #expect(Set(notes.map(\.id)) == [first.id, second.id])
     }
 }

@@ -2225,11 +2225,30 @@ impl HistoryManager {
             .with_connection(|conn| Self::get_run_receipts_with_connection(conn, history_id))
     }
 
+    /// Read the visible Library rows in one database checkout. A corrupt
+    /// receipt for one row does not prevent the neighboring rows from opening.
+    pub(crate) fn run_receipts_for_rows(
+        &self,
+        history_ids: Vec<i64>,
+    ) -> Result<std::collections::BTreeMap<i64, Option<Vec<HistoryRunReceipt>>>> {
+        self.storage.with_connection(|conn| {
+            Ok(history_ids
+                .into_iter()
+                .map(|id| {
+                    let receipts = Self::get_run_receipts_with_connection(conn, id)
+                        .inspect_err(|error| log::warn!("Library receipt read failed: {error:#}"))
+                        .ok();
+                    (id, receipts)
+                })
+                .collect())
+        })
+    }
+
     fn get_run_receipts_with_connection(
         conn: &Connection,
         history_id: i64,
     ) -> Result<Vec<HistoryRunReceipt>> {
-        let mut statement = conn.prepare(
+        let mut statement = conn.prepare_cached(
             "SELECT
                 r.id,
                 r.history_id,
@@ -2300,7 +2319,7 @@ impl HistoryManager {
         conn: &Connection,
         run_receipt_id: i64,
     ) -> Result<Vec<HistoryDeliveryAttempt>> {
-        let mut statement = conn.prepare(
+        let mut statement = conn.prepare_cached(
             "SELECT id, history_id, run_receipt_id, delivery_method, delivery_outcome, dispatched_at_ms,
                     observation_ms
              FROM delivery_attempts

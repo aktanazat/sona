@@ -138,10 +138,14 @@ final class PhoneDictation: ObservableObject {
                 settle(error: NSLocalizedString("status.microphoneOff", comment: ""))
                 return
             }
-            let speechGranted = await withCheckedContinuation { continuation in
+            let speechGranted: Bool = switch SFSpeechRecognizer.authorizationStatus() {
+            case .authorized: true
+            case .notDetermined: await withCheckedContinuation { continuation in
                 SFSpeechRecognizer.requestAuthorization { status in
                     continuation.resume(returning: status == .authorized)
                 }
+            }
+            default: false
             }
             guard !Task.isCancelled, sessionID == id else { return }
             guard speechGranted else {

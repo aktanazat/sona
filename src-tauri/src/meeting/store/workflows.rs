@@ -240,6 +240,34 @@ impl MeetingStore {
         Ok(result)
     }
 
+    /// The Home feed only shows successful runs with a visible effect and
+    /// a meeting to open, apart from meeting activity such as a skipped prompt.
+    pub(crate) fn overview_workflow_receipts(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<WorkflowRunReceipt>, StoreError> {
+        let connection = self.connection()?;
+        let mut statement = connection.prepare(
+            "SELECT r.id, r.workflow_id, r.status, r.started_at_utc_ms,
+                    r.finished_at_utc_ms, r.outcome_summary, r.error,
+                    e.kind, e.payload_json
+               FROM workflow_runs r
+               JOIN workflow_events e ON e.id = r.event_id
+              WHERE r.status = 'ok'
+              ORDER BY r.started_at_utc_ms DESC, r.id DESC",
+        )?;
+        let mut rows = statement.query([])?;
+        let mut found = Vec::new();
+        while found.len() < limit {
+            let Some(row) = rows.next()? else { break };
+            let receipt = receipt_from_columns(receipt_columns(row)?)?;
+            if belongs_in_overview(&receipt) {
+                found.push(receipt);
+            }
+        }
+        Ok(found)
+    }
+
     pub(crate) fn workflow_run_revision(&self) -> Result<u64, StoreError> {
         let connection = self.connection()?;
         workflow_run_revision_in(&connection)
@@ -729,6 +757,27 @@ pub(super) fn receipt_from_columns(
         outcome_counts,
         error: columns.6,
     })
+}
+
+fn belongs_in_overview(receipt: &WorkflowRunReceipt) -> bool {
+    if receipt.status != WorkflowRunStatus::Ok
+        || !(matches!(
+            receipt.jump_target.as_ref(),
+            Some(WorkflowJumpTarget::Meeting { .. })
+        ) || receipt.workflow_id == WorkflowId::MeetingActivity)
+    {
+        return false;
+    }
+    let counts = &receipt.outcome_counts;
+    match receipt.outcome_code {
+        WorkflowOutcomeCode::PersonLinks => counts.changes != 0,
+        WorkflowOutcomeCode::Continuity => counts.carried != 0,
+        WorkflowOutcomeCode::VocabularyCandidates => counts.candidates != 0,
+        WorkflowOutcomeCode::DocumentLinks => counts.persons != 0,
+        WorkflowOutcomeCode::LearningSuggestions => counts.suggestions != 0,
+        WorkflowOutcomeCode::AlreadyProcessed | WorkflowOutcomeCode::Skipped => false,
+        _ => true,
+    }
 }
 
 /// What a stored run means, in the two forms a reader needs: one outcome code

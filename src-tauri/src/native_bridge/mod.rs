@@ -607,6 +607,22 @@ async fn call(app: &AppHandle, method: &str, params: Option<&RawValue>) -> Resul
             })
             .await?
         }
+        "library_run_receipts" => {
+            let mut args = Args::parse(params)?;
+            let history_ids = args.take("historyIds")?;
+            let history = app.state::<Arc<crate::managers::history::HistoryManager>>();
+            reply(
+                history
+                    .run_receipts_for_rows(history_ids)
+                    .map_err(|error| error.to_string()),
+            )
+        }
+        "overview_workflow_receipts" => {
+            let mut args = Args::parse(params)?;
+            let limit = args.take("limit")?;
+            let meetings = app.state::<Arc<crate::meeting::session::MeetingSessionManager>>();
+            reply(meetings.overview_workflow_receipts(limit).await)
+        }
         _ => dispatch::call(app, method, params).await,
     }
 }

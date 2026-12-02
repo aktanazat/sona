@@ -16,8 +16,7 @@ final class OverviewStore {
     private static let trendRange = "days_180"
     /// How far ahead the upcoming list looks.
     private static let upcomingDays = 7
-    /// One page of the run log, and how many feed rows are worth drawing.
-    private static let runPageSize = 20
+    /// How many workflow runs the feed draws.
     private static let receiptLimit = 3
     /// How many open loops the inbox is asked for. Home counts them, so a
     /// full answer reads as this many or more.
@@ -310,24 +309,9 @@ final class OverviewStore {
         }
     }
 
-    /// Pages the run log until three feed-worthy runs are found or the log
-    /// ends. A quiet pass keeps its row in the full run log under Settings,
-    /// not here.
+    /// The store skips quiet runs before serializing the Home feed.
     private func loadReceipts() async throws -> [FeedReceipt] {
-        var found: [FeedReceipt] = []
-        var cursor: FeedCursor?
-        repeat {
-            let request = FeedRunsRequest(cursor: cursor, limit: Self.runPageSize)
-            let page: FeedRuns = try await core.request("workflow_runs", FeedRunsParams(request: request))
-            for receipt in page.entries where receipt.belongsInFeed {
-                found.append(receipt)
-                if found.count == Self.receiptLimit {
-                    return found
-                }
-            }
-            cursor = page.nextCursor
-        } while cursor != nil
-        return found
+        try await core.request("overview_workflow_receipts", ["limit": Self.receiptLimit])
     }
 
     /// The dictation column. The command fails with no message

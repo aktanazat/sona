@@ -27,7 +27,10 @@ final class LibraryStore {
     /// The rows on screen, newest first.
     private(set) var rows: [HistoryRow] = []
     /// The same rows in local-day groups, which is how the feed draws them.
-    private(set) var days: [HistoryDay] = []
+    var days: [HistoryDay] { groupedDays.entries }
+    private var groupedDays = HistoryDays()
+    @ObservationIgnored private var daysCalendar = Calendar.current
+    @ObservationIgnored private var rowIDs: Set<Int64> = []
     private(set) var phase: LibraryPhase = .loading
     private(set) var hasMore = false
     /// The search the rows on screen answer to.
@@ -117,6 +120,11 @@ final class LibraryStore {
     @ObservationIgnored private var stopAt: TimeInterval?
     @ObservationIgnored private var keptRequest = 0
     @ObservationIgnored private var recoveryPending = false
+    @ObservationIgnored private var displayed = false
+    @ObservationIgnored private var loadedQuery: String?
+    @ObservationIgnored private var historyRefresh: Task<Void, Never>?
+    @ObservationIgnored private var historyPageDirty = false
+    @ObservationIgnored private var historyStatsDirty = false
 
     init(core: Core) {
         self.core = core
@@ -143,6 +151,11 @@ final class LibraryStore {
             Task { await self.loadKept() }
         }
         core.observeSettings(LibrarySettings.self) { [weak self] _ in self?.loadSettings() }
+    }
+
+    func displayed(_ visible: Bool) {
+        displayed = visible
+        if !visible { historyPageDirty = false; historyStatsDirty = false }
     }
 
     /// The first read: the page the reader sees, and the smaller answers
@@ -197,9 +210,10 @@ final class LibraryStore {
         paging = true
         if append {
             if phase == .ready || phase == .pagingError { phase = .paging }
-        } else {
+        } else if loadedQuery != activeQuery || rows.isEmpty {
             rows = []
-            days = []
+            rowIDs.removeAll()
+            groupedDays = HistoryDays()
             hasMore = false
             phase = .loading
         }
@@ -212,15 +226,23 @@ final class LibraryStore {
                     HistorySearchParams(query: trimmed, cursor: cursor, limit: Self.pageSize))
             guard request == pageRequest else { return }
             if append {
-                let known = Set(rows.map(\.id))
-                rows += page.entries.filter { !known.contains($0.id) }
+                let added = page.entries.filter { rowIDs.insert($0.id).inserted }
+                rows += added
+                let calendar = Calendar.current
+                if calendar == daysCalendar {
+                    groupedDays.append(added, kept: keptIds, calendar: calendar)
+                } else {
+                    rebuildDays()
+                }
             } else {
                 rows = page.entries
+                rowIDs = Set(rows.lazy.map(\.id))
+                loadedQuery = activeQuery
+                rebuildDays()
+                evictReceipts()
             }
             hasMore = page.hasMore
             phase = .ready
-            rebuildDays()
-            evictReceipts()
         } catch {
             guard request == pageRequest else { return }
             phase = append ? .pagingError : .error
@@ -231,22 +253,9 @@ final class LibraryStore {
     /// The rows in local-day groups, with the runs that produced no words held
     /// apart: a day of those is one line to open, not one full row each.
     private func rebuildDays() {
-        let calendar = Calendar.current
-        var order: [Date] = []
-        var grouped: [Date: [HistoryRow]] = [:]
-        for row in rows {
-            let day = calendar.startOfDay(for: row.item.date)
-            if grouped[day] == nil { order.append(day) }
-            grouped[day, default: []].append(row)
-        }
-        days = order.map { day in
-            let items = grouped[day] ?? []
-            return HistoryDay(
-                id: day,
-                heading: day.relativeDay,
-                spoken: items.filter { !$0.silent },
-                silent: items.filter { $0.silent && !keptIds.contains($0.id) })
-        }
+        daysCalendar = .current
+        groupedDays = HistoryDays()
+        groupedDays.append(rows, kept: keptIds, calendar: daysCalendar)
     }
 
     // MARK: - Kept recordings
@@ -295,15 +304,21 @@ final class LibraryStore {
             if activeQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 if let row {
                     rows.removeAll { $0.id == row.id }
+                    rowIDs.remove(row.id)
                     let index = rows.firstIndex { held in
                         held.item.date < row.item.date || (held.item.date == row.item.date && held.id < row.id)
                     } ?? rows.endIndex
                     // A row older than every loaded one arrives with its own page.
-                    if index < rows.endIndex || !hasMore { rows.insert(row, at: index) }
+                    if index < rows.endIndex || !hasMore {
+                        rows.insert(row, at: index)
+                        rowIDs.insert(row.id)
+                    }
                     rebuildDays()
                 } else {
-                    reload()
+                    historyPageDirty = true
                 }
+            } else {
+                historyPageDirty = true
             }
         case .updated:
             if let row {
@@ -312,12 +327,13 @@ final class LibraryStore {
                 rebuildDays()
                 // A retry or a reprocess writes a new receipt for this row.
                 receipts[row.id] = nil
-                loadReceipts(for: row.id)
+                requestReceipts(for: row.id)
             } else {
-                reload()
+                historyPageDirty = true
             }
         case let .deleted(id):
             rows.removeAll { $0.id == id }
+            rowIDs.remove(id)
             deleting.remove(id)
             receipts[id] = nil
             if expanded == id { expanded = nil }
@@ -328,9 +344,28 @@ final class LibraryStore {
             rows[index].item.saved.toggle()
             rebuildDays()
         }
-        Task {
-            await refreshStats()
-            await loadTrend()
+        scheduleHistoryRefresh()
+    }
+
+    /// Audio imports save through the ordinary history writer, so its event
+    /// updates the visible row without an import-specific reload.
+    private func scheduleHistoryRefresh() {
+        guard displayed else { return }
+        historyStatsDirty = true
+        guard historyRefresh == nil else { return }
+        historyRefresh = Task {
+            defer { historyRefresh = nil }
+            repeat {
+                try? await Task.sleep(for: Self.searchPause)
+                guard displayed else { return }
+                let reloadPage = historyPageDirty
+                historyPageDirty = false
+                historyStatsDirty = false
+                async let totals: Void = refreshStats()
+                async let trend: Void = loadTrend()
+                if reloadPage { await fetchPage(cursor: nil) }
+                _ = await (totals, trend)
+            } while historyStatsDirty
         }
     }
 
@@ -382,23 +417,17 @@ final class LibraryStore {
         let ids = receiptsAsked
         receiptsAsked.removeAll()
         receiptsReading = ids
-        let core = core
-        let read = await withTaskGroup(of: (Int64, ReceiptLoad).self) { group in
-            for id in ids {
-                group.addTask {
-                    do {
-                        let list: [HistoryRunReceipt] = try await core.request(
-                            "get_history_run_receipts", HistoryEntryParam(historyId: id))
-                        return (id, .ready(list.sorted { $0.completedAtMs > $1.completedAtMs }))
-                    } catch {
-                        return (id, .failed)
-                    }
-                }
+        let reply: [String: [HistoryRunReceipt]?]? = try? await core.request(
+            "library_run_receipts", ["historyIds": ids.sorted()])
+        let read = Dictionary(uniqueKeysWithValues: ids.map { id in
+            let load: ReceiptLoad
+            if let receipts = reply?[String(id)] ?? nil {
+                load = .ready(receipts.sorted { $0.completedAtMs > $1.completedAtMs })
+            } else {
+                load = .failed
             }
-            var read: [Int64: ReceiptLoad] = [:]
-            for await (id, load) in group { read[id] = load }
-            return read
-        }
+            return (id, load)
+        })
         receipts.merge(read) { _, new in new }
         receiptsReading.removeAll()
         receiptRead = receiptsAsked.isEmpty ? nil : Task { await readAskedReceipts() }
@@ -413,8 +442,7 @@ final class LibraryStore {
     /// Rows that left the page drop their receipts; the rows that arrived ask
     /// for their own.
     private func evictReceipts() {
-        let visible = Set(rows.map(\.id))
-        receipts = receipts.filter { visible.contains($0.key) }
+        receipts = receipts.filter { rowIDs.contains($0.key) }
     }
 
     // MARK: - What a row can do

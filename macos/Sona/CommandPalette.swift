@@ -341,11 +341,14 @@ struct CommandPalette: View {
     /// the question in the field now.
     private var sections: [(label: String, rows: [PaletteRow], live: Bool)] {
         var sections: [(label: String, rows: [PaletteRow], live: Bool)] = []
-        let actions = actions
-        let task = actions.filter { $0.group == .work }.map(PaletteRow.action)
-        let navigation = actions.filter { $0.group == .navigation }.map(PaletteRow.action)
-        let verbs = actions.filter { $0.group == .actions }.map(PaletteRow.action)
-        let links = trimmed.isEmpty ? [] : actions.filter { $0.group == .quicklinks }.map(PaletteRow.action)
+        var local: [PaletteAction.Group: [PaletteRow]] = [:]
+        for action in actions where action.group != .quicklinks || !trimmed.isEmpty {
+            local[action.group, default: []].append(.action(action))
+        }
+        let task = local[.work] ?? []
+        let navigation = local[.navigation] ?? []
+        let verbs = local[.actions] ?? []
+        let links = local[.quicklinks] ?? []
         if !task.isEmpty { sections.append((model.workTargets.count > 1 ? "Tasks" : "Task", task, true)) }
         let matches = model.paletteMatches(trimmed)
         for (label, picked) in [

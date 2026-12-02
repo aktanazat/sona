@@ -91,10 +91,10 @@ private final class PhoneLibraryDisk: @unchecked Sendable {
         self.queue = queue
     }
 
-    func load() throws -> Snapshot {
-        try queue.sync {
-            try loadIfNeeded()
-            return Snapshot(revision: revision, notes: notes)
+    func load() async throws -> Snapshot {
+        try await perform {
+            try self.loadIfNeeded()
+            return Snapshot(revision: self.revision, notes: self.notes)
         }
     }
 
@@ -201,10 +201,13 @@ final class PhoneLibrary: ObservableObject {
         let saving: Task<Bool, Never>
     }
 
-    @Published private(set) var notes: [PhoneNote] = []
+    /// Nil until the disk has answered. Consumers may not mistake a cold or
+    /// protected index for a library with nothing in it.
+    @Published private(set) var notes: [PhoneNote]?
     @Published var error: String?
     private let disk: PhoneLibraryDisk
-    private var revision: UInt64 = 0
+    private var reading: Task<[PhoneNote], Error>?
+    private(set) var revision: UInt64?
 
     init(
         directory: URL = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -212,7 +215,24 @@ final class PhoneLibrary: ObservableObject {
         persistenceQueue: DispatchQueue = DispatchQueue(label: "com.aktanazat.sona.phone-library", qos: .utility)
     ) {
         disk = PhoneLibraryDisk(directory: directory, queue: persistenceQueue)
-        do { apply(try disk.load()) } catch { self.error = error.localizedDescription }
+    }
+
+    func loadedNotes() async throws -> [PhoneNote] {
+        if let notes { return notes }
+        if let reading { return try await reading.value }
+        let reading = Task {
+            do {
+                let snapshot = try await disk.load()
+                return apply(snapshot)
+            } catch {
+                if let notes { return notes }
+                self.error = error.localizedDescription
+                throw error
+            }
+        }
+        self.reading = reading
+        defer { self.reading = nil }
+        return try await reading.value
     }
 
     func keep(kind: PhoneNote.Kind, title: String, text: String, date: Date = Date(), audio: CapturedAudio? = nil) async throws {
@@ -256,8 +276,9 @@ final class PhoneLibrary: ObservableObject {
     /// Keeps what the keyboard dictated by itself. Each note takes its dictation's id, so a
     /// dictation kept before a crash removed it from the queue is not kept twice.
     func importKeyboardDictations(from queue: KeyboardDictationQueue) async {
+        guard (try? await loadedNotes()) != nil else { return }
         for record in (try? queue.pending()) ?? [] {
-            if notes.contains(where: { $0.id == record.id }) {
+            if notes?.contains(where: { $0.id == record.id }) == true {
                 if let audio = record.audio { try? FileManager.default.removeItem(at: queue.audioURL(audio.file)) }
             } else {
                 let audio = await Task.detached { record.audio.flatMap { Self.captured($0, in: queue) } }.value
@@ -291,17 +312,23 @@ final class PhoneLibrary: ObservableObject {
         note.audioFile.map { disk.directory.appending(path: $0) }
     }
 
-    func audioURL(for revision: ThoughtRevision) -> URL? {
-        guard let note = notes.first(where: { $0.thoughtRevision == revision }),
+    func audioURL(for revision: ThoughtRevision) async -> URL? {
+        guard let index = try? await loadedNotes(),
+              let note = index.first(where: { $0.thoughtRevision == revision }),
               let url = audioURL(note), FileManager.default.fileExists(atPath: url.path) else { return nil }
         return url
     }
 
-    private func apply(_ snapshot: PhoneLibraryDisk.Snapshot) {
-        guard snapshot.revision >= revision else { return }
+    @discardableResult
+    private func apply(_ snapshot: PhoneLibraryDisk.Snapshot) -> [PhoneNote] {
+        if let revision, snapshot.revision <= revision, let notes {
+            if snapshot.revision == revision { error = nil }
+            return notes
+        }
         revision = snapshot.revision
         notes = snapshot.notes
         error = nil
+        return snapshot.notes
     }
 
     private static func note(id: UUID, kind: PhoneNote.Kind, title: String, text: String, date: Date, audio: CapturedAudio?) -> PhoneNote {

@@ -200,7 +200,6 @@ final class PhoneAgentChat: ObservableObject {
 
     /// One look at the outbox and the vault.
     func check() async {
-        await followOrphans()
         for turn in waiting where turn.status == .queued {
             guard let objectId = turn.askObjectId else { continue }
             switch await transport.outbox(objectId) {
@@ -217,8 +216,11 @@ final class PhoneAgentChat: ObservableObject {
                 if now().timeIntervalSince(since) > Self.sendWindow { await notSent(turn, objectId) }
             }
         }
-        if waiting.contains(where: { $0.status != .queued }), let replies = try? await transport.replies() {
-            for turn in waiting {
+        let awaitingReply = waiting.contains { $0.status != .queued }
+        let replies = awaitingReply || !orphans.isEmpty ? try? await transport.replies() : nil
+        await followOrphans(replies: replies)
+        if let replies {
+            for turn in waiting where turn.status != .queued {
                 guard let objectId = turn.askObjectId, let reply = replies[objectId] else { continue }
                 await apply(reply, to: turn)
             }
@@ -248,9 +250,8 @@ final class PhoneAgentChat: ObservableObject {
     /// it, and its reply when the Mac finishes. Each delete counts only once it went
     /// through; until then it is tried again. An orphan whose ask is gone is let go
     /// after the Mac's own windows if no final reply came.
-    private func followOrphans() async {
+    private func followOrphans(replies: [String: AgentReplyManifest]?) async {
         guard !orphans.isEmpty else { return }
-        let replies = try? await transport.replies()
         var kept: [Orphan] = []
         for var orphan in orphans {
             let objectId = orphan.askObjectId
