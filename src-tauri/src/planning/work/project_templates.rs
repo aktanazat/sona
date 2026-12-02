@@ -220,30 +220,8 @@ fn lead(project: &Project) -> WorkOwner {
     }
 }
 
-/// The meetings and meeting commitments `task` was drawn from.
-fn drawn_from(conn: &Connection, task: &WorkItem) -> Result<Vec<ProjectTemplateSource>> {
-    let mut sources: Vec<ProjectTemplateSource> = task
-        .source_loop_id
-        .iter()
-        .map(|id| ProjectTemplateSource {
-            kind: EvidenceSourceKind::Loop,
-            id: id.clone(),
-        })
-        .collect();
-    let mut statement = conn.prepare_cached(
-        "SELECT source_kind, source_id FROM planning_evidence_links
-          WHERE target_kind = 'task' AND target_id = ?1 AND source_kind IN ('meeting', 'loop')",
-    )?;
-    for source in statement.query_map([&task.id], |row| {
-        Ok(ProjectTemplateSource {
-            kind: row.get(0)?,
-            id: row.get(1)?,
-        })
-    })? {
-        sources.push(source?);
-    }
-    Ok(sources)
-}
+const TEMPLATE_TASKS: &str = "t.project_id = ?1 AND t.trashed_at_ms IS NULL
+    AND t.status NOT IN ('triage', 'canceled', 'duplicate')";
 
 /// What a template of the project holds. Milestone offsets count from its
 /// start day, or from the day it was made when it has none. Tasks waiting
@@ -277,44 +255,79 @@ pub(crate) fn fields_of(
         .iter()
         .map(|milestone| (milestone.id.as_str(), milestone.title.as_str()))
         .collect();
-    let mut statement = conn.prepare(
-        "SELECT id FROM planning_tasks
-          WHERE project_id = ?1 AND trashed_at_ms IS NULL
-            AND status NOT IN ('triage', 'canceled', 'duplicate')
-          ORDER BY number",
-    )?;
-    let ids = statement
-        .query_map([&project.id], |row| row.get(0))?
-        .collect::<rusqlite::Result<Vec<String>>>()?;
-    let mut kept = Vec::with_capacity(ids.len());
-    for id in &ids {
-        let item = items::item(conn, id)?;
+    let mut evidence = conn.prepare(&format!(
+        "SELECT e.target_id, e.source_kind, e.source_id FROM planning_tasks t
+         JOIN planning_evidence_links e ON e.target_kind = 'task' AND e.target_id = t.id
+         WHERE {TEMPLATE_TASKS} AND e.source_kind IN ('meeting', 'loop') ORDER BY e.rowid"
+    ))?;
+    let mut sources = HashMap::<String, Vec<ProjectTemplateSource>>::new();
+    let mut rows = evidence.query([&project.id])?;
+    while let Some(row) = rows.next()? {
+        sources
+            .entry(row.get(0)?)
+            .or_default()
+            .push(ProjectTemplateSource {
+                kind: row.get(1)?,
+                id: row.get(2)?,
+            });
+    }
+    let mut statement = conn.prepare(&format!(
+        "SELECT t.id, t.parent_id, t.title, t.details, t.estimate, t.priority, t.milestone_id,
+                t.source_loop_id, (SELECT group_concat(label_id) FROM planning_task_labels
+                                  WHERE task_id = t.id ORDER BY label_id)
+         FROM planning_tasks t WHERE {TEMPLATE_TASKS} ORDER BY t.number"
+    ))?;
+    let mut tasks = statement.query([&project.id])?;
+    let mut ids = Vec::<String>::new();
+    let mut kept = Vec::new();
+    while let Some(row) = tasks.next()? {
+        let id: String = row.get(0)?;
+        let mut drawn_from = sources.remove(&id).unwrap_or_default();
+        if let Some(id) = row.get(7)? {
+            drawn_from.insert(
+                0,
+                ProjectTemplateSource {
+                    kind: EvidenceSourceKind::Loop,
+                    id,
+                },
+            );
+        }
+        if drawn_from
+            .iter()
+            .any(|source| hides(source.kind, &source.id))
+        {
+            continue;
+        }
+        let mut label_ids = row
+            .get::<_, Option<String>>(8)?
+            .map(|ids| ids.split(',').map(str::to_owned).collect::<Vec<_>>())
+            .unwrap_or_default();
+        label_ids.sort_unstable();
         let task = ProjectTemplateTask {
-            milestone: item
-                .milestone_id
+            title: row.get(2)?,
+            details: row.get(3)?,
+            estimate: row.get(4)?,
+            priority: row.get(5)?,
+            milestone: row
+                .get::<_, Option<String>>(6)?
                 .as_deref()
                 .and_then(|id| titles.get(id))
                 .map(|title| (*title).to_owned()),
-            drawn_from: drawn_from(conn, &item)?,
-            title: item.title,
-            details: item.details,
-            label_ids: item.label_ids,
-            estimate: item.estimate,
-            priority: item.priority,
+            drawn_from,
+            label_ids,
             parent: None,
         };
-        if !task.drawn_from_any(hides) {
-            kept.push((id.as_str(), item.parent_id, task));
-        }
+        ids.push(id);
+        kept.push((row.get::<_, Option<String>>(1)?, task));
     }
-    let places: HashMap<&str, usize> = kept
+    let places: HashMap<&str, usize> = ids
         .iter()
         .enumerate()
-        .map(|(place, (id, ..))| (*id, place))
+        .map(|(place, id)| (id.as_str(), place))
         .collect();
     let tasks = kept
         .into_iter()
-        .map(|(_, parent_id, task)| ProjectTemplateTask {
+        .map(|(parent_id, task)| ProjectTemplateTask {
             parent: parent_id.and_then(|parent_id| places.get(parent_id.as_str()).copied()),
             ..task
         })
