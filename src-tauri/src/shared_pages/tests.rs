@@ -442,15 +442,24 @@ fn moment_fixture(
     std::sync::Arc<crate::meeting::store::MeetingStore>,
     Draft,
 )> {
+    let (directory, store) = store();
+    let draft = moment_fixture_in(&store, overlapping, recorded)?;
+    Ok((directory, store, draft))
+}
+
+fn moment_fixture_in(
+    store: &std::sync::Arc<crate::meeting::store::MeetingStore>,
+    overlapping: bool,
+    recorded: bool,
+) -> super::Result<Draft> {
     use crate::meeting::store::{TrackCreation, TranscriptRevisionInput, TranscriptSegmentInput};
     use crate::meeting::types::{
         AudioFormat, CapturedPacket, MeetingPlanId, MeetingStoragePlan, PacketDiscontinuityFlags,
         ProcessingDestination, SourceEpoch, SourceKind, SourceStartReport, SourceTrackId,
         TimestampBridge,
     };
-    let (directory, store) = store();
     let session_id = crate::meeting::store::workflow_core_tests::recorded_meeting(
-        &store,
+        store,
         "OUTSIDE_TITLE_G2",
         WHEN,
     );
@@ -567,7 +576,7 @@ fn moment_fixture(
     store
         .complete_transcript_revision(session_id, revision)
         .map_err(super::store_error)?;
-    let mut draft = super::fresh_draft(Some(&store), session_id)?;
+    let mut draft = super::fresh_draft(Some(store), session_id)?;
     draft.moment = Some(super::Moment { first: 1, last: 2 });
     draft.include.audio = true;
     draft.include.notes = true;
@@ -580,7 +589,7 @@ fn moment_fixture(
         due: None,
     }];
     draft.content.notes = vec!["OUTSIDE_NOTES_G2".to_owned()];
-    Ok((directory, store, draft))
+    Ok(draft)
 }
 
 #[test]
@@ -588,7 +597,7 @@ fn sealed_moment_has_only_selected_words_and_exact_preview_samples() {
     use crate::cloud_sync::crypto::{open_share_payload, SharePayloadContext, SharePayloadDomain};
     let (directory, store, draft) = moment_fixture(false, true).unwrap();
     let paths = Paths::new(directory.path());
-    let preview = super::preview(&paths, Some(&store), &draft).unwrap();
+    let preview = super::preview(&paths, Some(&store), &draft, Some(uuid::Uuid::new_v4())).unwrap();
     let prepared = super::prepare_moment(Some(&store), &draft).unwrap();
     let built = prepared.page_at(chrono::DateTime::UNIX_EPOCH).unwrap();
     let root = [23; 32];
@@ -655,7 +664,7 @@ fn sealed_moment_has_only_selected_words_and_exact_preview_samples() {
 fn moment_does_not_publish_after_selection_or_transcript_changes() {
     let (directory, store, mut draft) = moment_fixture(false, true).unwrap();
     let paths = Paths::new(directory.path());
-    let digest = super::preview(&paths, Some(&store), &draft)
+    let digest = super::preview(&paths, Some(&store), &draft, Some(uuid::Uuid::new_v4()))
         .unwrap()
         .moment_digest
         .unwrap();
@@ -687,13 +696,13 @@ fn overlapping_unselected_turn_requires_disabling_clip_or_expanding_range() {
     let (directory, store, mut draft) = moment_fixture(true, true).unwrap();
     let paths = Paths::new(directory.path());
     assert_eq!(
-        super::preview(&paths, Some(&store), &draft)
+        super::preview(&paths, Some(&store), &draft, Some(uuid::Uuid::new_v4()))
             .unwrap_err()
             .code,
         Code::MomentOverlap
     );
     draft.moment.as_mut().unwrap().last = 3;
-    let preview = super::preview(&paths, Some(&store), &draft).unwrap();
+    let preview = super::preview(&paths, Some(&store), &draft, Some(uuid::Uuid::new_v4())).unwrap();
     assert_eq!(preview.page.transcript.unwrap().len(), 3);
     assert!(preview.audio_path.is_some());
 }
@@ -703,13 +712,13 @@ fn unrecorded_meeting_can_share_the_moment_without_audio() {
     let (directory, store, mut draft) = moment_fixture(false, false).unwrap();
     let paths = Paths::new(directory.path());
     assert_eq!(
-        super::preview(&paths, Some(&store), &draft)
+        super::preview(&paths, Some(&store), &draft, Some(uuid::Uuid::new_v4()))
             .unwrap_err()
             .code,
         Code::AudioUnavailable
     );
     draft.include.audio = false;
-    let preview = super::preview(&paths, Some(&store), &draft).unwrap();
+    let preview = super::preview(&paths, Some(&store), &draft, Some(uuid::Uuid::new_v4())).unwrap();
     assert_eq!(preview.page.transcript.unwrap().len(), 2);
     assert_eq!((preview.audio_path, preview.page.audio), (None, None));
 }
@@ -718,16 +727,8 @@ fn unrecorded_meeting_can_share_the_moment_without_audio() {
 fn moment_publish_does_not_use_preview_audio_after_recording_is_purged() {
     let (directory, store, draft) = moment_fixture(false, true).unwrap();
     let paths = Paths::new(directory.path());
-    let preview = super::preview(&paths, Some(&store), &draft).unwrap();
-    store
-        .with_planning_snapshot(|connection| {
-            connection.execute(
-                "UPDATE meeting_sessions SET audio_purged_at_utc_ms = ?1 WHERE id = ?2",
-                rusqlite::params![WHEN, &draft.meeting_id],
-            )?;
-            Ok(())
-        })
-        .unwrap();
+    let preview = super::preview(&paths, Some(&store), &draft, Some(uuid::Uuid::new_v4())).unwrap();
+    purge_fixture_audio(&store, &draft);
     assert_eq!(
         super::publish_moment(
             &paths,
@@ -738,5 +739,187 @@ fn moment_publish_does_not_use_preview_audio_after_recording_is_purged() {
         .unwrap_err()
         .code,
         Code::AudioUnavailable
+    );
+}
+
+fn purge_fixture_audio(store: &crate::meeting::store::MeetingStore, draft: &Draft) {
+    use crate::meeting::types::MeetingRetentionPolicy;
+    let id = super::meeting_id(&draft.meeting_id);
+    // PANIC: the fixture cannot exercise retention without a committed end time.
+    let id = id.expect("fixture meeting id");
+    // PANIC: this test needs an ended recording to exercise the real retention sweep.
+    store
+        .with_planning_snapshot(|connection| {
+            connection.execute(
+                "UPDATE meeting_sessions SET ended_at_utc_ms = ?1 WHERE id = ?2",
+                rusqlite::params![WHEN, &draft.meeting_id],
+            )?;
+            Ok(())
+        })
+        .expect("finish synthetic recording");
+    // PANIC: the fixture's retention setting is part of its setup.
+    let revision = store
+        .audio_retention_policy()
+        .expect("audio retention policy")
+        .revision;
+    // PANIC: do not continue the test unless its real part-retention writer runs.
+    store
+        .set_audio_retention_policy(
+            MeetingOperationId::new(),
+            WHEN,
+            revision,
+            &MeetingRetentionPolicy::DeleteAfterDays { days: 30 },
+        )
+        .expect("set audio retention");
+    assert!(matches!(
+        store.purge_audio_at(id, WHEN + 31 * 86_400_000),
+        Ok(true)
+    ));
+}
+
+#[test]
+fn automatic_moment_preview_files_leave_with_their_owner_or_purge() {
+    let (directory, store, mut draft) = moment_fixture(false, true).unwrap();
+    let paths = Paths::new(directory.path());
+    let owner = Some(uuid::Uuid::new_v4());
+    let first = super::preview(&paths, Some(&store), &draft, owner).unwrap();
+    let first_audio = first.audio_path.unwrap();
+    assert!(std::path::Path::new(&first_audio).is_file());
+    assert!(!std::path::Path::new(&first.html_path)
+        .starts_with(paths.draft_dir(&draft.meeting_id).unwrap()));
+    draft.moment.as_mut().unwrap().first = 2;
+    let second = super::preview(&paths, Some(&store), &draft, owner).unwrap();
+    assert!(!std::path::Path::new(&first.html_path).exists());
+    assert!(!std::path::Path::new(&first_audio).exists());
+    let second_audio = second.audio_path.unwrap();
+    assert!(std::path::Path::new(&second_audio).is_file());
+    store.release_moment_preview(owner.unwrap()).unwrap();
+    assert!(!std::path::Path::new(&second.html_path).exists());
+    assert!(!std::path::Path::new(&second_audio).exists());
+
+    let third = super::preview(&paths, Some(&store), &draft, owner).unwrap();
+    let external = directory.path().join("user-export.html");
+    let exported = super::prepare_moment(Some(&store), &draft)
+        .unwrap()
+        .export_preview(Some(&store), &external)
+        .unwrap();
+    purge_fixture_audio(&store, &draft);
+    assert!(!std::path::Path::new(&third.html_path).exists());
+    assert!(!std::path::Path::new(&third.audio_path.unwrap()).exists());
+    assert!(external.is_file());
+    assert!(std::path::Path::new(&exported.audio_path.unwrap()).is_file());
+}
+
+#[test]
+fn git_refuses_a_moment_kept_local_while_its_commit_is_staged() {
+    let (directory, store, draft) = moment_fixture(false, true).unwrap();
+    let id = super::meeting_id(&draft.meeting_id).unwrap();
+    let series = "synthetic-privacy";
+    store.remember_calendar_facts(id, &weekly(series)).unwrap();
+    let prepared = super::prepare_moment(Some(&store), &draft).unwrap();
+    let remote = directory.path().join("remote.git");
+    let clone = directory.path().join("clone");
+    let git = |args: &[&str]| {
+        std::process::Command::new("/usr/bin/git")
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    let remote_name = remote.to_str().unwrap();
+    let clone_name = clone.to_str().unwrap();
+    assert!(git(&["init", "--bare", "--quiet", remote_name])
+        .status
+        .success());
+    assert!(git(&["init", "--quiet", clone_name]).status.success());
+    assert!(git(&["-C", clone_name, "config", "user.name", "Synthetic"])
+        .status
+        .success());
+    assert!(git(&[
+        "-C",
+        clone_name,
+        "config",
+        "user.email",
+        "fixture@example.invalid"
+    ])
+    .status
+    .success());
+    let error = super::git::publish(
+        &clone,
+        remote_name,
+        |dir| {
+            fs::write(dir.join(MARKER), b"synthetic").map_err(super::registry::io_failed)?;
+            store
+                .set_series_remote_opt_out(
+                    &MeetingSeriesRemoteOptOutSetRequest {
+                        operation_id: MeetingOperationId::new(),
+                        series_key: series.to_owned(),
+                        remote_intelligence_opt_out: true,
+                        expected_revision: store.series_revision().map_err(super::store_error)?,
+                    },
+                    WHEN,
+                )
+                .map_err(super::store_error)?;
+            Ok(())
+        },
+        || super::authorize_share(Some(&store), id, true, Some(prepared.source_revision)),
+    )
+    .unwrap_err();
+    assert_eq!(error.code, Code::MeetingNotFound);
+    assert!(git(&["--git-dir", remote_name, "show-ref"])
+        .stdout
+        .is_empty());
+}
+
+#[test]
+fn holding_publish_permission_does_not_stop_another_recording_checkpoint() {
+    use crate::meeting::types::{CapturedPacket, MeetingStoragePlan, SourceEpoch};
+    let (_directory, store, draft) = moment_fixture(false, true).unwrap();
+    let id = super::meeting_id(&draft.meeting_id).unwrap();
+    let other = moment_fixture_in(&store, false, false).unwrap();
+    let other_id = super::meeting_id(&other.meeting_id).unwrap();
+    let track_id = store.review_snapshot(other_id).unwrap().tracks[0].track_id;
+    let mut writer = store
+        .open_track_writer(
+            other_id,
+            track_id,
+            MeetingStoragePlan {
+                format_version: 1,
+                record_max_payload_bytes: 4096,
+                checkpoint_interval_ms: 1,
+                source_lane_sample_capacity: 1024,
+                source_lane_descriptor_capacity: 4,
+            },
+        )
+        .unwrap();
+    let gate = super::authorize_share(Some(&store), id, true, None).unwrap();
+    let (completed, result) = std::sync::mpsc::channel();
+    let worker = std::thread::spawn(move || {
+        let checkpoint = writer
+            .accept(
+                CapturedPacket {
+                    track_id,
+                    source_epoch: SourceEpoch::new(0),
+                    format_epoch: 1,
+                    sequence: 0,
+                    native_timestamp_value: None,
+                    native_timestamp_timescale: None,
+                    host_monotonic_anchor_ns: None,
+                    sample_rate_hz: 16_000,
+                    channels: 1,
+                    frame_count: 320,
+                    discontinuity_flags: Default::default(),
+                },
+                &[0.2; 320],
+            )
+            .and_then(|_| writer.seal());
+        let _ = completed.send(checkpoint);
+    });
+    let checkpoint = result.recv_timeout(std::time::Duration::from_secs(5));
+    drop(gate);
+    worker.join().unwrap();
+    assert_eq!(checkpoint.unwrap(), Ok(()));
+    assert_eq!(
+        store.review_snapshot(other_id).unwrap().tracks[0].durable_record_count,
+        1
     );
 }

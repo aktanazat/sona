@@ -323,6 +323,7 @@ impl MeetingStore {
         source: CalendarEventSource,
     ) -> Result<(), StoreError> {
         let event_json = serde_json::to_string(event).map_err(|_| StoreError::Invalid)?;
+        let _privacy = self.share_privacy_fence()?;
         let mut connection = self.connection()?;
         let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
         transaction.execute(

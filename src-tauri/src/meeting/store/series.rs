@@ -478,6 +478,7 @@ impl MeetingStore {
         request: &MeetingSeriesRemoteOptOutSetRequest,
         requested_at_utc_ms: i64,
     ) -> Result<MeetingSeriesMutationResult, StoreError> {
+        let _privacy = self.share_privacy_fence()?;
         self.write_series_preference(
             &request.series_key,
             request.operation_id,

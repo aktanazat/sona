@@ -22,6 +22,18 @@ pub struct SharedDraftBody {
 }
 
 #[derive(Clone, Debug, Deserialize, Type)]
+#[serde(untagged)]
+pub enum SharedPreviewRequest {
+    Render {
+        draft: Box<Draft>,
+        preview_owner: Option<uuid::Uuid>,
+    },
+    Release {
+        release: uuid::Uuid,
+    },
+}
+
+#[derive(Clone, Debug, Deserialize, Type)]
 pub struct SharedPublishRequest {
     pub draft: Draft,
     pub moment_digest: Option<String>,
@@ -134,11 +146,28 @@ pub async fn shared_drafts(app: AppHandle) -> Result<Vec<DraftEntry>, SharedPage
 pub async fn shared_preview(
     app: AppHandle,
     manager: State<'_, Arc<MeetingSessionManager>>,
-    request: SharedDraftBody,
-) -> Result<SharedPreview, SharedPagesErrorCode> {
+    request: SharedPreviewRequest,
+) -> Result<Option<SharedPreview>, SharedPagesErrorCode> {
     let paths = paths(&app)?;
     let store = meetings(&manager).await;
-    blocking(move || shared_pages::preview(&paths, store.as_deref(), &request.draft)).await
+    blocking(move || match request {
+        SharedPreviewRequest::Render {
+            draft,
+            preview_owner,
+        } => shared_pages::preview(&paths, store.as_deref(), &draft, preview_owner).map(Some),
+        SharedPreviewRequest::Release { release } => {
+            if let Some(store) = store {
+                store.release_moment_preview(release).map_err(|_| {
+                    shared_pages::SharedPagesError::new(
+                        SharedPagesErrorCode::Failed,
+                        "The moment preview could not be cleared.",
+                    )
+                })?;
+            }
+            Ok(None)
+        }
+    })
+    .await
 }
 
 /// Publishes one meeting's page. Only the share sheet's Share button sends

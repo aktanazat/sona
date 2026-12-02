@@ -88,6 +88,10 @@ final class ShareSheetModel {
     @ObservationIgnored private var dirty = false
     @ObservationIgnored private var revision = 0
     @ObservationIgnored private var pending: Task<Void, Never>?
+    @ObservationIgnored private let previewOwner = UUID()
+    @ObservationIgnored private var momentIO: Task<Void, Never>?
+    @ObservationIgnored private var ownsMomentPreview = false
+    @ObservationIgnored private var closed = false
 
     init(meetingId: String, core: Core, shared: SharedPagesStore) {
         self.meetingId = meetingId
@@ -103,10 +107,12 @@ final class ShareSheetModel {
     }
 
     func load() async {
+        guard !closed else { return }
         phase = .loading
         do {
             let draft: SharedDraft = try await core.request(
                 "shared_draft", CloudSyncRequest(request: ["meeting_id": meetingId]))
+            guard !closed else { return }
             adopt(draft)
             phase = .editing
             if draft.moment != nil {
@@ -125,7 +131,7 @@ final class ShareSheetModel {
     }
 
     func loadMoment(keeping previous: SharedDraft? = nil) async {
-        guard editable, !momentLoading else { return }
+        guard !closed, editable, !momentLoading else { return }
         momentLoading = true
         defer { momentLoading = false }
         momentFailure = nil
@@ -134,6 +140,7 @@ final class ShareSheetModel {
             let request = SharedFreshDraft(meeting_id: meetingId)
             var fresh: SharedDraft = try await core.request(
                 "shared_draft", CloudSyncRequest(request: request))
+            guard !closed else { return }
             let count = fresh.content.transcript.count
             guard count > 0 else {
                 momentFailure = "This meeting has no transcript turns."
@@ -158,6 +165,7 @@ final class ShareSheetModel {
     }
 
     func exitMoment() {
+        releaseMomentPreview()
         momentDraft = nil
         frame = nil
         edited()
@@ -196,12 +204,15 @@ final class ShareSheetModel {
     }
 
     func edited() {
-        guard !adopting, editable else { return }
+        guard !closed, !adopting, editable else { return }
         dirty = true
         revision += 1
         reviewPending = true
         previewFailure = nil
-        if momentDraft != nil { frame = nil }
+        if momentDraft != nil {
+            frame = nil
+            releaseMomentPreview()
+        }
         pending?.cancel()
         pending = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(250))
@@ -212,14 +223,19 @@ final class ShareSheetModel {
 
     /// Redraws the preview from the current edits, then saves them.
     func sync() async {
-        guard let draft = current() else { return }
+        guard !closed, let draft = current() else { return }
         dirty = false
         revision += 1
         let mine = revision
         reviewPending = true
         do {
-            let preview: SharedPreview = try await core.request(
-                "shared_preview", CloudSyncRequest(request: SharedDraftBody(draft: draft)))
+            let preview: SharedPreview
+            if draft.moment != nil {
+                preview = try await renderMomentPreview(draft)
+            } else {
+                preview = try await core.request(
+                    "shared_preview", CloudSyncRequest(request: SharedDraftBody(draft: draft)))
+            }
             if mine == revision {
                 frame = SharePreviewFrame(
                     html: URL(fileURLWithPath: preview.htmlPath),
@@ -240,6 +256,41 @@ final class ShareSheetModel {
             reviewPending = false
             if draft.moment == nil { await save(draft) }
         }
+    }
+
+    private func renderMomentPreview(_ draft: SharedDraft) async throws -> SharedPreview {
+        let previous = momentIO
+        let work = Task { [core, previewOwner] in
+            await previous?.value
+            let request = SharedMomentPreviewBody(draft: draft, preview_owner: previewOwner)
+            let preview: SharedPreview = try await core.request("shared_preview", CloudSyncRequest(request: request))
+            return preview
+        }
+        ownsMomentPreview = true
+        momentIO = Task { _ = try? await work.value }
+        return try await work.value
+    }
+
+    private func releaseMomentPreview() {
+        guard ownsMomentPreview else { return }
+        ownsMomentPreview = false
+        let previous = momentIO
+        // Unstructured work finishes even if the view task was cancelled. A
+        // pending render cannot recreate its preview after the release.
+        momentIO = Task { [core, previewOwner] in
+            await previous?.value
+            let _: JSONValue? = try? await core.request(
+                "shared_preview", CloudSyncRequest(request: SharedMomentPreviewRelease(release: previewOwner)))
+        }
+    }
+
+    func close() async {
+        closed = true
+        revision += 1
+        frame = nil
+        releaseMomentPreview()
+        await flush()
+        await momentIO?.value
     }
 
     /// Saves what the sheet holds before it closes, when the last edit has
@@ -266,12 +317,17 @@ final class ShareSheetModel {
                 self.record = record
                 phase = .published
             }
+            if draft.moment != nil, phase == .published {
+                frame = nil
+                releaseMomentPreview()
+            }
         } catch {
             if draft.moment != nil,
                ["moment_changed", "audio_unavailable", "moment_overlap"].contains(SharedFailure.code(error) ?? "") {
                 phase = .editing
                 frame = nil
                 previewFailure = SharedFailure.words(error)
+                releaseMomentPreview()
             } else {
                 phase = .failed(SharedFailure.words(error))
             }
@@ -449,6 +505,15 @@ private struct SharedDraftBody: Encodable {
     let draft: SharedDraft
 }
 
+private struct SharedMomentPreviewBody: Encodable {
+    let draft: SharedDraft
+    let preview_owner: UUID
+}
+
+private struct SharedMomentPreviewRelease: Encodable {
+    let release: UUID
+}
+
 private struct SharedFreshDraft: Encodable {
     let meeting_id: String
     let fresh = true
@@ -501,7 +566,7 @@ struct ShareSheet: View {
             guard let share else { return }
             let shared = model.shared
             Task {
-                await share.flush()
+                await share.close()
                 await shared.refresh()
             }
         }

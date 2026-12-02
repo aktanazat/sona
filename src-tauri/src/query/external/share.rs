@@ -68,7 +68,7 @@ pub struct SharePreviewArgs {
     /// Who prepared the draft, shown on the share sheet.
     #[arg(long, value_name = "NAME")]
     pub agent: Option<String>,
-    /// Write the page as a standalone HTML file.
+    /// Write a standalone HTML file; required to preview a moment with audio.
     #[arg(long, value_name = "FILE")]
     pub html: Option<PathBuf>,
     /// Print one JSON value instead of text.
@@ -632,25 +632,40 @@ fn moment_preview(
     mut draft: Draft,
     args: &SharePreviewArgs,
 ) -> Result<ShareAnswer, ExternalError> {
+    if draft.include.audio && args.html.is_none() {
+        return Err(ExternalError::invalid(
+            "Use --html FILE to preview the moment's audio clip.",
+        ));
+    }
     let prepared = shared_pages::prepare_moment(store, &draft).map_err(refusal)?;
-    let preview = prepared
-        .preview(paths, store, args.html.as_deref())
-        .map_err(refusal)?;
+    let (page, checks, html_path, audio_path) = if let Some(path) = &args.html {
+        let preview = prepared.export_preview(store, path).map_err(refusal)?;
+        (
+            preview.page,
+            preview.checks,
+            Some(path.clone()),
+            preview.audio_path.map(PathBuf::from),
+        )
+    } else {
+        let page = prepared.page_at(chrono::Utc::now()).map_err(refusal)?.page;
+        let checks = prepared.checks(store, &page).map_err(refusal)?;
+        (page, checks, None, None)
+    };
     if args.save {
         draft.prepared_by = args.agent.clone();
         shared_pages::save_draft(paths, store, &draft).map_err(refusal)?;
     }
     Ok(ShareAnswer::Preview(Box::new(SharePreviewAnswer {
         meeting_id: draft.meeting_id,
-        page: preview.page,
-        checks: preview.checks,
+        page,
+        checks,
         summary: prepared.built.summary(),
         saved: args.save,
         prepared_by: draft.prepared_by,
         audio_pending: false,
-        html_path: Some(PathBuf::from(preview.html_path)),
-        audio_path: preview.audio_path.map(PathBuf::from),
-        moment_digest: preview.moment_digest,
+        html_path,
+        audio_path,
+        moment_digest: Some(prepared.digest),
     })))
 }
 
@@ -843,6 +858,11 @@ impl ShareAnswer {
                     let _ = writeln!(text, "html: {}", path.display());
                 }
                 if let Some(digest) = &preview.moment_digest {
+                    if let Some(turns) = &preview.page.transcript {
+                        for turn in turns {
+                            let _ = writeln!(text, "[{}s] {:?}", turn.t, turn.text);
+                        }
+                    }
                     let _ = writeln!(text, "review code (--reviewed): {digest}");
                 }
             }
