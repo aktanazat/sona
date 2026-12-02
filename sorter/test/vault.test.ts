@@ -4,7 +4,7 @@
 // transit must fail the pass instead of indexing the card as `other`.
 import { afterEach, expect, test } from "bun:test";
 import { z } from "zod";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, stat } from "node:fs/promises";
 import { join } from "node:path";
 import { encryptObjectRevisionPayload } from "../../cloudflare/sona-companion/src/crypto";
 import {
@@ -52,6 +52,28 @@ const CARD: CardManifest = {
 let server: Bun.Server<undefined> | null = null;
 let root: string | null = null;
 
+
+test("an empty unchanged page leaves the feed file alone, but an advanced cursor is durable", async () => {
+  let cursor = "cursor_one";
+  server = Bun.serve({ port: 0, fetch: () => Response.json({
+    changes: [], has_more: false, high_water: 1, next_cursor: cursor,
+  }) });
+  root = await mkdtemp(join("/private/var/tmp", "sona-sorter-test-"));
+  const state = new StateDir(root);
+  const sorter = new Sorter({
+    client: new CompanionClient(`http://localhost:${server.port}`, IDENTITY, KEYS.vaultId),
+    identity: IDENTITY, keys: KEYS, state, log: () => undefined,
+    model: { apiKey: "test-key", baseUrl: "http://localhost:9", model: "m" },
+  });
+  await sorter.pass();
+  const file = join(root, "feed.json");
+  const before = await stat(file);
+  await sorter.pass();
+  expect((await stat(file)).ino).toBe(before.ino);
+  cursor = "cursor_two";
+  await sorter.pass();
+  expect((await state.feed()).cursor).toBe(cursor);
+});
 afterEach(async () => {
   server?.stop(true);
   server = null;

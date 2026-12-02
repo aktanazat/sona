@@ -71,8 +71,6 @@ const Feed = z.object({
 });
 export type Feed = z.infer<typeof Feed>;
 
-export const emptyFeed: Feed = { attempts: {}, cursor: null, objects: {} };
-
 export interface FullIdentity extends DeviceIdentity {
   pairingSecret: Uint8Array;
 }
@@ -171,7 +169,13 @@ export class StateDir {
   }
 
   async feed(): Promise<Feed> {
-    return (await readJson(this.path("feed.json"), Feed)) ?? emptyFeed;
+    return (
+      (await readJson(this.path("feed.json"), Feed)) ?? {
+        attempts: {},
+        cursor: null,
+        objects: {},
+      }
+    );
   }
 
   saveFeed(feed: Feed): Promise<void> {
