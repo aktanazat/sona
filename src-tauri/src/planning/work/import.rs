@@ -1762,7 +1762,33 @@ pub(crate) async fn import_as(
         .filter(|s| s.key == key && s.source == source && s.origin == origin_id)
         .ok_or("This preview has expired. Read the source again.")?;
     let (current, name) = gather(app, source, origin).await?;
-    if snapshot.batch != current || snapshot.name != name {
+    let Batch {
+        labels,
+        initiatives,
+        projects,
+        cycles,
+        tasks,
+        documents,
+        views,
+        me,
+    } = &snapshot.batch;
+    let changes = [
+        (snapshot.name != name, "source name"),
+        (me != &current.me, "import identity"),
+        (labels != &current.labels, "labels"),
+        (initiatives != &current.initiatives, "initiatives"),
+        (projects != &current.projects, "projects or milestones"),
+        (cycles != &current.cycles, "cycles"),
+        (tasks != &current.tasks, "tasks or comments"),
+        (documents != &current.documents, "documents"),
+        (views != &current.views, "views"),
+    ];
+    if changes.iter().any(|(changed, _)| *changed) {
+        let changed = changes
+            .into_iter()
+            .filter_map(|(changed, part)| changed.then_some(part))
+            .collect::<Vec<_>>()
+            .join(", ");
         *stored = Some(SourceSnapshot {
             key,
             origin: origin_id,
@@ -1771,9 +1797,9 @@ pub(crate) async fn import_as(
             name,
             read_at_ms: now_ms(),
         });
-        return Err(
-            "The import source changed. Review the updated preview before importing.".to_owned(),
-        );
+        return Err(format!(
+            "The import source changed: {changed}. Review the updated preview before importing."
+        ));
     }
     let report = write_checked(
         app,

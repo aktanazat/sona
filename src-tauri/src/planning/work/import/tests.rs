@@ -435,6 +435,7 @@ async fn reading_linear_live_follows_every_page_of_issues() {
         .expect("a loopback server");
     let address = listener.local_addr().expect("its address");
     tokio::spawn(async move {
+        let mut waiting_for_peer: Option<(tokio::net::TcpStream, String)> = None;
         while let Ok((mut stream, _)) = listener.accept().await {
             let mut request = Vec::new();
             let mut chunk = [0_u8; 4096];
@@ -488,6 +489,20 @@ async fn reading_linear_live_follows_every_page_of_issues() {
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
                 reply.len()
             );
+            // Neither connection may depend on the other one's first page.
+            if query.split_once('{').is_some_and(|(_, rest)| {
+                rest.trim_start().starts_with("issueLabels(")
+                    || rest.trim_start().starts_with("projects(")
+            }) {
+                if let Some((mut peer, pending)) = waiting_for_peer.take() {
+                    peer.write_all(pending.as_bytes())
+                        .await
+                        .expect("release the first page");
+                } else {
+                    waiting_for_peer = Some((stream, response));
+                    continue;
+                }
+            }
             let _ = stream.write_all(response.as_bytes()).await;
         }
     });
@@ -508,8 +523,13 @@ fn undoing_the_first_import_after_a_rerun_lets_the_next_import_bring_it_back() {
     let first = import(&mut conn, &batch, &mine()).expect("the first import");
     import(&mut conn, &batch, &mine()).expect("a rerun that skips everything");
 
-    revert(&conn, &first.id.expect("the first import's id"), WorkActor::Me, AT + 1)
-        .expect("the undo");
+    revert(
+        &conn,
+        &first.id.expect("the first import's id"),
+        WorkActor::Me,
+        AT + 1,
+    )
+    .expect("the undo");
     let again = import(&mut conn, &batch, &mine()).expect("importing again");
 
     assert_eq!(again.totals.tasks.made + again.totals.tasks.archived, 4);
@@ -543,7 +563,10 @@ fn refreshing_keeps_what_the_source_does_not_carry() {
     refresh.copy.milestones = false;
     import(&mut conn, &batch, &refresh).expect("the refresh");
 
-    assert_eq!(task_titled(&conn, "Book the flights").project_id, flights.project_id);
+    assert_eq!(
+        task_titled(&conn, "Book the flights").project_id,
+        flights.project_id
+    );
     assert!(flights.project_id.is_some());
     assert_eq!(task_titled(&conn, "Rewrite onboarding").priority, 1);
 }
@@ -560,7 +583,10 @@ fn a_number_too_large_to_keep_leaves_the_task_counter_working() {
 
     let report = import(&mut conn, &batch, &keep).expect("the import");
 
-    assert!(report.notes.iter().any(|note| note.contains("numbers were not kept")));
+    assert!(report
+        .notes
+        .iter()
+        .any(|note| note.contains("numbers were not kept")));
     assert_eq!(
         count(
             &conn,
