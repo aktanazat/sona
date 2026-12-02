@@ -275,6 +275,10 @@ private struct ThoughtDetailScreen: View {
     @Environment(\.dismiss) private var dismiss
     @State private var confirmsDelete = false
     @State private var deleting = false
+    @StateObject private var playback = NotePlayback()
+    @State private var loadingAudio: Task<Void, Never>?
+    @State private var temporaryAudio: URL?
+    @State private var capturing = false
 
     var body: some View {
         NavigationStack {
@@ -327,15 +331,30 @@ private struct ThoughtDetailScreen: View {
                         }
                     }
                     if let audio = tile.thought.audio {
-                        Label(
-                            String(
-                                format: NSLocalizedString("board.audio", comment: ""),
-                                ThoughtDetailScreen.clock(audio.duration_ms)
-                            ),
-                            systemImage: "waveform"
-                        )
-                        .font(.subheadline)
-                        .foregroundStyle(Theme.textSecondary)
+                        Button {
+                            guard model.board?.heads[tile.id]?.revisionId == tile.head.revisionId else { releaseAudio(); return }
+                            if playback.duration > 0 { playback.toggle(); return }
+                            loadingAudio = Task {
+                                defer { loadingAudio = nil }
+                                do {
+                                    let file = try await model.thoughtRecording(tile)
+                                    if file.temporary { temporaryAudio = file.url }
+                                    guard !Task.isCancelled, !model.isRecording, !model.dictation.isBusy else {
+                                        releaseAudio(); return
+                                    }
+                                    playback.load(file.url)
+                                    guard playback.duration > 0 else { releaseAudio(); return }
+                                    playback.toggle()
+                                } catch {
+                                    if !Task.isCancelled { playback.error = error.localizedDescription }
+                                }
+                            }
+                        } label: {
+                            Label(playback.playing ? "Pause recording" : "Play recording (\(Self.clock(audio.duration_ms)))",
+                                  systemImage: playback.playing ? "pause.fill" : "play.fill")
+                        }
+                        .disabled(loadingAudio != nil || model.startingRecording || capturing)
+                        if let error = playback.error { Text(error).font(.footnote) }
                     }
                     Text(
                         String(
@@ -382,6 +401,23 @@ private struct ThoughtDetailScreen: View {
             }
         }
         .tint(Theme.accent)
+        .onDisappear { releaseAudio() }
+        .onChange(of: model.board?.heads[tile.id]?.revisionId) { _, current in
+            if current != tile.head.revisionId { releaseAudio() }
+        }
+        .onReceive(model.recorder.$isRecording.combineLatest(model.dictation.$phase)) { recording, phase in
+            capturing = recording || phase != .idle
+            if capturing { releaseAudio() }
+        }
+    }
+
+    private func releaseAudio() {
+        loadingAudio?.cancel()
+        playback.unload(releaseSession: !capturing)
+        if let temporaryAudio {
+            try? FileManager.default.removeItem(at: temporaryAudio)
+            self.temporaryAudio = nil
+        }
     }
 
     private static func clock(_ ms: Int64) -> String {

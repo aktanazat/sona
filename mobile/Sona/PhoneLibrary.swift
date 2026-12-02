@@ -13,6 +13,7 @@ struct PhoneNote: Codable, Identifiable, Equatable, Sendable {
     var text: String
     var audioFile: String?
     var duration: TimeInterval?
+    var thoughtRevision: ThoughtRevision?
 
     /// Whether iPhone search may show it: a meeting holds other people's words, so it
     /// stays inside Sona.
@@ -155,20 +156,7 @@ private final class PhoneLibraryDisk: @unchecked Sendable {
     }
 
     private static func writeWave(_ audio: CapturedAudio, to url: URL) throws {
-        guard let length = UInt32(exactly: audio.byteLength), length <= UInt32.max - 36 else {
-            throw CaptureError.unsupportedFormat
-        }
-        var header = Data("RIFF".utf8)
-        func append<T: FixedWidthInteger>(_ value: T) {
-            var little = value.littleEndian
-            withUnsafeBytes(of: &little) { header.append(contentsOf: $0) }
-        }
-        append(length + 36)
-        header.append(Data("WAVEfmt ".utf8))
-        append(UInt32(16)); append(UInt16(1)); append(UInt16(1))
-        append(UInt32(16000)); append(UInt32(32000)); append(UInt16(2)); append(UInt16(16))
-        header.append(Data("data".utf8)); append(length)
-        try header.write(to: url, options: .completeFileProtectionUntilFirstUserAuthentication)
+        try RecordingAudioFormat.waveHeader(byteLength: audio.byteLength).write(to: url, options: .completeFileProtectionUntilFirstUserAuthentication)
         do {
             let source = try FileHandle(forReadingFrom: audio.url)
             defer { try? source.close() }
@@ -182,6 +170,23 @@ private final class PhoneLibraryDisk: @unchecked Sendable {
             try? FileManager.default.removeItem(at: url)
             throw error
         }
+    }
+
+}
+
+extension RecordingAudioFormat {
+    static func waveHeader(byteLength: Int) throws -> Data {
+        guard let length = UInt32(exactly: byteLength), length <= UInt32.max - 36 else { throw CaptureError.unsupportedFormat }
+        var header = Data("RIFF".utf8)
+        func append<T: FixedWidthInteger>(_ value: T) {
+            var little = value.littleEndian
+            withUnsafeBytes(of: &little) { header.append(contentsOf: $0) }
+        }
+        append(length + 36); header.append(Data("WAVEfmt ".utf8))
+        append(UInt32(16)); append(UInt16(1)); append(UInt16(1))
+        append(UInt32(16000)); append(UInt32(32000)); append(UInt16(2)); append(UInt16(16))
+        header.append(Data("data".utf8)); append(length)
+        return header
     }
 }
 
@@ -220,13 +225,14 @@ final class PhoneLibrary: ObservableObject {
 
     func deliverDictation(
         id: UUID = UUID(), kind: PhoneNote.Kind, text: String, date: Date, audio: CapturedAudio?,
-        keyboardStore: KeyboardDraftStore?, documentID: UUID?, removeSourceAfterSaving: Bool
+        keyboardStore: KeyboardDraftStore?, documentID: UUID?, removeSourceAfterSaving: Bool, thoughtRevision: ThoughtRevision? = nil
     ) -> DictationDelivery {
         var draft: KeyboardDraft?
         var draftError: String?
         do { draft = try keyboardStore?.save(text: text, documentID: documentID) }
         catch { draftError = error.localizedDescription; self.error = draftError }
-        let note = Self.note(id: id, kind: kind, title: String(text.prefix(80)), text: text, date: date, audio: audio)
+        var note = Self.note(id: id, kind: kind, title: String(text.prefix(80)), text: text, date: date, audio: audio)
+        note.thoughtRevision = thoughtRevision
         let saving = Task {
             do {
                 if audio != nil || !text.isEmpty {
@@ -281,6 +287,12 @@ final class PhoneLibrary: ObservableObject {
         note.audioFile.map { disk.directory.appending(path: $0) }
     }
 
+    func audioURL(for revision: ThoughtRevision) -> URL? {
+        guard let note = notes.first(where: { $0.thoughtRevision == revision }),
+              let url = audioURL(note), FileManager.default.fileExists(atPath: url.path) else { return nil }
+        return url
+    }
+
     private func apply(_ snapshot: PhoneLibraryDisk.Snapshot) {
         guard snapshot.revision >= revision else { return }
         revision = snapshot.revision
@@ -310,6 +322,7 @@ final class NotePlayback: ObservableObject {
             player = try AVAudioPlayer(contentsOf: url)
             player?.enableRate = true
             duration = player?.duration ?? 0
+            error = nil
         } catch { self.error = error.localizedDescription }
     }
 
@@ -335,11 +348,17 @@ final class NotePlayback: ObservableObject {
     }
 
     func seek(_ value: TimeInterval) { player?.currentTime = value; position = value }
-    func stop() {
+    func unload(releaseSession: Bool) {
+        if playing { stop(releaseSession: releaseSession) }
+        player = nil
+        position = 0
+        duration = 0
+    }
+    func stop(releaseSession: Bool = true) {
         player?.pause()
         playing = false
         ticker?.cancel()
         ticker = nil
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+        if releaseSession { try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation) }
     }
 }

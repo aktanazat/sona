@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// What the board knows about one object in the vault.
@@ -277,22 +278,32 @@ actor VaultReader {
         objectId: String, head: BoardHead, chunkStart: Int, chunkCount: Int,
         byteLength: Int, sha256: String
     ) async throws -> Data {
-        guard chunkStart >= 0, byteLength > 0, byteLength <= 16 * 1024 * 1024,
-              chunkCount == DeviceRecordingObject.chunkCount(audioByteLength: byteLength),
+        guard byteLength > 0, byteLength <= 16 * 1024 * 1024 else { throw VaultReaderError.integrity }
+        var bytes = Data()
+        bytes.reserveCapacity(byteLength)
+        try await readAttachment(objectId: objectId, head: head, chunkStart: chunkStart, chunkCount: chunkCount,
+                                 byteLength: byteLength, sha256: sha256) { bytes.append($0) }
+        return bytes
+    }
+
+    func readAttachment(objectId: String, head: BoardHead, chunkStart: Int, chunkCount: Int,
+                        byteLength: Int, sha256: String, receive: (Data) throws -> Void) async throws {
+        let maximum = DeviceRecordingObject.maxPlaintextChunkBytes
+        guard chunkStart >= 0, byteLength > 0, chunkCount == 1 + (byteLength - 1) / maximum,
               chunkCount <= head.chunkCount, chunkStart <= head.chunkCount - chunkCount
         else { throw VaultReaderError.integrity }
         let (credentials, client) = try session()
-        var bytes = Data()
-        bytes.reserveCapacity(byteLength)
+        var remaining = byteLength
+        var digest = SHA256()
         for index in chunkStart..<(chunkStart + chunkCount) {
+            try Task.checkCancellation()
             let sealed = try await client.chunk(
                 identity: identity, vaultId: credentials.vaultId,
                 objectId: objectId, revisionId: head.revisionId, index: index
             )
             guard sealed.count <= DeviceRecordingObject.maxEncryptedChunkBytes
             else { throw VaultReaderError.integrity }
-            bytes.append(
-                try openObjectRevisionPayload(
+            let plain = try openObjectRevisionPayload(
                     vaultRoot: credentials.vaultRoot,
                     context: ObjectRevisionCryptoContext(
                         vaultId: credentials.vaultId,
@@ -305,13 +316,15 @@ actor VaultReader {
                     ),
                     encryptedPayload: sealed
                 )
-            )
+            guard self.credentials?.vaultId == credentials.vaultId else { throw VaultReaderError.integrity }
+            let count = min(remaining, maximum)
+            guard plain.count >= count, plain.dropFirst(count).allSatisfy({ $0 == 0 }) else { throw VaultReaderError.integrity }
+            let bytes = plain.prefix(count)
+            digest.update(data: bytes)
+            try receive(bytes)
+            remaining -= count
         }
-        guard bytes.count >= byteLength, bytes[byteLength...].allSatisfy({ $0 == 0 })
-        else { throw VaultReaderError.integrity }
-        bytes.removeSubrange(byteLength...)
-        guard sha256Base64URL(bytes) == sha256 else { throw VaultReaderError.integrity }
-        return bytes
+        guard Base64URL.encode(Data(digest.finalize())) == sha256 else { throw VaultReaderError.integrity }
     }
 
     /// Tombstone a thought and every card written about it, cards first so a failure

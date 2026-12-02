@@ -120,6 +120,25 @@ final class DictationDeliveryTests {
         #expect(!FileManager.default.fileExists(atPath: audioURL.path))
     }
 
+    @MainActor @Test("A Board voice recording reopens offline only for the exact queued revision")
+    func boardVoiceAfterRestart() async throws {
+        let libraryURL = directory.appending(path: "library")
+        let library = PhoneLibrary(directory: libraryURL)
+        let audio = try writeSpeechLikeCapture(seconds: 1)
+        let revision = ThoughtRevision.fresh()
+        let delivery = library.deliverDictation(kind: .note, text: "Same words", date: Date(), audio: audio,
+            keyboardStore: nil, documentID: nil, removeSourceAfterSaving: true, thoughtRevision: revision)
+        #expect(await delivery.saving.value)
+        let reopened = PhoneLibrary(directory: libraryURL)
+        let url = try #require(reopened.audioURL(for: revision))
+        let playback = NotePlayback()
+        playback.load(url)
+        #expect(playback.duration > 0.9)
+        #expect(reopened.audioURL(for: .init(objectId: revision.objectId, revisionId: randomOpaqueId())) == nil)
+        try FileManager.default.removeItem(at: url)
+        #expect(reopened.audioURL(for: revision) == nil)
+    }
+
     @MainActor @Test("A failed history save preserves the source audio and the insertable draft")
     func failedHistory() async throws {
         let libraryURL = directory.appending(path: "library")

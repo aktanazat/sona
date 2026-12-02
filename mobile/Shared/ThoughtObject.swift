@@ -1,5 +1,12 @@
 import Foundation
 
+struct ThoughtRevision: Codable, Equatable, Sendable {
+    let objectId: String
+    let revisionId: String
+
+    static func fresh() -> Self { Self(objectId: randomOpaqueId(), revisionId: randomOpaqueId()) }
+}
+
 /// The plaintext manifest of a `thought` vault object: what the operator captured,
 /// with every attachment described by the chunks that carry its bytes.
 ///
