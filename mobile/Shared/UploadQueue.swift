@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 /// A meeting recording's part of a queued object.
@@ -246,12 +247,16 @@ actor UploadQueue {
         }
         self.client = client
         var tried: Set<String> = []
-        while let item = nextDue(now: Int64(Date().timeIntervalSince1970 * 1000), skipping: tried) {
+        var pending: [String: CachedItem] = [:]
+        while let item = nextDue(
+            now: Int64(Date().timeIntervalSince1970 * 1000), skipping: tried, pending: &pending
+        ) {
             tried.insert(item.objectId)
             sending = item.objectId
             defer { sending = nil }
             do {
                 try await upload(item, credentials: credentials, client: client)
+                pending.removeValue(forKey: item.objectId)
             } catch UploadQueueError.uploadGone {
                 restart(item)
             } catch {
@@ -262,14 +267,22 @@ actor UploadQueue {
         }
     }
 
-    /// Read from disk after every upload, so a question asked during a long upload goes
-    /// next instead of after everything the pass found when it started.
-    private func nextDue(now: Int64, skipping tried: Set<String>) -> QueuedObject? {
-        let due = items().filter { item in
-            !tried.contains(item.objectId)
-                && ((!item.parked && item.nextAttemptUtcMs <= now) || needsThoughtRestaging(item))
+    /// Discover directories after every upload: a different actor or process can
+    /// publish a question while this pass awaits the Worker.
+    private func nextDue(
+        now: Int64, skipping tried: Set<String>, pending: inout [String: CachedItem]
+    ) -> QueuedObject? {
+        var next: (priority: (Int, Int64), item: QueuedObject)?
+        for directory in itemDirectories() {
+            guard let item = pendingItem(in: directory, pending: &pending),
+                  !tried.contains(item.objectId),
+                  (!item.parked && item.nextAttemptUtcMs <= now) || needsThoughtRestaging(item)
+            else { continue }
+            let priority = (item.isAwaited ? 0 : 1, item.capturedAtUtcMs)
+            if let next, next.priority <= priority { continue }
+            next = (priority, item)
         }
-        return due.first(where: \.isAwaited) ?? due.first
+        return next?.item
     }
 
     /// Take an item back unless it is being sent right now: its commit may already be on
@@ -687,6 +700,62 @@ actor UploadQueue {
         try? save(stored)
     }
 
+    private struct ItemVersion: Equatable {
+        var status: stat
+
+        static func at(_ file: URL) -> Self? {
+            var status = stat()
+            return file.withUnsafeFileSystemRepresentation { path in
+                guard let path, fstatat(AT_FDCWD, path, &status, 0) == 0 else { return nil }
+                return Self(status: status)
+            }
+        }
+
+        static func of(_ handle: FileHandle) -> Self? {
+            var status = stat()
+            guard fstat(handle.fileDescriptor, &status) == 0 else { return nil }
+            return Self(status: status)
+        }
+
+        static func == (lhs: Self, rhs: Self) -> Bool {
+            let a = lhs.status, b = rhs.status
+            func same(_ lhs: timespec, _ rhs: timespec) -> Bool {
+                lhs.tv_sec == rhs.tv_sec && lhs.tv_nsec == rhs.tv_nsec
+            }
+            return a.st_dev == b.st_dev && a.st_ino == b.st_ino && a.st_size == b.st_size
+                && same(a.st_birthtimespec, b.st_birthtimespec)
+                && same(a.st_ctimespec, b.st_ctimespec)
+                && same(a.st_mtimespec, b.st_mtimespec)
+        }
+    }
+
+    private struct CachedItem {
+        var version: ItemVersion
+        var item: QueuedObject
+    }
+
+    private func pendingItem(in directory: URL, pending: inout [String: CachedItem]) -> QueuedObject? {
+        let name = directory.lastPathComponent
+        let file = metadataFile(in: directory)
+        if let cached = pending[name], ItemVersion.at(file) == cached.version {
+            return cached.item
+        }
+        pending.removeValue(forKey: name)
+        guard let handle = try? FileHandle(forReadingFrom: file) else { return nil }
+        defer { try? handle.close() }
+        // Bind the decode to the opened file, not a pathname an atomic writer can replace.
+        let version = ItemVersion.of(handle)
+        guard let bytes = try? handle.readToEnd(), let item = decodeItem(bytes) else { return nil }
+        if let version, ItemVersion.of(handle) == version {
+            pending[name] = CachedItem(version: version, item: item)
+        }
+        return item
+    }
+
+    private func metadataFile(in directory: URL) -> URL {
+        directory.appending(path: "item.json")
+    }
+
     private func itemDirectories() -> [URL] {
         (try? FileManager.default.contentsOfDirectory(
             at: root, includingPropertiesForKeys: nil
@@ -694,9 +763,11 @@ actor UploadQueue {
     }
 
     private func loadItem(_ directory: URL) -> QueuedObject? {
-        guard let bytes = try? Data(contentsOf: directory.appending(path: "item.json")) else {
-            return nil
-        }
+        guard let bytes = try? Data(contentsOf: metadataFile(in: directory)) else { return nil }
+        return decodeItem(bytes)
+    }
+
+    private func decodeItem(_ bytes: Data) -> QueuedObject? {
         let decoder = JSONDecoder()
         if let item = try? decoder.decode(QueuedObject.self, from: bytes) {
             return item
@@ -717,7 +788,7 @@ actor UploadQueue {
 
     private func writeItem(_ item: QueuedObject, in directory: URL) throws {
         try JSONEncoder().encode(item).write(
-            to: directory.appending(path: "item.json"), options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication]
+            to: metadataFile(in: directory), options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication]
         )
     }
 

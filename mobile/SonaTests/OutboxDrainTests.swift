@@ -51,17 +51,47 @@ final class OutboxDrainTests: XCTestCase {
         let worker = try await FakeWorker.start()
         defer { worker.stop() }
         worker.holdFirstChunk = true
-        let queue = try makeQueue(worker)
+        let root = FileManager.default.temporaryDirectory.appending(path: "outbox-\(UUID().uuidString)")
+        let queue = try makeQueue(worker, root: root)
+        let other = UploadQueue(root: root, identity: .mint(), credentials: nil)
         let long = try await queue.enqueue(thought: thought("Long"), capturedAtUtcMs: 1, files: [])
         let older = try await queue.enqueue(thought: thought("Older"), capturedAtUtcMs: 2, files: [])
 
         let pass = Task { await queue.drain() }
-        try await worker.waitUntilHolding()
-        let question = try await queue.enqueue(ask: ask("Asked meanwhile"), askedAtUtcMs: 3)
+        try await waitUntilHolding(worker)
+        let question = try await other.enqueue(ask: ask("Asked meanwhile"), askedAtUtcMs: 3)
         worker.release()
         await pass.value
 
         XCTAssertEqual(worker.committedObjects, [long.objectId, question.objectId, older.objectId])
+    }
+
+    func testAReplacedPendingFileChangesTheNextUploadEvenWithTheSameSizeAndModificationTime() async throws {
+        let worker = try await FakeWorker.start()
+        defer { worker.stop() }
+        worker.holdFirstChunk = true
+        let root = FileManager.default.temporaryDirectory.appending(path: "outbox-\(UUID().uuidString)")
+        let queue = try makeQueue(worker, root: root)
+        let first = try await queue.enqueue(thought: thought("First"), capturedAtUtcMs: 1, files: [])
+        let second = try await queue.enqueue(thought: thought("Second"), capturedAtUtcMs: 3, files: [])
+        var replaced = try await queue.enqueue(thought: thought("Third"), capturedAtUtcMs: 4, files: [])
+        let file = root.appending(path: replaced.objectId).appending(path: "item.json")
+        let oldBytes = try Data(contentsOf: file)
+        let fixedDate = Date(timeIntervalSince1970: 1_700_000_000)
+        try FileManager.default.setAttributes([.modificationDate: fixedDate], ofItemAtPath: file.path)
+
+        let pass = Task { await queue.drain() }
+        defer { worker.release() }
+        try await waitUntilHolding(worker)
+        replaced.capturedAtUtcMs = 2
+        let newBytes = try JSONEncoder().encode(replaced)
+        XCTAssertEqual(oldBytes.count, newBytes.count)
+        try newBytes.write(to: file, options: .atomic)
+        try FileManager.default.setAttributes([.modificationDate: fixedDate], ofItemAtPath: file.path)
+        worker.release()
+        await pass.value
+
+        XCTAssertEqual(worker.committedObjects, [first.objectId, replaced.objectId, second.objectId])
     }
 
     /// An item being sent cannot be withdrawn: its commit may already be on the way.
@@ -75,7 +105,7 @@ final class OutboxDrainTests: XCTestCase {
         let waiting = try await queue.enqueue(ask: ask("Second question"), askedAtUtcMs: 2)
 
         let pass = Task { await queue.drain() }
-        try await worker.waitUntilHolding()
+        try await waitUntilHolding(worker)
         let refused = await queue.withdraw(objectId: sending.objectId)
         let taken = await queue.withdraw(objectId: waiting.objectId)
         worker.release()
@@ -99,7 +129,7 @@ final class OutboxDrainTests: XCTestCase {
         _ = try await queue.enqueue(thought: thought("Long"), capturedAtUtcMs: 1, files: [])
 
         let pass = Task { await queue.drain() }
-        try await worker.waitUntilHolding()
+        try await waitUntilHolding(worker)
         let question = try await queue.enqueue(ask: ask("Asked meanwhile"), askedAtUtcMs: 2)
         let held = await queue.state(of: question.objectId)
         XCTAssertEqual(held, .busy)
@@ -118,7 +148,8 @@ final class OutboxDrainTests: XCTestCase {
         defer { worker.stop() }
         worker.dropFirstChunk = true
         let root = FileManager.default.temporaryDirectory.appending(path: "outbox-\(UUID().uuidString)")
-        let queue = try makeQueue(worker, root: root)
+        let identity = DeviceIdentity.mint()
+        let queue = try makeQueue(worker, root: root, identity: identity)
         let item = try await queue.enqueue(ask: ask("Dropped once"), askedAtUtcMs: 1)
         await queue.drain()
 
@@ -126,8 +157,9 @@ final class OutboxDrainTests: XCTestCase {
         let file = root.appending(path: item.objectId).appending(path: "item.json")
         var stored = try JSONDecoder().decode(QueuedObject.self, from: Data(contentsOf: file))
         stored.nextAttemptUtcMs = 0
-        try JSONEncoder().encode(stored).write(to: file)
-        await queue.drain()
+        try JSONEncoder().encode(stored).write(to: file, options: .atomic)
+        let restarted = try makeQueue(worker, root: root, identity: identity)
+        await restarted.drain()
 
         XCTAssertEqual(worker.refusals, [])
         XCTAssertEqual(worker.committedObjects, [item.objectId])
@@ -178,7 +210,7 @@ final class OutboxDrainTests: XCTestCase {
         let item = try await queue.enqueue(audio: upload, recordedAtUtcMs: 1, title: "Encoded")
 
         let pass = Task { await queue.drain() }
-        try await worker.waitUntilHolding()
+        try await waitUntilHolding(worker)
         let manifest = try JSONDecoder().decode(
             DeviceRecordingManifest.self,
             from: stagedPlaintext(root, item, file: "manifest.bin", index: 0, kind: .manifest)
@@ -224,7 +256,7 @@ final class OutboxDrainTests: XCTestCase {
         try FileManager.default.moveItem(at: capture.url, to: directory.appending(path: "audio.pcm"))
 
         let pass = Task { await queue.drain() }
-        try await worker.waitUntilHolding()
+        try await waitUntilHolding(worker)
         let manifest = try JSONDecoder().decode(
             DeviceRecordingManifest.self,
             from: stagedPlaintext(root, item, file: "manifest.bin", index: 0, kind: .manifest)
@@ -256,7 +288,8 @@ final class OutboxDrainTests: XCTestCase {
 
     private func makeQueue(
         _ worker: FakeWorker,
-        root: URL = FileManager.default.temporaryDirectory.appending(path: "outbox-\(UUID().uuidString)")
+        root: URL = FileManager.default.temporaryDirectory.appending(path: "outbox-\(UUID().uuidString)"),
+        identity: DeviceIdentity = .mint()
     ) throws -> UploadQueue {
         addTeardownBlock { try? FileManager.default.removeItem(at: root) }
         let credentials = VaultCredentials(
@@ -264,7 +297,12 @@ final class OutboxDrainTests: XCTestCase {
             vaultId: "vault_outbox",
             vaultRootBase64URL: Base64URL.encode(Data(repeating: 7, count: 32))
         )
-        return UploadQueue(root: root, identity: .mint(), credentials: credentials)
+        return UploadQueue(root: root, identity: identity, credentials: credentials)
+    }
+
+    private func waitUntilHolding(_ worker: FakeWorker) async throws {
+        await fulfillment(of: [worker.firstChunkHeld], timeout: 5)
+        guard worker.isHolding else { throw CancellationError() }
     }
 
     private func ask(_ question: String) -> QueuedAsk {
@@ -295,6 +333,7 @@ private final class FakeWorker: @unchecked Sendable {
         get { lock.withLock { holdsFirstChunk } }
         set { lock.withLock { holdsFirstChunk = newValue } }
     }
+    let firstChunkHeld = XCTestExpectation(description: "first chunk is waiting for its response")
     var isHolding: Bool { lock.withLock { held != nil } }
     /// The most chunk uploads the stand-in held unanswered at once.
     var mostChunksInFlight: Int { lock.withLock { mostChunks } }
@@ -364,15 +403,6 @@ private final class FakeWorker: @unchecked Sendable {
         respond?()
     }
 
-    /// Waits until the held chunk has arrived.
-    func waitUntilHolding(within seconds: Double = 5) async throws {
-        let deadline = Date().addingTimeInterval(seconds)
-        while !isHolding {
-            guard Date() < deadline else { throw CancellationError() }
-            try await Task.sleep(for: .milliseconds(10))
-        }
-    }
-
     private func read(_ connection: NWConnection, buffer: Data) {
         connection.receive(minimumIncompleteLength: 1, maximumLength: 1 << 20) { [self] data, _, done, error in
             var buffer = buffer
@@ -409,7 +439,11 @@ private final class FakeWorker: @unchecked Sendable {
                 }
                 /* A Worker answer takes a little while; the delay opens the window two
                  * passes would share. */
-                if !hold { DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(30), execute: respond) }
+                if hold {
+                    firstChunkHeld.fulfill()
+                } else {
+                    DispatchQueue.global().asyncAfter(deadline: .now() + .milliseconds(30), execute: respond)
+                }
             } else if error == nil, !done {
                 read(connection, buffer: buffer)
             } else {
