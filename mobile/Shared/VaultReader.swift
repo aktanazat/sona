@@ -62,7 +62,7 @@ struct BoardIndex: Codable, Equatable {
     }
 
     var dictationProfile: DictationProfile? {
-        heads.values.compactMap { head -> (Int64, DictationProfile)? in
+        heads.values.lazy.compactMap { head -> (Int64, DictationProfile)? in
             guard case .dictationProfile(let profile) = head.object else { return nil }
             return (head.sequence ?? 0, profile)
         }.max { $0.0 < $1.0 }?.1
@@ -209,6 +209,8 @@ actor VaultReader {
     private var credentials: VaultCredentials?
     private var client: CompanionClient?
     private var index: BoardIndex?
+    /// Saved pages advance `index` without replacing what the Board may show.
+    private var completeIndex: BoardIndex?
     /// The fold in flight, so a delete lands after it rather than under it.
     private var syncing: Task<BoardIndex, Error>?
 
@@ -222,16 +224,24 @@ actor VaultReader {
            stored.vaultId == credentials?.vaultId, stored.readVersion == 4
         {
             index = stored
+            completeIndex = stored
         }
     }
 
     func setCredentials(_ value: VaultCredentials?) {
         credentials = value
         client = nil
-        if index?.vaultId != value?.vaultId { index = nil }
+        if index?.vaultId != value?.vaultId {
+            index = nil
+            completeIndex = nil
+        }
     }
 
-    func current() -> BoardIndex? { index }
+    func current() -> BoardIndex? { completeIndex }
+
+    func resumeState() -> (board: BoardIndex?, profile: DictationProfile?) {
+        (completeIndex, index.map { $0.dictationProfile ?? .empty })
+    }
 
     /// Fold every change since the cursor into the index, one saved page at a time.
     func sync() async throws -> BoardIndex {
@@ -269,7 +279,10 @@ actor VaultReader {
                 index.cursor = page.nextCursor
                 try store(index)
             }
-            if !page.hasMore { return index }
+            if !page.hasMore {
+                completeIndex = index
+                return index
+            }
         }
     }
 
@@ -351,7 +364,11 @@ actor VaultReader {
     /// Tombstone one object over the head this index holds, and drop it locally.
     private func tombstone(objectId: String) async throws {
         let (credentials, client) = try session()
-        guard var index, let head = index.heads[objectId] else { return }
+        guard var index else { return }
+        guard let head = index.heads[objectId] else {
+            completeIndex?.remove(objectId)
+            return
+        }
         let tombstoneRevisionId = randomOpaqueId()
         _ = try await client.tombstone(
             identity: identity,
@@ -365,6 +382,7 @@ actor VaultReader {
         )
         index.remove(objectId)
         try store(index)
+        completeIndex?.remove(objectId)
     }
 
     // MARK: - Internals

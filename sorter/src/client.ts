@@ -219,12 +219,18 @@ export class CompanionClient {
     return this.json(SnapshotPage, "GET", "/v1/snapshot", query);
   }
 
-  manifest(objectId: string, revisionId: string): Promise<RevisionManifest> {
-    return this.json(
+  async manifest(objectId: string, revisionId: string): Promise<RevisionManifest> {
+    const reply = await this.json(
       RevisionManifest,
       "GET",
       `/v1/objects/${objectId}/revisions/${revisionId}/manifest`,
     );
+    if (
+      reply.envelope.object_id !== objectId ||
+      reply.envelope.revision_id !== revisionId
+    )
+      throw new Error("manifest reply does not match the requested revision");
+    return reply;
   }
 
   async chunk(

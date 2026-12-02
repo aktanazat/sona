@@ -46,7 +46,7 @@ function retryDelay(count: number): number {
 export class Sorter {
   private readonly openedThoughts = new WeakMap<
     FeedObject,
-    Extract<OpenedObject, { kind: "thought" }>
+    { digest: string; opened: Extract<OpenedObject, { kind: "thought" }> }
   >();
 
   constructor(private readonly deps: SorterDeps) {}
@@ -128,20 +128,25 @@ export class Sorter {
     feed.objects[change.object_id] = await this.read(change);
   }
 
+  private async readableManifest(objectId: string, revisionId: string) {
+    try {
+      return await this.deps.client.manifest(objectId, revisionId);
+    } catch (error) {
+      if (error instanceof ApiError && error.code === "not_found") return null;
+      throw error;
+    }
+  }
+
   /**
    * Classify one head by opening its manifest. A head that is gone or does not
    * open is indexed as `other`; any other failure fails the pass, so a card is
    * never taken for `other` and its thought filed a second time.
    */
   private async read(head: ChangeRow): Promise<FeedObject> {
-    const { client, keys, log } = this.deps;
+    const { keys, log } = this.deps;
     const revision = { kind: "other" as const, revision_id: head.revision_id };
-    let reply;
-    try {
-      reply = await client.manifest(head.object_id, head.revision_id);
-    } catch (error) {
-      if (!(error instanceof ApiError) || error.code !== "not_found")
-        throw error;
+    const reply = await this.readableManifest(head.object_id, head.revision_id);
+    if (reply === null) {
       log(`object ${head.object_id} is gone`);
       return revision;
     }
@@ -157,7 +162,10 @@ export class Sorter {
         kind: "thought",
         revision_id: head.revision_id,
       };
-      this.openedThoughts.set(object, opened);
+      this.openedThoughts.set(object, {
+        digest: reply.envelope.manifest_sha256,
+        opened,
+      });
       return object;
     }
     if (opened.kind === "card") {
@@ -197,8 +205,10 @@ export class Sorter {
       try {
         const card = await this.file(clusters, thoughtId, object, now);
         delete feed.attempts[thoughtId];
-        filed.add(thoughtId);
-        if (card === null) {
+        if (card === "gone") {
+          delete feed.objects[thoughtId];
+          this.deps.log(`thought ${thoughtId} is gone`);
+        } else if (card === "already_filed") {
           this.deps.log(
             `thought ${thoughtId} was filed by another sorter first`,
           );
@@ -231,25 +241,30 @@ export class Sorter {
   }
 
   /**
-   * Write the thought's card, or `null` when its card object already exists:
-   * another sorter committed it first, and the change feed brings it here.
+   * Write the thought's card unless its revision is gone or another sorter
+   * committed its card first.
    */
   private async file(
     clusters: Cluster[],
     thoughtId: string,
     object: FeedObject,
     now: number,
-  ): Promise<{
-    cluster: Cluster;
-    objectId: string;
-    revisionId: string;
-    title: string;
-  } | null> {
+  ): Promise<
+    | { cluster: Cluster; objectId: string; revisionId: string; title: string }
+    | "already_filed"
+    | "gone"
+  > {
     const { client, identity, keys, model } = this.deps;
     const revisionId = object.revision_id;
+    // A phone may have deleted the thought since the feed was folded. Reuse
+    // the plaintext only after the Worker authorizes this exact revision again.
+    const reply = await this.readableManifest(thoughtId, revisionId);
+    if (reply === null) return "gone";
+    const cached = this.openedThoughts.get(object);
     const opened =
-      this.openedThoughts.get(object) ??
-      (await openManifest(keys, await client.manifest(thoughtId, revisionId)));
+      cached?.digest === reply.envelope.manifest_sha256
+        ? cached.opened
+        : await openManifest(keys, reply);
     if (opened.kind !== "thought")
       throw new Error("head is no longer a thought");
     const thought = opened.manifest;
@@ -285,7 +300,7 @@ export class Sorter {
         await client.cancelUpload(uploadId, await key("cancel")).catch(() => {
           this.deps.log(`abandoned card upload ${uploadId} will expire`);
         });
-        return null;
+        return "already_filed";
       }
       throw error;
     }
