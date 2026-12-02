@@ -533,13 +533,7 @@ impl Writer<'_> {
             self.change.at_ms,
         )?;
         if let Some(group) = group {
-            super::routines::group_label(
-                self.tx,
-                &made.id,
-                Some(group),
-                None,
-                self.change.at_ms,
-            )?;
+            super::routines::group_label(self.tx, &made.id, Some(group), None, self.change.at_ms)?;
         }
         self.keep(ImportKind::Label, source_id, &made.id, true)?;
         self.row(ImportKind::Label, name, ImportAction::Made, None);
@@ -1031,11 +1025,10 @@ impl Writer<'_> {
     /// Whether numbers can be kept: Sona has no tasks and no two of these
     /// share a number. A note says why not.
     fn numbers_fit(&mut self, wanted: &[(&SourceTask, ImportState)]) -> Result<bool> {
-        if let Some(task) = wanted
-            .iter()
-            .map(|(task, _)| *task)
-            .find(|task| task.number.is_some_and(|number| !(1..=MAX_KEPT_NUMBER).contains(&number)))
-        {
+        if let Some(task) = wanted.iter().map(|(task, _)| *task).find(|task| {
+            task.number
+                .is_some_and(|number| !(1..=MAX_KEPT_NUMBER).contains(&number))
+        }) {
             self.report.notes.push(format!(
                 "{} has a number Sona can't keep, so numbers were not kept.",
                 task.id
