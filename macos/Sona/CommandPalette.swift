@@ -144,6 +144,8 @@ struct CommandPalette: View {
     @State private var lookup = Lookup.none
     @State private var selection = 0
     @State private var search: Task<Void, Never>?
+    @State private var pagination: Task<Void, Never>?
+    @State private var selectedRowID: String?
     /// The lines said that match the settled question; empty when none did
     /// or the search for them failed.
     @State private var heard: [SaidMoment] = []
@@ -229,10 +231,12 @@ struct CommandPalette: View {
             .onExitCommand { model.paletteShown = false }
             .onChange(of: query) { _, text in
                 selection = 0
+                selectedRowID = nil
                 schedule(text)
             }
             .onDisappear {
                 search?.cancel()
+                pagination?.cancel()
                 let audio = model.meetings.audio
                 if let hearing, audio.segmentId == hearing {
                     audio.stop()
@@ -337,6 +341,7 @@ struct CommandPalette: View {
     /// the question in the field now.
     private var sections: [(label: String, rows: [PaletteRow], live: Bool)] {
         var sections: [(label: String, rows: [PaletteRow], live: Bool)] = []
+        let actions = actions
         let task = actions.filter { $0.group == .work }.map(PaletteRow.action)
         let navigation = actions.filter { $0.group == .navigation }.map(PaletteRow.action)
         let verbs = actions.filter { $0.group == .actions }.map(PaletteRow.action)
@@ -355,7 +360,7 @@ struct CommandPalette: View {
         let listed = Set(matches.compactMap { if case .task = $0.kind { $0.id } else { nil } })
         let settled = if case .pending = lookup { false } else { true }
         if let command, !command.items.isEmpty {
-            sections.append(("Change", [.command(command)], settled))
+            sections.append(("Change", [.command(command)], true))
         }
         let watching = watchRows
         if !watching.isEmpty { sections.append(("Watch", watching, true)) }
@@ -371,21 +376,21 @@ struct CommandPalette: View {
         }
         let live = settled
         if let answer, !answer.lines.isEmpty {
-            sections.append(("Answer", answer.lines.map(PaletteRow.answer), live))
+            sections.append(("Answer", answer.lines.map(PaletteRow.answer), true))
         } else if !heard.isEmpty {
             let playable = heard.filter(\.audioRetained).count
             let lines = heard.map(PaletteRow.heard)
-            sections.append(("Heard", playable > 1 ? lines + [.playAll] : lines, live))
+            sections.append(("Heard", playable > 1 ? lines + [.playAll] : lines, true))
         }
         if !onScreen.isEmpty {
-            sections.append(("On screen", onScreen.map(PaletteRow.screen), live))
+            sections.append(("On screen", onScreen.map(PaletteRow.screen), true))
         }
         for (kind, label) in Self.kinds {
             let rows = hits.filter { $0.kind == kind }.map(PaletteRow.hit)
             if !rows.isEmpty { sections.append((kind == .task && !listed.isEmpty ? "More tasks" : label, rows, live)) }
         }
         if !help.isEmpty {
-            sections.append(("Help", help.map(PaletteRow.help), live))
+            sections.append(("Help", help.map(PaletteRow.help), true))
         }
         if case let .answered(answer) = lookup, answer.next != nil, !answer.loadingMore, !answer.moreFailed {
             sections.append(("More", [.more], true))
@@ -486,8 +491,10 @@ struct CommandPalette: View {
     }
 
     private func move(_ delta: Int) {
-        guard !rows.isEmpty else { return }
-        selection = (selection + delta + rows.count) % rows.count
+        let available = rows
+        guard !available.isEmpty else { return }
+        selection = (selection + delta + available.count) % available.count
+        selectedRowID = available[selection].id
     }
 
     /// An arrow; with shift, the answer line under the selection is marked
@@ -705,14 +712,15 @@ struct CommandPalette: View {
     /// by hand.
     private func schedule(_ text: String, now: Bool = false) {
         search?.cancel()
+        pagination?.cancel()
+        heard = []
+        onScreen = []
+        help = []
+        command = nil
+        answer = nil
         let query = text.trimmingCharacters(in: .whitespaces)
         guard query.count >= Self.minimumQuery else {
             lookup = .none
-            heard = []
-            onScreen = []
-            help = []
-            command = nil
-            answer = nil
             picked = []
             return
         }
@@ -725,48 +733,57 @@ struct CommandPalette: View {
                 try? await Task.sleep(for: .milliseconds(150))
             }
             guard !Task.isCancelled else { return }
-            async let said: [SaidMoment] = core.request("meeting_said_search", request)
-            async let shown: [ScreenTextMoment] = core.request("meeting_snapshot_text_search", request)
-            async let change = work.command(query)
-            async let answered: WorkAnswer? = Self.asks(query) ? try? work.ask(query) : nil
-            async let helped: [HelpSection] = core.request(
-                "help_search",
-                ["words": .string(query), "limit": .number(Double(Self.helpLimit))] as [String: JSONValue])
-            do {
-                let page = try await ask(query, after: nil)
-                let moments = (try? await said) ?? []
-                let pictures = (try? await shown) ?? []
-                let sections = (try? await helped) ?? []
-                let read = await change
-                let lines = await answered
-                guard !Task.isCancelled else { return }
-                heard = moments
-                onScreen = pictures
-                help = sections
-                settle(read, lines)
-                lookup = .answered(.init(rows: page.entries, next: page.nextCursor, reason: page.reason))
-            } catch {
-                let moments = (try? await said) ?? []
-                let pictures = (try? await shown) ?? []
-                let sections = (try? await helped) ?? []
-                let read = await change
-                let lines = await answered
-                guard !Task.isCancelled else { return }
-                heard = moments
-                onScreen = pictures
-                help = sections
-                settle(read, lines)
-                lookup = .failed(Self.sentence(for: error))
+            await withTaskGroup(of: Void.self) { group in
+                group.addTask { @MainActor in
+                    do {
+                        let page = try await ask(query, after: nil)
+                        guard !Task.isCancelled else { return }
+                        lookup = .answered(.init(rows: page.entries, next: page.nextCursor, reason: page.reason))
+                    } catch {
+                        guard !Task.isCancelled else { return }
+                        lookup = .failed(Self.sentence(for: error))
+                    }
+                    preserveSelection()
+                }
+                group.addTask { @MainActor in
+                    let result: [SaidMoment] = (try? await core.request("meeting_said_search", request)) ?? []
+                    guard !Task.isCancelled else { return }
+                    heard = result
+                    preserveSelection()
+                }
+                group.addTask { @MainActor in
+                    let result: [ScreenTextMoment] = (try? await core.request("meeting_snapshot_text_search", request)) ?? []
+                    guard !Task.isCancelled else { return }
+                    onScreen = result
+                    preserveSelection()
+                }
+                group.addTask { @MainActor in
+                    let sections: [HelpSection] = (try? await core.request(
+                        "help_search", ["words": .string(query), "limit": .number(Double(Self.helpLimit))] as [String: JSONValue])) ?? []
+                    guard !Task.isCancelled else { return }
+                    help = sections
+                    preserveSelection()
+                }
+                group.addTask { @MainActor in
+                    let read = await work.command(query)
+                    guard !Task.isCancelled else { return }
+                    command = read
+                    preserveSelection()
+                }
+                group.addTask { @MainActor in
+                    let lines = Self.asks(query) ? try? await work.ask(query) : nil
+                    guard !Task.isCancelled else { return }
+                    answer = lines
+                    picked = picked.filter { line in lines?.lines.contains(line) ?? false }
+                    preserveSelection()
+                }
             }
         }
     }
 
-    /// The change and the answer for the settled text. Marks on lines the
-    /// new answer still has stay.
-    private func settle(_ read: WorkCommand?, _ lines: WorkAnswer?) {
-        command = read
-        answer = lines
-        picked = picked.filter { line in lines?.lines.contains(line) ?? false }
+    private func preserveSelection() {
+        guard let selectedRowID else { return }
+        selection = rows.firstIndex { $0.id == selectedRowID } ?? 0
     }
 
     /// The next page of the same question, appended under the rows already
@@ -778,7 +795,7 @@ struct CommandPalette: View {
         waiting.moreFailed = false
         lookup = .answered(waiting)
         let query = trimmed
-        search = Task {
+        pagination = Task {
             do {
                 let page = try await ask(query, after: next)
                 guard !Task.isCancelled else { return }

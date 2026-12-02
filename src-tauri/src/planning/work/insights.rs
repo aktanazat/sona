@@ -152,23 +152,21 @@ pub(crate) fn measure(
         }
     }
     let count = days.div_ceil(7);
-    let week_of = |span: &Span| {
-        let back = u32::try_from((now_ms - span.end_ms) / WEEK_MS).unwrap_or(u32::MAX);
-        count - 1 - back.min(count - 1)
-    };
     let buckets = |spans: &[Span]| {
-        let mut weeks = vec![Vec::new(); count as usize];
+        let mut weeks: Vec<Vec<_>> = (0..count).map(|_| Vec::new()).collect();
+        let last = weeks.len() - 1;
         for span in spans {
-            weeks[week_of(span) as usize].push(span.took_ms);
+            let back = usize::try_from((now_ms - span.end_ms) / WEEK_MS).unwrap_or(last);
+            weeks[last - back.min(last)].push(span.took_ms);
         }
         weeks
     };
     let weeks = buckets(&lead)
         .into_iter()
         .zip(buckets(&triage))
-        .enumerate()
-        .map(|(week, (lead, triage))| {
-            let end_ms = now_ms - i64::from(count - 1 - week as u32) * WEEK_MS;
+        .zip((0..count).rev())
+        .map(|((lead, triage), weeks_ago)| {
+            let end_ms = now_ms - i64::from(weeks_ago) * WEEK_MS;
             WorkInsightsWeek {
                 start_ms: (end_ms - WEEK_MS).max(from_ms),
                 end_ms,
