@@ -2008,10 +2008,11 @@ async function readableRevision(
   writer_device_id: string;
   writer_signature: ArrayBuffer;
 }> {
-  const head = await objectHead(env, vaultId, objectId);
-  if (head === null || head.tombstone === 1) throw problem("not_found");
   const revision = await env.DB.prepare(
-    "SELECT object_id, revision_id, parent_revision_id, manifest, manifest_digest, chunk_count, total_bytes, crypto_version, writer_signature, writer_device_id, tombstone FROM revisions WHERE vault_id = ? AND object_id = ? AND revision_id = ?",
+    `SELECT r.object_id, r.revision_id, r.parent_revision_id, r.manifest, r.manifest_digest,
+            r.chunk_count, r.total_bytes, r.crypto_version, r.writer_signature, r.writer_device_id
+       FROM revisions r JOIN object_heads h USING (vault_id, object_id)
+      WHERE r.vault_id = ? AND r.object_id = ? AND r.revision_id = ? AND r.tombstone = 0 AND h.tombstone = 0`,
   )
     .bind(vaultId, objectId, revisionId)
     .first<{
@@ -2022,12 +2023,11 @@ async function readableRevision(
       object_id: string;
       parent_revision_id: string | null;
       revision_id: string;
-      tombstone: number;
       total_bytes: number;
       writer_device_id: string;
       writer_signature: ArrayBuffer;
     }>();
-  if (revision === null || revision.tombstone === 1) throw problem("not_found");
+  if (revision === null) throw problem("not_found");
   return revision;
 }
 
@@ -2089,9 +2089,12 @@ async function revisionChunk(
   ) {
     throw problem("invalid_request");
   }
-  await readableRevision(env, auth.vaultId, objectId, revisionId);
   const chunk = await env.DB.prepare(
-    "SELECT r2_key, byte_size, digest FROM revision_chunks WHERE vault_id = ? AND object_id = ? AND revision_id = ? AND chunk_index = ? AND purged_at IS NULL",
+    `SELECT c.r2_key, c.byte_size, c.digest
+       FROM revision_chunks c JOIN revisions r USING (vault_id, object_id, revision_id)
+       JOIN object_heads h USING (vault_id, object_id)
+      WHERE c.vault_id = ? AND c.object_id = ? AND c.revision_id = ? AND c.chunk_index = ?
+        AND c.purged_at IS NULL AND r.tombstone = 0 AND h.tombstone = 0`,
   )
     .bind(auth.vaultId, objectId, revisionId, Number(indexText))
     .first<{ byte_size: number; digest: string; r2_key: string }>();
