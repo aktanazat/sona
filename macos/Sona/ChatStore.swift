@@ -784,19 +784,30 @@ final class ChatStore {
     }
 
     var searchJump: String?
+    private(set) var searchPassage: (conversation: String, row: String, words: String, position: Double)?
+
+    func highlight(for row: String) -> String? {
+        guard let match = searchPassage, match.conversation == conversationId, match.row == row else { return nil }
+        return match.words
+    }
 
     func searchableHistory() async throws -> [AgentChatConversationSummary] {
         try await core.request("agent_chat_history_list", ["withTurns": true])
     }
 
-    func open(_ conversationId: String, at index: Int? = nil, matching text: String? = nil) {
+    func open(_ conversationId: String, at index: Int? = nil, matching text: String? = nil, words: String? = nil) {
         guard !busy, !running else { return }
+        searchPassage = nil
         func reveal() {
             guard let index, let text else { return }
             guard self.conversationId == conversationId, conversation.indices.contains(index),
                   conversation[index].message == text else {
                 error = "That message changed. Search again."
                 return
+            }
+            if let words, let range = text.localizedStandardRange(of: words) {
+                let position = Double(text.distance(from: text.startIndex, to: range.lowerBound)) / Double(max(text.count, 1))
+                searchPassage = (conversationId, rows[index].id, words, position)
             }
             searchJump = rows[index].id
         }
