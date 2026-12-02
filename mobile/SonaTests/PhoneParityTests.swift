@@ -135,7 +135,8 @@ final class PhoneParityTests {
             audio: CapturedAudio(url: source, byteLength: samples.count, sha256: "", durationMs: 1000))
         try FileManager.default.removeItem(at: source)
         let reopened = PhoneLibrary(directory: libraryURL)
-        let note = try #require(reopened.notes.first)
+        let notes = try await reopened.loadedNotes()
+        let note = try #require(notes.first)
         let wave = try #require(reopened.audioURL(note))
         let decoded = try AVAudioFile(forReading: wave)
         #expect(decoded.length == 16000)
@@ -144,7 +145,8 @@ final class PhoneParityTests {
         #expect(note.text == "Friday.")
         try await reopened.delete(note)
         #expect(!FileManager.default.fileExists(atPath: wave.path))
-        #expect(PhoneLibrary(directory: libraryURL).notes.isEmpty)
+        let deleted = PhoneLibrary(directory: libraryURL)
+        #expect(try await deleted.loadedNotes().isEmpty)
     }
 
     @Test("Recorded calls ring the owner first and keep international numbers intact")

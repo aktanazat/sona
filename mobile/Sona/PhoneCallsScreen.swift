@@ -53,10 +53,14 @@ final class PhoneCalls: ObservableObject {
         do {
             let account = try account()
             let service = try CallService(account: account)
+            var refreshed = calls
             for index in calls.indices where calls[index].accountSID == account.accountSID && !["completed", "failed", "busy", "no-answer", "canceled"].contains(calls[index].status) {
-                calls[index].status = try await service.call(calls[index].id).status
+                refreshed[index].status = try await service.call(calls[index].id).status
             }
-            try save()
+            if zip(calls, refreshed).contains(where: { $0.status != $1.status }) {
+                try save(refreshed)
+                calls = refreshed
+            }
             error = nil
         } catch { self.error = error.localizedDescription }
     }
@@ -94,9 +98,9 @@ final class PhoneCalls: ObservableObject {
             error = nil
         } catch { self.error = error.localizedDescription }
     }
-    private func save() throws {
+    private func save(_ entries: [PhoneCallEntry]? = nil) throws {
         try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try JSONEncoder().encode(calls).write(to: file, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        try JSONEncoder().encode(entries ?? calls).write(to: file, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
     }
 }
 

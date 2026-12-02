@@ -42,6 +42,8 @@ struct LibraryScreen: View {
                 }
             }
         }
+        .onAppear { store.displayed(true) }
+        .onDisappear { store.displayed(false) }
         .task { await store.start() }
         .sheet(item: $correcting) { row in
             CorrectionSheet(row: row, save: addCorrection)

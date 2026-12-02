@@ -366,6 +366,8 @@ final class ScratchpadStore {
 
     @ObservationIgnored private let core: Core
     @ObservationIgnored private var loaded = false
+    @ObservationIgnored private var listRead = 0
+    @ObservationIgnored private var noteReads: [String: UUID] = [:]
     @ObservationIgnored private var searchTask: Task<Void, Never>?
     @ObservationIgnored private var saveTask: Task<Void, Never>?
     /// One write at a time, shared by every flush. Its result belongs to all
@@ -403,13 +405,17 @@ final class ScratchpadStore {
     }
 
     private func load() async {
+        listRead += 1
+        let request = listRead
         do {
             let list: [ScratchNote] = try await core.request(
                 "scratchpad_list", ScratchQueryParams(query: activeQuery))
+            guard request == listRead else { return }
             notes = list
             loaded = true
             phase = .ready
         } catch {
+            guard request == listRead else { return }
             phase = .failed(error.localizedDescription)
         }
     }
@@ -448,7 +454,26 @@ final class ScratchpadStore {
 
     private func changed(_ change: ScratchpadChanged) async {
         evidenceRevision += 1
-        await load()
+        if loaded {
+            let id = change.noteId
+            let request = UUID()
+            noteReads[id] = request
+            if change.deleted {
+                notes.removeAll { $0.id == id }
+            } else {
+                do {
+                    let note: ScratchNote? = try await core.request("scratchpad_get", ScratchIdParams(id: id))
+                    guard noteReads[id] == request else { return }
+                    if let note { merge(note) } else { notes.removeAll { $0.id == id } }
+                } catch {
+                    guard noteReads[id] == request else { return }
+                    await load()
+                }
+            }
+            if noteReads[id] == request { noteReads[id] = nil }
+        } else {
+            await load()
+        }
         if editing { await loadMemory() }
         guard editing, change.noteId == openId else { return }
         if change.deleted {

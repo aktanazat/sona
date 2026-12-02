@@ -589,9 +589,6 @@ final class AppModel {
         library.recovered = { [weak self] ids in self?.announceRecovered(ids) }
         meetingSettings.keptLocalChanged = { [weak self] in self?.spotlight.refresh() }
         query.onLink = { [weak self] target in self?.open(target) }
-        imports.jobCompleted = { [weak self] _ in
-            Task { await self?.library.start() }
-        }
         core.observe(QuickEntry.openEvent) { [weak self] line in self?.quickEntry.open(line) }
         core.observe(QuickEntry.filedEvent) { [weak self] line in self?.quickEntry.file(line) }
         core.observe(QuickEntry.commandEvent) { [weak self] line in self?.quickEntry.heard(line) }

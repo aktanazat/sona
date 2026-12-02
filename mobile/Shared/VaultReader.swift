@@ -211,6 +211,9 @@ actor VaultReader {
     private var index: BoardIndex?
     /// Saved pages advance `index` without replacing what the Board may show.
     private var completeIndex: BoardIndex?
+    /// Overlap only sealed manifests. Portable payload chunks still open one
+    /// at a time, so a page of large revisions cannot multiply plaintext memory.
+    private static let manifestWindow = 4
     /// The fold in flight, so a delete lands after it rather than under it.
     private var syncing: Task<BoardIndex, Error>?
 
@@ -229,6 +232,7 @@ actor VaultReader {
     }
 
     func setCredentials(_ value: VaultCredentials?) {
+        guard credentials != value else { return }
         credentials = value
         client = nil
         if index?.vaultId != value?.vaultId {
@@ -265,17 +269,10 @@ actor VaultReader {
                 index = try await rebuild(index, credentials: credentials, client: client)
                 continue
             }
-            for change in page.changes {
-                if change.tombstone {
-                    index.remove(change.objectId)
-                } else if index.needsRead(change) {
-                    let (chunkCount, object) = try await read(
-                        change, credentials: credentials, client: client
-                    )
-                    index.set(change, chunkCount: chunkCount, object: object)
-                }
-            }
-            if self.index == nil || !page.changes.isEmpty || index.cursor != page.nextCursor {
+            try requireSession(client)
+            let changed = try await apply(page.changes, to: &index, credentials: credentials, client: client)
+            try requireSession(client)
+            if self.index == nil || changed || index.cursor != page.nextCursor {
                 index.cursor = page.nextCursor
                 try store(index)
             }
@@ -316,6 +313,7 @@ actor VaultReader {
             )
             guard sealed.count <= DeviceRecordingObject.maxEncryptedChunkBytes
             else { throw VaultReaderError.integrity }
+            try requireSession(client)
             let plain = try openObjectRevisionPayload(
                     vaultRoot: credentials.vaultRoot,
                     context: ObjectRevisionCryptoContext(
@@ -329,7 +327,6 @@ actor VaultReader {
                     ),
                     encryptedPayload: sealed
                 )
-            guard self.credentials?.vaultId == credentials.vaultId else { throw VaultReaderError.integrity }
             let count = min(remaining, maximum)
             guard plain.count >= count, plain.dropFirst(count).allSatisfy({ $0 == 0 }) else { throw VaultReaderError.integrity }
             let bytes = plain.prefix(count)
@@ -380,6 +377,7 @@ actor VaultReader {
             baseRevisionId: head.revisionId,
             tombstoneRevisionId: tombstoneRevisionId
         )
+        try requireSession(client)
         index.remove(objectId)
         try store(index)
         completeIndex?.remove(objectId)
@@ -394,12 +392,64 @@ actor VaultReader {
         return (credentials, client)
     }
 
+    private func requireSession(_ client: CompanionClient) throws {
+        try Task.checkCancellation()
+        guard self.client === client else { throw VaultReaderError.notPaired }
+    }
+
+    /// Revisions of distinct objects may be fetched ahead, but a second change
+    /// for the same object must see its predecessor's actual folded head.
+    /// Every manifest request remains separately signed and authorized.
+    @discardableResult
+    private func apply(
+        _ changes: [ChangeRow], to index: inout BoardIndex,
+        credentials: VaultCredentials, client: CompanionClient
+    ) async throws -> Bool {
+        var changed = false
+        var pending = changes[...]
+        while !pending.isEmpty {
+            var ids = Set<String>()
+            let window = pending.prefix(Self.manifestWindow).prefix { ids.insert($0.objectId).inserted }
+            let manifests = try await withThrowingTaskGroup(of: (String, RevisionManifestResponse).self) { group in
+                for change in window where index.needsRead(change) {
+                    let identity = identity
+                    group.addTask {
+                        let response = try await client.manifest(
+                            identity: identity, vaultId: credentials.vaultId,
+                            objectId: change.objectId, revisionId: change.revisionId
+                        )
+                        return (change.objectId, response)
+                    }
+                }
+                var opened: [String: RevisionManifestResponse] = [:]
+                for try await (id, response) in group { opened[id] = response }
+                return opened
+            }
+            try requireSession(client)
+            for change in window {
+                if change.tombstone {
+                    if index.heads.removeValue(forKey: change.objectId) != nil { changed = true }
+                } else if let manifest = manifests[change.objectId] {
+                    let (chunkCount, object) = try await open(
+                        manifest, for: change, credentials: credentials, client: client
+                    )
+                    try requireSession(client)
+                    index.set(change, chunkCount: chunkCount, object: object)
+                    changed = true
+                }
+            }
+            pending = pending.dropFirst(window.count)
+        }
+        return changed
+    }
+
     /// Replace the heads with the Worker's at one high water, then resume the change
     /// feed right after it. The cursor is built in the Worker's own encoding because
     /// the snapshot reply carries no resume cursor.
     private func rebuild(
         _ old: BoardIndex, credentials: VaultCredentials, client: CompanionClient
     ) async throws -> BoardIndex {
+        try requireSession(client)
         var index = BoardIndex(vaultId: credentials.vaultId)
         var highWater: String?
         var after: String?
@@ -408,17 +458,14 @@ actor VaultReader {
                 identity: identity, vaultId: credentials.vaultId,
                 highWater: highWater, after: after
             )
+            try requireSession(client)
             highWater = page.highWater
             for head in page.heads where !head.tombstone {
                 if let known = old.heads[head.objectId], known.revisionId == head.revisionId {
                     index.heads[head.objectId] = known
-                } else {
-                    let (chunkCount, object) = try await read(
-                        head, credentials: credentials, client: client
-                    )
-                    index.set(head, chunkCount: chunkCount, object: object)
                 }
             }
+            try await apply(page.heads.filter { !$0.tombstone }, to: &index, credentials: credentials, client: client)
             after = page.after
             if !page.hasMore { break }
         }
@@ -426,6 +473,7 @@ actor VaultReader {
             throw VaultReaderError.integrity
         }
         index.cursor = VaultReader.changeCursor(after: sequence)
+        try requireSession(client)
         try store(index)
         return index
     }
@@ -434,13 +482,10 @@ actor VaultReader {
     ///
     /// `source_format` never travels on the wire. AES-GCM accepts only the format
     /// the writer sealed, and recognized formats must also pass their payload checks.
-    private func read(
-        _ head: ChangeRow, credentials: VaultCredentials, client: CompanionClient
+    private func open(
+        _ response: RevisionManifestResponse, for head: ChangeRow,
+        credentials: VaultCredentials, client: CompanionClient
     ) async throws -> (Int, BoardObject) {
-        let response = try await client.manifest(
-            identity: identity, vaultId: credentials.vaultId,
-            objectId: head.objectId, revisionId: head.revisionId
-        )
         let envelope = response.envelope
         guard envelope.objectId == head.objectId,
               envelope.revisionId == head.revisionId,
@@ -502,6 +547,7 @@ actor VaultReader {
             for index in 0..<manifest.chunk_count {
                 let chunk = try await client.chunk(identity: identity, vaultId: credentials.vaultId,
                                                   objectId: head.objectId, revisionId: head.revisionId, index: index)
+                try requireSession(client)
                 guard chunk.count <= DeviceRecordingObject.maxEncryptedChunkBytes else { throw VaultReaderError.integrity }
                 encryptedBytes += chunk.count
                 plaintext.append(try openObjectRevisionPayload(vaultRoot: credentials.vaultRoot,

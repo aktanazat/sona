@@ -30,14 +30,7 @@ final class ImportStore {
     /// Dictations to keep, waiting for the person to agree.
     private(set) var removalsToConfirm: PendingRemovals?
 
-    /// A finished dictation import has a history row behind it; the shell
-    /// reloads Library on this.
-    var jobCompleted: (Int64) -> Void = { _ in }
-
     @ObservationIgnored private let core: Core
-    /// The jobs already reported as finished, so a repeated update does not
-    /// reload Library twice.
-    @ObservationIgnored private var completed = Set<Int64>()
 
     init(core: Core) {
         self.core = core
@@ -268,10 +261,6 @@ final class ImportStore {
             let state = ImportMedia.rowState(for: job)
             rows[index].state = state.state
             rows[index].failure = state.failure
-        }
-        if job.status == .done, !completed.contains(job.id) {
-            completed.insert(job.id)
-            jobCompleted(job.id)
         }
     }
 

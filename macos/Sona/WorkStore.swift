@@ -15,9 +15,21 @@ enum WorkDomain: String, Decodable, CaseIterable {
 @Observable
 final class WorkStore {
     private(set) var items: [WorkItemRow]? {
-        didSet { childrenIndex = nil }
+        didSet {
+            childrenIndex = nil
+            itemIndex = nil
+        }
     }
     @ObservationIgnored private var childrenIndex: [String: [WorkItemRow]]?
+    @ObservationIgnored private var itemIndex: [String: WorkItemRow]?
+
+    func item(for id: String) -> WorkItemRow? {
+        guard let rows = items else { return nil }
+        if itemIndex == nil {
+            itemIndex = Dictionary(rows.lazy.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        }
+        return itemIndex?[id]
+    }
 
     func visibleChildren(of parent: String) -> [WorkItemRow] {
         let rows = items
@@ -1929,9 +1941,15 @@ final class WorkStore {
     private func keepTime() {
         let now = TaskDates.now()
         self.now = now
-        let moments = (items ?? []).flatMap { [$0.snoozedUntilMs, $0.followUpAtMs] }.compactMap { $0 }
-            + notifications.compactMap(\.snoozedUntilMs)
-        let wake = min(moments.filter { $0 > now }.min() ?? .max, TaskDates.day(1, hour: 0))
+        var wake = TaskDates.day(1, hour: 0)
+        func consider(_ moment: Int64?) {
+            if let moment, moment > now, moment < wake { wake = moment }
+        }
+        for row in items ?? [] {
+            consider(row.snoozedUntilMs)
+            consider(row.followUpAtMs)
+        }
+        for notice in notifications { consider(notice.snoozedUntilMs) }
         alarm?.cancel()
         alarm = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(wake - now))

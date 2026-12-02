@@ -1057,9 +1057,7 @@ extension AppModel {
     }
 
     func workRows(_ ids: [String]) -> [WorkItemRow] {
-        guard !ids.isEmpty, let rows = work.items else { return [] }
-        let byId = Dictionary(rows.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-        return ids.compactMap { byId[$0] }
+        ids.compactMap { work.item(for: $0) }
     }
 
     /// The tasks among these with a proposed change waiting.

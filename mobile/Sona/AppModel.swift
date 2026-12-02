@@ -1,5 +1,6 @@
 import ActivityKit
 import Combine
+import CryptoKit
 import Foundation
 import ImageIO
 import Network
@@ -27,6 +28,16 @@ enum BoardState: Equatable {
     case offline
 }
 
+@MainActor
+@Observable
+final class BoardPresentation {
+    var sections: [BoardSection] = []
+    var today: WorkToday?
+    var state: BoardState = .idle
+    var paired = false
+    var showsToday = false
+}
+
 enum AppPage { case board, capture, recording, dictation, library }
 
 /// Where Sona is in allowing the keyboard its microphone.
@@ -49,20 +60,31 @@ struct CapturedImage {
 /// microphone, connectivity and the watch link.
 @MainActor
 final class AppModel: NSObject, ObservableObject {
-    @Published private(set) var vault: VaultState
+    @Published private(set) var vault: VaultState {
+        didSet {
+            if boardPresentation.paired != isPaired { boardPresentation.paired = isPaired }
+        }
+    }
     @Published private(set) var queued: [QueuedObject] = []
     @Published private(set) var outbox: OutboxState = .empty
     @Published private(set) var board: BoardIndex?
-    private(set) var boardSections: [BoardSection] = []
-    private(set) var boardToday: WorkToday?
+    let boardPresentation = BoardPresentation()
+    private enum ImageSource: Sendable {
+        case file(URL)
+        case bytes(Data)
+    }
+    private var imageRequests: [String: Task<ImageSource?, Never>] = [:]
     private var keyboardProfile: DictationProfile?
-    @Published private(set) var boardState: BoardState = .idle
+    private(set) var boardState: BoardState {
+        get { boardPresentation.state }
+        set { if boardPresentation.state != newValue { boardPresentation.state = newValue } }
+    }
     @Published private(set) var latestThought: ThoughtRevision?
     @Published private(set) var thoughtProgress: LocalizedStringKey?
 
     private func updateThoughtProgress() {
         guard let latestThought else { return }
-        if let card = boardSections.lazy.flatMap(\.tiles).first(where: { $0.id == latestThought.objectId }) {
+        if let card = boardPresentation.sections.lazy.flatMap(\.tiles).first(where: { $0.id == latestThought.objectId }) {
             thoughtProgress = card.card == nil ? "capture.vaultReceived" : "capture.filed"
         } else if let item = queued.first(where: { $0.objectId == latestThought.objectId }) {
             thoughtProgress = item.parked ? "capture.uploadRefused" : "capture.queued"
@@ -129,8 +151,6 @@ final class AppModel: NSObject, ObservableObject {
     private(set) lazy var today = PhoneToday(
         transport: self, file: AppModel.supportDirectory("today").appending(path: "decisions.json")
     )
-    /// The Board opens Today when a widget or a link asks.
-    @Published var showsToday = false
 
     private var recordingAfterCall = false
     private let queue: UploadQueue
@@ -158,9 +178,11 @@ final class AppModel: NSObject, ObservableObject {
             credentials: state.credentials
         )
         super.init()
+        boardPresentation.paired = isPaired
         spotlight = PhoneNoteSpotlight(
             library: library, record: AppModel.supportDirectory("search").appending(path: "indexed.json")
         )
+        Task { _ = try? await library.loadedNotes() }
         recorder.onInterrupted = { [weak self] in
             self?.stopRecording()
         }
@@ -253,7 +275,7 @@ final class AppModel: NSObject, ObservableObject {
 
     func handle(_ url: URL) {
         if url == DictationLink.askURL { openChat(nil); return }
-        if url == WorkTodayGlance.url { page = .board; showsToday = true; return }
+        if url == WorkTodayGlance.url { page = .board; boardPresentation.showsToday = true; return }
         if DictationLink.opens(url) { page = .dictation }
         if url == DictationLink.meetingURL { page = .recording }
         pendingURL = url
@@ -1108,7 +1130,7 @@ final class AppModel: NSObject, ObservableObject {
     /// Reads what the Mac's newest Today says about the decisions on their way, and hands
     /// the widgets a fresh copy when it changed.
     func settleToday() async {
-        let snapshot = boardToday
+        let snapshot = boardPresentation.today
         await today.reconcile(snapshot)
         let glance = snapshot.map(WorkTodayGlance.init)
         guard glance != WorkTodayGlance.load() else { return }
@@ -1122,7 +1144,7 @@ final class AppModel: NSObject, ObservableObject {
         expectedRevision: Int64? = nil, noticeIds: [String] = [], sessionId: String? = nil,
         askedAtMs: Int64? = nil, body: String? = nil, value: String? = nil
     ) async {
-        guard let snapshot = board?.workToday else { return }
+        guard let snapshot = boardPresentation.today else { return }
         do {
             try await today.decide(
                 action, row: row, title: title, in: snapshot, deviceId: deviceId,
@@ -1136,8 +1158,12 @@ final class AppModel: NSObject, ObservableObject {
 
     private func updateBoard(_ next: BoardIndex?) {
         guard board != next else { return }
-        boardSections = next?.sections() ?? []
-        boardToday = next?.workToday
+        if board?.heads != next?.heads {
+            let sections = next?.sections() ?? []
+            if boardPresentation.sections != sections { boardPresentation.sections = sections }
+            let today = next?.workToday
+            if boardPresentation.today != today { boardPresentation.today = today }
+        }
         board = next
         updateThoughtProgress()
     }
@@ -1166,7 +1192,12 @@ final class AppModel: NSObject, ObservableObject {
             throw VaultReaderError.integrity
         }
         let revision = ThoughtRevision(objectId: tile.id, revisionId: tile.head.revisionId)
-        if tile.thought.device_id == deviceId, let url = library.audioURL(for: revision) { return (url, false) }
+        if tile.thought.device_id == deviceId {
+            let local = await library.audioURL(for: revision)
+            try Task.checkCancellation()
+            guard board?.heads[tile.id]?.revisionId == revision.revisionId else { throw VaultReaderError.integrity }
+            if let local { return (local, false) }
+        }
         let pcm = audio.codec == RecordingAudioFormat.codec
         guard (pcm || audio.codec == UploadAudioFormat.codec), audio.channels == 1,
               audio.sample_rate_hz == RecordingAudioFormat.sampleRateHz else { throw CaptureError.unsupportedFormat }
@@ -1190,22 +1221,69 @@ final class AppModel: NSObject, ObservableObject {
         }
     }
 
-    /// One image attachment's bytes, from the on-disk copy or the vault.
-    func image(objectId: String, head: BoardHead, image: ThoughtManifest.Image) async -> UIImage? {
-        let cached = AppModel.supportDirectory("images").appending(path: "\(image.sha256).jpg")
-        if let bytes = try? Data(contentsOf: cached) {
-            return UIImage(data: bytes)
+    /// A file can be reused by hash, but an in-flight download is shared only
+    /// within the same authorized object revision.
+    func image(objectId: String, head: BoardHead, image: ThoughtManifest.Image, pixels: Int?) async -> UIImage? {
+        guard let credentials = vault.credentials, board?.vaultId == credentials.vaultId,
+              board?.heads[objectId]?.revisionId == head.revisionId,
+              let hash = Base64URL.decode(image.sha256), hash.count == SHA256.Digest.byteCount,
+              Base64URL.encode(hash) == image.sha256
+        else { return nil }
+        let key = "\(credentials.vaultId)/\(objectId)/\(head.revisionId)/\(image.sha256)"
+        let source: ImageSource?
+        if let request = imageRequests[key] {
+            source = await request.value
+        } else {
+            let request = Task<ImageSource?, Never> {
+                let (cached, exists) = await Task.detached(priority: .utility) {
+                    let file = AppModel.supportDirectory("images").appending(path: "\(image.sha256).jpg")
+                    return (file, FileManager.default.fileExists(atPath: file.path))
+                }.value
+                if exists {
+                    return ImageSource.file(cached)
+                }
+                guard let bytes = try? await reader.attachment(
+                    objectId: objectId, head: head, chunkStart: image.chunk_start, chunkCount: image.chunk_count,
+                    byteLength: image.byte_length, sha256: image.sha256
+                ) else { return nil }
+                guard vault.credentials == credentials, board?.heads[objectId]?.revisionId == head.revisionId else {
+                    return nil
+                }
+                return await Task.detached(priority: .utility) {
+                    do {
+                        try bytes.write(to: cached, options: [.atomic, .completeFileProtection])
+                        return ImageSource.file(cached)
+                    } catch {
+                        return ImageSource.bytes(bytes)
+                    }
+                }.value
+            }
+            imageRequests[key] = request
+            source = await request.value
+            imageRequests[key] = nil
         }
-        guard let bytes = try? await reader.attachment(
-            objectId: objectId,
-            head: head,
-            chunkStart: image.chunk_start,
-            chunkCount: image.chunk_count,
-            byteLength: image.byte_length,
-            sha256: image.sha256
-        ) else { return nil }
-        try? bytes.write(to: cached, options: .atomic)
-        return UIImage(data: bytes)
+        guard let source, !Task.isCancelled else { return nil }
+        let result = await Task.detached(priority: .utility) {
+            Self.decodeImage(source, pixels: pixels)
+        }.value
+        guard !Task.isCancelled, vault.credentials == credentials,
+              board?.heads[objectId]?.revisionId == head.revisionId else { return nil }
+        return result
+    }
+
+    private nonisolated static func decodeImage(_ input: ImageSource, pixels: Int?) -> UIImage? {
+        let source = switch input {
+        case .file(let url): CGImageSourceCreateWithURL(url as CFURL, nil)
+        case .bytes(let bytes): CGImageSourceCreateWithData(bytes as CFData, nil)
+        }
+        guard let source else { return nil }
+        var options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceCreateThumbnailWithTransform: true,
+            kCGImageSourceShouldCacheImmediately: true,
+        ]
+        if let pixels { options[kCGImageSourceThumbnailMaxPixelSize] = pixels }
+        return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary).map { UIImage(cgImage: $0) }
     }
 
     // MARK: - Connectivity and watch
@@ -1225,7 +1303,7 @@ final class AppModel: NSObject, ObservableObject {
     }
 
     /// One directory under Application Support, made on first use.
-    private static func supportDirectory(_ name: String) -> URL {
+    private nonisolated static func supportDirectory(_ name: String) -> URL {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)
             .first ?? FileManager.default.temporaryDirectory
         let directory = base.appending(path: name)

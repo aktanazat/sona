@@ -191,21 +191,33 @@ struct PhoneMeeting: Codable, Equatable, Identifiable {
 
     var turns: [Turn] { turns(revisionID: session.current_transcript_revision_id) }
 
-    func turns(revisionID: String?) -> [Turn] {
+    func turns(revisionID: String?, around segmentID: String? = nil) -> [Turn] {
         guard transcript_purged_at_utc_ms == nil, let revisionID else { return [] }
-        let edits = Dictionary(grouping: segment_edits, by: \.segment_id)
-            .compactMapValues { $0.max { $0.edit_sequence < $1.edit_sequence } }
-        let names = Dictionary(speakers.map { ($0.speaker_id, $0) }, uniquingKeysWith: { _, last in last })
-        let assignments = Dictionary(diarization_assignments.filter {
-            $0.generation_id == session.current_diarization_generation_id
-        }.map { ($0.segment_id, $0) }, uniquingKeysWith: { _, last in last })
-        return transcript_segments.filter { $0.transcript_revision_id == revisionID }
-            .sorted {
+        var segments = transcript_segments.filter { $0.transcript_revision_id == revisionID }
+        segments.sort {
                 if $0.start_offset_ns != $1.start_offset_ns { return $0.start_offset_ns < $1.start_offset_ns }
                 if $0.ordinal != $1.ordinal { return ($0.ordinal ?? 0) < ($1.ordinal ?? 0) }
                 return $0.segment_id < $1.segment_id
             }
-            .map { segment in
+        let nearby: ArraySlice<Segment>
+        if let segmentID {
+            guard let index = segments.firstIndex(where: { $0.segment_id == segmentID }) else { return [] }
+            nearby = segments[max(0, index - 2)...min(segments.count - 1, index + 2)]
+        } else {
+            nearby = segments[...]
+        }
+        var edits: [String: Edit] = [:]
+        let relevant = segmentID == nil ? nil : Set(nearby.map(\.segment_id))
+        for edit in segment_edits where relevant?.contains(edit.segment_id) != false {
+            if edits[edit.segment_id].map({ $0.edit_sequence >= edit.edit_sequence }) != true {
+                edits[edit.segment_id] = edit
+            }
+        }
+        let names = Dictionary(speakers.map { ($0.speaker_id, $0) }, uniquingKeysWith: { _, last in last })
+        let assignments = Dictionary(diarization_assignments.lazy.filter {
+            $0.generation_id == session.current_diarization_generation_id && relevant?.contains($0.segment_id) != false
+        }.map { ($0.segment_id, $0) }, uniquingKeysWith: { _, last in last })
+        return nearby.map { segment in
                 let assignment = assignments[segment.segment_id]
                 var speakerID = assignment?.speaker_id ?? segment.speaker_id
                 var seen: Set<String> = []

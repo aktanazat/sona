@@ -12,11 +12,13 @@ struct PhoneLibraryScreen: View {
     @State private var importBusy = false
     @State private var search = ""
     @State private var savingDraft = false
+    @State private var projection = SearchProjection()
     @Environment(\.horizontalSizeClass) private var sizeClass
 
     var body: some View {
-        let days = self.days
-        let remoteMeetings = self.remoteMeetings
+        let (days, remoteMeetings) = projection.results(
+            revision: library.revision, board: model.board, search: search, filter: filter,
+            calendar: .current, local: { self.days(using: $0) }, remote: { self.remoteMeetings })
         LibraryNavigation(split: sizeClass == .regular) {
             List {
                 Section {
@@ -64,7 +66,9 @@ struct PhoneLibraryScreen: View {
                     }
                     .listRowBackground(Theme.surface)
                 }
-                if days.isEmpty && remoteMeetings.isEmpty {
+                if library.notes == nil && library.error == nil {
+                    Section { ProgressView() }
+                } else if library.notes != nil && days.isEmpty && remoteMeetings.isEmpty {
                     Section {
                         VStack(spacing: 4) {
                             Text("library.empty")
@@ -156,12 +160,19 @@ struct PhoneLibraryScreen: View {
                 model.librarySearchRequest = nil
             }
             .navigationDestination(item: $model.openedNote) { id in
-                if let note = library.notes.first(where: { $0.id == id }) {
-                    PhoneNoteScreen(model: model, library: library, note: note)
+                if let notes = library.notes {
+                    if let note = notes.first(where: { $0.id == id }) {
+                        PhoneNoteScreen(model: model, library: library, note: note)
+                    } else {
+                        ContentUnavailableView("library.noteGone", systemImage: "note.text")
+                    }
+                } else if let error = library.error {
+                    Text(error).foregroundStyle(Theme.recording)
                 } else {
-                    ContentUnavailableView("library.noteGone", systemImage: "note.text")
+                    ProgressView()
                 }
             }
+            .task { _ = try? await library.loadedNotes() }
             .task { await model.refreshBoard() }
             .refreshable { await model.refreshBoard() }
             .toolbar {
@@ -311,12 +322,37 @@ struct PhoneLibraryScreen: View {
         var id: UUID { first.id }
     }
 
+    private final class SearchProjection {
+        private struct Query: Equatable {
+            let text: String
+            let kind: PhoneNote.Kind?
+            let calendar: Calendar
+        }
+        private var query: Query?
+        private var libraryRevision: UInt64?
+        private var board: BoardIndex?
+        private var days: [DayRun] = []
+        private var meetings: [PhoneMeeting] = []
+
+        func results(
+            revision: UInt64?, board: BoardIndex?, search: String, filter: PhoneNote.Kind?, calendar: Calendar,
+            local: (Calendar) -> [DayRun], remote: () -> [PhoneMeeting]
+        ) -> ([DayRun], [PhoneMeeting]) {
+            let next = Query(text: search, kind: filter, calendar: calendar)
+            if next != query || revision != libraryRevision { days = local(calendar) }
+            if next != query || self.board?.heads != board?.heads { meetings = remote() }
+            query = next
+            libraryRevision = revision
+            self.board = board
+            return (days, meetings)
+        }
+    }
+
     /// Runs of notes from the same day, in library order. A day that recurs later in the
     /// list starts a new run rather than pulling its notes out of order.
-    private var days: [DayRun] {
-        let calendar = Calendar.current
+    private func days(using calendar: Calendar) -> [DayRun] {
         var runs: [DayRun] = []
-        for note in library.notes where (filter == nil || note.kind == filter) &&
+        for note in library.notes ?? [] where (filter == nil || note.kind == filter) &&
             (search.isEmpty || note.title.localizedStandardContains(search) || note.text.localizedStandardContains(search)) {
             if let last = runs.last?.first.date, calendar.isDate(last, inSameDayAs: note.date) {
                 runs[runs.count - 1].rest.append(note)

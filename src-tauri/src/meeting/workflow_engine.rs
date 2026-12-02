@@ -68,6 +68,16 @@ impl MeetingSessionManager {
             .map_err(map_store_error)
     }
 
+    pub(crate) async fn overview_workflow_receipts(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<WorkflowRunReceipt>, MeetingCommandError> {
+        self.store()
+            .await?
+            .overview_workflow_receipts(limit)
+            .map_err(map_store_error)
+    }
+
     pub async fn workflow_run_trend(
         &self,
         request: DashboardTrendRequest,

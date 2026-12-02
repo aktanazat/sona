@@ -2,11 +2,11 @@ import SwiftUI
 
 /// The Board's way into Today: what needs you on the Mac, counted, one tap away.
 struct TodayEntry: View {
-    @ObservedObject var model: AppModel
+    let today: WorkToday
+    let open: () -> Void
 
     var body: some View {
-        if let today = model.board?.workToday {
-            Button { model.showsToday = true } label: {
+        Button(action: open) {
                 HStack(spacing: 12) {
                     VStack(alignment: .leading, spacing: 4) {
                         Label("today.title", systemImage: "sun.max")
@@ -24,10 +24,9 @@ struct TodayEntry: View {
                 }
                 .padding(.vertical, 4)
                 .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityIdentifier("today-entry")
         }
+        .buttonStyle(.plain)
+        .accessibilityIdentifier("today-entry")
     }
 }
 

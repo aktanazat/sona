@@ -85,11 +85,33 @@ final class DictationDeliveryTests {
         await deadline.release("late deadline")
     }
 
+    @MainActor @Test("A cold library read leaves the main actor free and returns the saved index")
+    func coldLibraryReadDoesNotBlockTheMainActor() async throws {
+        let libraryURL = directory.appending(path: "library")
+        let writer = PhoneLibrary(directory: libraryURL)
+        try await writer.keep(kind: .note, title: "Saved note", text: "The words from the previous launch.")
+
+        let queue = DispatchQueue(label: "test.held-index")
+        let gate = DispatchSemaphore(value: 0)
+        let outcome = AsyncStream<Bool>.makeStream()
+        queue.async {
+            outcome.continuation.yield(gate.wait(timeout: .now() + 5) == .success)
+            outcome.continuation.finish()
+        }
+        let reopened = PhoneLibrary(directory: libraryURL, persistenceQueue: queue)
+        Task { @MainActor in gate.signal() }
+        let notes = try await reopened.loadedNotes()
+        var response = outcome.stream.makeAsyncIterator()
+        #expect(await response.next() == true, "a main-actor action released the held disk read")
+        #expect(notes.map(\.text) == ["The words from the previous launch."])
+    }
+
     @MainActor @Test("The same-document keyboard draft survives restart before delayed history can save")
     func delayedHistory() async throws {
         let queue = DispatchQueue(label: "test.delayed-library")
         let libraryURL = directory.appending(path: "library")
         let library = PhoneLibrary(directory: libraryURL, persistenceQueue: queue)
+        _ = try await library.loadedNotes()
         let gate = DispatchSemaphore(value: 0)
         queue.async { gate.wait() }
         defer { gate.signal() }
@@ -108,12 +130,13 @@ final class DictationDeliveryTests {
         #expect(try restarted.load() == .waiting(draft))
         #expect(draft.documentID == document)
         #expect(try restarted.take(id: draft.id) == "Friday is ready.")
-        #expect(library.notes.isEmpty)
+        #expect(library.notes?.isEmpty == true)
         #expect(FileManager.default.fileExists(atPath: audioURL.path))
         gate.signal()
         #expect(await delivery.saving.value)
         let reopened = PhoneLibrary(directory: libraryURL)
-        let note = try #require(reopened.notes.first)
+        let notes = try await reopened.loadedNotes()
+        let note = try #require(notes.first)
         let wave = try #require(reopened.audioURL(note))
         #expect(note.text == "Friday is ready.")
         #expect(Data(try Data(contentsOf: wave).dropFirst(44)) == samples)
@@ -130,19 +153,21 @@ final class DictationDeliveryTests {
             keyboardStore: nil, documentID: nil, removeSourceAfterSaving: true, thoughtRevision: revision)
         #expect(await delivery.saving.value)
         let reopened = PhoneLibrary(directory: libraryURL)
-        let url = try #require(reopened.audioURL(for: revision))
+        let local = await reopened.audioURL(for: revision)
+        let url = try #require(local)
         let playback = NotePlayback()
         playback.load(url)
         #expect(playback.duration > 0.9)
-        #expect(reopened.audioURL(for: .init(objectId: revision.objectId, revisionId: randomOpaqueId())) == nil)
+        #expect(await reopened.audioURL(for: .init(objectId: revision.objectId, revisionId: randomOpaqueId())) == nil)
         try FileManager.default.removeItem(at: url)
-        #expect(reopened.audioURL(for: revision) == nil)
+        #expect(await reopened.audioURL(for: revision) == nil)
     }
 
     @MainActor @Test("A failed history save preserves the source audio and the insertable draft")
     func failedHistory() async throws {
         let libraryURL = directory.appending(path: "library")
         let library = PhoneLibrary(directory: libraryURL)
+        _ = try await library.loadedNotes()
         try FileManager.default.removeItem(at: libraryURL)
         try Data("not a directory".utf8).write(to: libraryURL)
         let audioURL = directory.appending(path: "speech.pcm")

@@ -52,17 +52,17 @@ struct PhoneNoteQuery: EntityStringQuery {
     @MainActor
     func entities(for identifiers: [UUID]) async throws -> [PhoneNoteEntity] {
         let wanted = Set(identifiers)
-        return library.notes.filter { wanted.contains($0.id) }.map(PhoneNoteEntity.init)
+        return try await library.loadedNotes().filter { wanted.contains($0.id) }.map(PhoneNoteEntity.init)
     }
 
     @MainActor
     func entities(matching string: String) async throws -> [PhoneNoteEntity] {
-        PhoneNoteQuery.matching(string, in: library.notes).map(PhoneNoteEntity.init)
+        PhoneNoteQuery.matching(string, in: try await library.loadedNotes()).map(PhoneNoteEntity.init)
     }
 
     @MainActor
     func suggestedEntities() async throws -> [PhoneNoteEntity] {
-        library.notes.prefix(20).map(PhoneNoteEntity.init)
+        try await library.loadedNotes().prefix(20).map(PhoneNoteEntity.init)
     }
 
     /// Every word of `string` has to appear in the note's title or text.
@@ -130,18 +130,23 @@ final class PhoneNoteSpotlight {
     init(library: PhoneLibrary, record: URL) {
         self.library = library
         book = SearchIndexBook(file: record)
-        watch = library.$notes.sink { [weak self] notes in self?.reflect(notes) }
+        watch = library.$notes.compactMap { $0 }.sink { [weak self] notes in self?.reflect(notes) }
         unlock = NotificationCenter.default
             .publisher(for: UIApplication.protectedDataDidBecomeAvailableNotification)
             .sink { [weak self] _ in
                 guard let self else { return }
-                reflect(library.notes)
+                if let notes = library.notes {
+                    reflect(notes)
+                } else {
+                    Task { _ = try? await self.library.loadedNotes() }
+                }
             }
     }
 
     func setEnabled(_ enabled: Bool) {
         UserDefaults.standard.set(enabled, forKey: Self.enabledKey)
-        reflect(library.notes)
+        if !enabled { reflect([]) }
+        else if let notes = library.notes { reflect(notes) }
     }
 
     private func reflect(_ notes: [PhoneNote]) {

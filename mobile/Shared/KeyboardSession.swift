@@ -13,9 +13,11 @@ struct KeyboardSessionState: Codable, Equatable {
     /// The running dictation's latest words, as `heard(_:)` trims them.
     var heard: String?
 
+    static let heartbeatLifetime: TimeInterval = 6
+
     func isWarm(at now: Date) -> Bool {
         let age = now.timeIntervalSince(heartbeat)
-        return expiresAt > now && age >= -5 && age < 6 && phase != .off && phase != .failed
+        return expiresAt > now && age >= -5 && age < Self.heartbeatLifetime && phase != .off && phase != .failed
     }
 
     static let heardLimit = 160
