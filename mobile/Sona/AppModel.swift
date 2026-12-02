@@ -57,8 +57,17 @@ final class AppModel: NSObject, ObservableObject {
     private(set) var boardToday: WorkToday?
     private var keyboardProfile: DictationProfile?
     @Published private(set) var boardState: BoardState = .idle
-    /// How many thoughts this run has queued; the capture screen watches it change.
-    @Published private(set) var thoughtsKept = 0
+    @Published private(set) var latestThought: ThoughtRevision?
+    @Published private(set) var thoughtProgress: LocalizedStringKey?
+
+    private func updateThoughtProgress() {
+        guard let latestThought else { return }
+        if let card = boardSections.lazy.flatMap(\.tiles).first(where: { $0.id == latestThought.objectId }) {
+            thoughtProgress = card.card == nil ? "capture.vaultReceived" : "capture.filed"
+        } else if let item = queued.first(where: { $0.objectId == latestThought.objectId }) {
+            thoughtProgress = item.parked ? "capture.uploadRefused" : "capture.queued"
+        }
+    }
     @Published private(set) var pairingOffer: PairingOffer?
     @Published var pairingMessage: LocalizedStringKey?
     @Published var endpointDraft: String
@@ -795,6 +804,7 @@ final class AppModel: NSObject, ObservableObject {
             await queue.drain()
             queued = await queue.items()
             outbox = queued.isEmpty ? .saved : .waiting
+            updateThoughtProgress()
         } while drainAgain
         if let retryCutoff { scheduleUploadRetry(after: retryCutoff) }
     }
@@ -941,11 +951,12 @@ final class AppModel: NSObject, ObservableObject {
             stats.save()
         }
         let background = UIApplication.shared.beginBackgroundTask(withName: "Save dictation")
+        let revision = capture.isThought ? ThoughtRevision.fresh() : nil
         let delivery = library.deliverDictation(
             kind: capture.isThought ? .note : .dictation,
             text: capture.text, date: capture.startedAt, audio: capture.audio,
             keyboardStore: keyboardStore, documentID: keyboardRequest?.documentID,
-            removeSourceAfterSaving: !capture.isThought
+            removeSourceAfterSaving: !capture.isThought, thoughtRevision: revision
         )
         if let draft = delivery.draft { trackKeyboardDraft(draft) }
         if let draftError { library.error = draftError }
@@ -954,13 +965,19 @@ final class AppModel: NSObject, ObservableObject {
             defer {
                 if background != .invalid { UIApplication.shared.endBackgroundTask(background) }
             }
-            _ = await delivery.saving.value
+            let locallySaved = await delivery.saving.value
             if let draftError { library.error = draftError }
-            guard capture.isThought, let audio = capture.audio else { return }
+            guard let revision, let audio = capture.audio else { return }
+            latestThought = revision
+            thoughtProgress = locallySaved ? "capture.local" : nil
             let upload: CapturedAudio
             do { upload = try await Self.encodedForUpload(audio) }
-            catch { library.error = error.localizedDescription; return }
-            try? FileManager.default.removeItem(at: audio.url)
+            catch {
+                if locallySaved { try? FileManager.default.removeItem(at: audio.url) }
+                if latestThought == revision { thoughtProgress = "capture.queueFailed" }
+                library.error = error.localizedDescription
+                return
+            }
             let thought = QueuedThought(
                 origin: .voice, text: capture.text, link: nil,
                 attachments: [ThoughtAttachment(kind: .audio(durationMs: upload.durationMs),
@@ -968,9 +985,9 @@ final class AppModel: NSObject, ObservableObject {
                     audioCodec: upload.codec)]
             )
             AppModel.tap()
-            thoughtsKept += 1
-            await enqueue(thought: thought, capturedAtUtcMs: Int64(capture.startedAt.timeIntervalSince1970 * 1000),
-                          files: [upload.url])
+            let queued = await enqueue(thought: thought, capturedAtUtcMs: Int64(capture.startedAt.timeIntervalSince1970 * 1000),
+                                       files: [upload.url], revision: revision)
+            if locallySaved || queued { try? FileManager.default.removeItem(at: audio.url) }
         }
     }
 
@@ -997,9 +1014,11 @@ final class AppModel: NSObject, ObservableObject {
             }
         )
         AppModel.tap()
-        thoughtsKept += 1
+        let revision = ThoughtRevision.fresh()
+        latestThought = revision
+        thoughtProgress = "capture.local"
         let now = Int64(Date().timeIntervalSince1970 * 1000)
-        Task { await enqueue(thought: thought, capturedAtUtcMs: now, files: images.map(\.url)) }
+        Task { await enqueue(thought: thought, capturedAtUtcMs: now, files: images.map(\.url), revision: revision) }
         return true
     }
 
@@ -1041,11 +1060,18 @@ final class AppModel: NSObject, ObservableObject {
         return text
     }
 
-    private func enqueue(thought: QueuedThought, capturedAtUtcMs: Int64, files: [URL]) async {
-        _ = try? await queue.enqueue(
-            thought: thought, capturedAtUtcMs: capturedAtUtcMs, files: files
-        )
-        await drain()
+    @discardableResult
+    private func enqueue(thought: QueuedThought, capturedAtUtcMs: Int64, files: [URL], revision: ThoughtRevision) async -> Bool {
+        do {
+            _ = try await queue.enqueue(thought: thought, capturedAtUtcMs: capturedAtUtcMs, files: files, revision: revision)
+            if latestThought == revision { thoughtProgress = "capture.queued" }
+            await drain()
+            return true
+        } catch {
+            library.error = error.localizedDescription
+            if latestThought == revision { thoughtProgress = "capture.queueFailed" }
+            return false
+        }
     }
 
     // MARK: - Board
@@ -1100,6 +1126,7 @@ final class AppModel: NSObject, ObservableObject {
             boardSections = next?.sections() ?? []
             boardToday = next?.workToday
             board = next
+            updateThoughtProgress()
         }
         if let next, changed || keyboardProfile == nil || keyboardProfile != dictation.profile {
             adopt(next.dictationProfile ?? .empty)
@@ -1122,6 +1149,35 @@ final class AppModel: NSObject, ObservableObject {
             updateBoard(await reader.current())
         } catch {
             boardState = .offline
+        }
+    }
+
+    func thoughtRecording(_ tile: BoardTile) async throws -> (url: URL, temporary: Bool) {
+        guard let audio = tile.thought.audio, board?.heads[tile.id]?.revisionId == tile.head.revisionId else {
+            throw VaultReaderError.integrity
+        }
+        let revision = ThoughtRevision(objectId: tile.id, revisionId: tile.head.revisionId)
+        if tile.thought.device_id == deviceId, let url = library.audioURL(for: revision) { return (url, false) }
+        let pcm = audio.codec == RecordingAudioFormat.codec
+        guard (pcm || audio.codec == UploadAudioFormat.codec), audio.channels == 1,
+              audio.sample_rate_hz == RecordingAudioFormat.sampleRateHz else { throw CaptureError.unsupportedFormat }
+        let url = FileManager.default.temporaryDirectory.appending(path: UUID().uuidString).appendingPathExtension(pcm ? "wav" : "aac")
+        do {
+            let header = pcm ? try RecordingAudioFormat.waveHeader(byteLength: audio.byte_length) : Data()
+            try header.write(to: url, options: .completeFileProtection)
+            let handle = try FileHandle(forWritingTo: url)
+            defer { try? handle.close() }
+            try handle.seekToEnd()
+            try await reader.readAttachment(objectId: tile.id, head: tile.head, chunkStart: audio.chunk_start,
+                                            chunkCount: audio.chunk_count, byteLength: audio.byte_length, sha256: audio.sha256) {
+                try handle.write(contentsOf: $0)
+            }
+            try Task.checkCancellation()
+            guard board?.heads[tile.id]?.revisionId == revision.revisionId else { throw VaultReaderError.integrity }
+            return (url, true)
+        } catch {
+            try? FileManager.default.removeItem(at: url)
+            throw error
         }
     }
 

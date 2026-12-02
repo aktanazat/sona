@@ -189,15 +189,15 @@ actor UploadQueue {
     func enqueue(
         thought: QueuedThought,
         capturedAtUtcMs: Int64,
-        files: [URL]
+        files: [URL], revision: ThoughtRevision = .fresh()
     ) throws -> QueuedObject {
         precondition(files.count == thought.attachments.count)
-        let objectId = randomOpaqueId()
+        let objectId = revision.objectId
         for (file, attachment) in zip(files, thought.attachments) {
             try adopt(file, as: attachment.file, objectId: objectId)
         }
         let item = newItem(
-            objectId: objectId, capturedAtUtcMs: capturedAtUtcMs, payload: .thought(thought)
+            objectId: objectId, revisionId: revision.revisionId, capturedAtUtcMs: capturedAtUtcMs, payload: .thought(thought)
         )
         try save(item)
         return item
@@ -623,11 +623,11 @@ actor UploadQueue {
     // MARK: - Persistence
 
     private func newItem(
-        objectId: String, capturedAtUtcMs: Int64, payload: QueuedPayload
+        objectId: String, revisionId: String = randomOpaqueId(), capturedAtUtcMs: Int64, payload: QueuedPayload
     ) -> QueuedObject {
         QueuedObject(
             objectId: objectId,
-            revisionId: randomOpaqueId(),
+            revisionId: revisionId,
             uploadId: randomOpaqueId(),
             capturedAtUtcMs: capturedAtUtcMs,
             payload: payload,

@@ -427,3 +427,9 @@
 "widget.today.empty" = "Open Sona to load your Today.";
 "widget.today.decide %lld" = "%lld to decide";
 "widget.today.due %lld" = "%lld due";
+"capture.local" = "Saved on this iPhone";
+"capture.queued" = "Queued for upload";
+"capture.vaultReceived" = "In your vault · waiting to be filed";
+"capture.filed" = "Filed on your Board";
+"capture.queueFailed" = "Could not queue this thought for upload";
+"capture.uploadRefused" = "Upload stopped · check the outbox";

@@ -43,8 +43,9 @@ struct CaptureScreen: View {
                         Text("capture.notPaired")
                             .font(.footnote)
                             .foregroundStyle(Theme.textSecondary)
-                    } else if kept {
-                        Text("capture.kept")
+                    }
+                    if kept, let progress = model.thoughtProgress {
+                        Text(progress)
                             .font(.footnote)
                             .foregroundStyle(Theme.textSecondary)
                             .accessibilityIdentifier("capture-kept")
@@ -66,7 +67,7 @@ struct CaptureScreen: View {
             selection = []
             Task { await add(items) }
         }
-        .onChange(of: model.thoughtsKept) { _, _ in kept = true }
+        .onChange(of: model.latestThought) { _, _ in kept = true }
     }
 
     private var voice: some View {
