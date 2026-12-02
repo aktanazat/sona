@@ -666,11 +666,7 @@ private struct PhoneMemoryCatalogue {
         }
         bookmarks = index.bookmarks.enumerated().map { position, bookmark in
             let conversation = conversations[bookmark.meeting_id]
-            let nearest = conversation?.turns.min {
-                let first = Self.distance($0.segment.start_offset_ns, bookmark.start_offset_ns)
-                let second = Self.distance($1.segment.start_offset_ns, bookmark.start_offset_ns)
-                return first == second ? $0.segment.start_offset_ns < $1.segment.start_offset_ns : first < second
-            }
+            let nearest = conversation.flatMap { Self.nearest(in: $0.turns, to: bookmark.start_offset_ns) }
             return BookmarkEntry(id: position, bookmark: bookmark, conversation: conversation, turn: nearest)
         }.sorted {
             let firstDate = $0.conversation?.meeting.date ?? .distantPast
@@ -720,7 +716,22 @@ private struct PhoneMemoryCatalogue {
         }.prefix(6))
     }
 
-    private static func distance(_ first: UInt64, _ second: UInt64) -> UInt64 {
-        first >= second ? first - second : second - first
+    private static func nearest(in turns: [PhoneMeeting.Turn], to target: UInt64) -> PhoneMeeting.Turn? {
+        func first(atOrAfter offset: UInt64, before end: Int) -> Int {
+            var low = 0, high = end
+            while low < high {
+                let mid = low + (high - low) / 2
+                if turns[mid].segment.start_offset_ns < offset { low = mid + 1 } else { high = mid }
+            }
+            return low
+        }
+        guard !turns.isEmpty else { return nil }
+        let next = first(atOrAfter: target, before: turns.count)
+        guard next > 0 else { return turns[0] }
+        let earlier = turns[next - 1].segment.start_offset_ns
+        if next < turns.count, turns[next].segment.start_offset_ns - target < target - earlier {
+            return turns[next]
+        }
+        return turns[first(atOrAfter: earlier, before: next)]
     }
 }

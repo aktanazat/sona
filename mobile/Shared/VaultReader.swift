@@ -140,7 +140,8 @@ extension BoardIndex {
     /// the newest card within each of those groups counts.
     func sections() -> [BoardSection] {
         var newest: [String: CardManifest] = [:]
-        for (_, _, card) in cards {
+        for head in heads.values {
+            guard case let .card(card) = head.object else { continue }
             if let known = newest[card.thought_id] {
                 let knownRank = Self.filingRank(known)
                 let rank = Self.filingRank(card)
@@ -152,13 +153,13 @@ extension BoardIndex {
             newest[card.thought_id] = card
         }
         var grouped: [String: BoardSection] = [:]
-        for (id, head, thought) in thoughts {
+        for (id, head) in heads {
+            guard case let .thought(thought) = head.object else { continue }
             let card = newest[id]
             if card?.archived == true { continue }
             let key = card?.cluster.key ?? ""
-            var section = grouped[key] ?? BoardSection(id: key, cluster: card?.cluster, tiles: [])
-            section.tiles.append(BoardTile(id: id, head: head, thought: thought, card: card))
-            grouped[key] = section
+            grouped[key, default: BoardSection(id: key, cluster: card?.cluster, tiles: [])]
+                .tiles.append(BoardTile(id: id, head: head, thought: thought, card: card))
         }
         return grouped.values
             .map { (section: BoardSection) -> BoardSection in
@@ -263,8 +264,10 @@ actor VaultReader {
                     index.set(change, chunkCount: chunkCount, object: object)
                 }
             }
-            index.cursor = page.nextCursor
-            try store(index)
+            if self.index == nil || !page.changes.isEmpty || index.cursor != page.nextCursor {
+                index.cursor = page.nextCursor
+                try store(index)
+            }
             if !page.hasMore { return index }
         }
     }
@@ -499,8 +502,8 @@ actor VaultReader {
     }
 
     private func store(_ index: BoardIndex) throws {
-        self.index = index
         try JSONEncoder().encode(index).write(to: file, options: [.atomic, .completeFileProtectionUntilFirstUserAuthentication])
+        self.index = index
     }
 
     /// The sequence a snapshot `high_water` token names: `h.` + base64url of

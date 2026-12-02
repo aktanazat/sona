@@ -71,7 +71,7 @@ final class InputLevelMeter: ObservableObject {
 @MainActor
 final class PhoneRecorder: ObservableObject {
     @Published private(set) var isRecording = false
-    @Published private(set) var elapsed: TimeInterval = 0
+    private(set) var lastDuration: TimeInterval = 0
     /// Set when the system, not the operator, decided the outcome.
     @Published var notice: RecorderNotice?
     /// Moments bookmarked in the running recording, in milliseconds from its start.
@@ -81,7 +81,7 @@ final class PhoneRecorder: ObservableObject {
 
     private let engine = AVAudioEngine()
     private var resampler: PCMResampler?
-    private var startedAt: Date?
+    private(set) var startedAt: Date?
     private var capture: PhoneCaptureJournal?
     private(set) var capturesStartedThisRun: Set<UUID> = []
     private(set) var mostRecentCaptureID: UUID?
@@ -180,22 +180,16 @@ final class PhoneRecorder: ObservableObject {
         self.startedAt = startedAt
         mostRecentCaptureID = capture.id
         self.capture = capture
-        elapsed = 0
         bookmarks = []
         isRecording = true
         notice = nil
         self.activity = activity
         if requiringActivity, let activity { stopWhenClosed(activity) }
-        ticker = Task { [weak self] in
-            var renewedAt = startedAt
-            while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 200_000_000)
-                guard let self, let startedAt = self.startedAt else { return }
-                let now = Date()
-                self.elapsed = now.timeIntervalSince(startedAt)
-                if now.timeIntervalSince(renewedAt) >= Self.activityRenewal {
-                    renewedAt = now
-                    self.updateActivity()
+        if activity != nil {
+            ticker = Task { [weak self] in
+                while !Task.isCancelled {
+                    do { try await Task.sleep(for: .seconds(Self.activityRenewal)) } catch { return }
+                    self?.updateActivity()
                 }
             }
         }
@@ -251,6 +245,7 @@ final class PhoneRecorder: ObservableObject {
         engine.stop()
         ticker?.cancel()
         ticker = nil
+        lastDuration = max(0, Date().timeIntervalSince1970 - Double(capture.recordedAtUtcMs) / 1000)
         isRecording = false
         meter.reset()
         self.resampler = nil
