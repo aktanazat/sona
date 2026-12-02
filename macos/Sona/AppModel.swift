@@ -329,6 +329,7 @@ final class AppModel {
     /// A Home section to bring into view once Home shows, set from another tab.
     var homeAnchor: String?
     var settingsPlace: SettingsPlace = .essentials
+    var settingsPageFilter = ""
     /// The user's name from their profile, when they gave one.
     var myName: String? {
         let name = prep.preferences?.aboutMe.name.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -654,6 +655,7 @@ final class AppModel {
 
     /// The Settings window, in front, on one page.
     func showSettings(_ tab: SettingsPlace) {
+        settingsPageFilter = ""
         settingsPlace = tab
         presentSettings()
         NSApp.activate(ignoringOtherApps: true)

@@ -7,14 +7,9 @@ struct SettingsWindow: View {
 
     var body: some View {
         NavigationSplitView {
-            List(SettingsPlace.allCases, selection: Binding(
-                get: { model.settingsPlace },
-                set: { if let page = $0 { model.settingsPlace = page } })
-            ) { page in
-                Text(page.title).tag(page)
-            }
-            .navigationSplitViewColumnWidth(Theme.sidebarWidth)
-            .toolbar(removing: .sidebarToggle)
+            SettingsSidebar()
+                .navigationSplitViewColumnWidth(Theme.sidebarWidth)
+                .toolbar(removing: .sidebarToggle)
         } detail: {
             Group {
                 if model.ready, model.onboarding.step == .done {
@@ -35,6 +30,104 @@ struct SettingsWindow: View {
         .navigationTitle(model.settingsPlace.title)
         .onAppear { model.windowOpened() }
         .onDisappear { model.windowClosed() }
+    }
+}
+
+private struct SettingsSidebar: View {
+    @Environment(AppModel.self) private var model
+
+    private enum Category: String, CaseIterable {
+        case general = "General", speech = "Speech", workspace = "Workspace", data = "Data & access"
+    }
+
+    private static func entry(_ page: SettingsPlace) -> (category: Category, icon: String) {
+        switch page {
+        case .essentials: (.general, "slider.horizontal.3")
+        case .profile: (.general, "person.crop.circle")
+        case .appearance: (.general, "circle.lefthalf.filled")
+        case .shortcuts: (.general, "keyboard")
+        case .about: (.general, "info.circle")
+        case .dictation: (.speech, "waveform")
+        case .models: (.speech, "cpu")
+        case .modes: (.speech, "switch.2")
+        case .vocabulary: (.speech, "character.book.closed")
+        case .prompts: (.speech, "text.quote")
+        case .meetings: (.workspace, "video")
+        case .tasks: (.workspace, "checklist")
+        case .workflows: (.workspace, "arrow.triangle.branch")
+        case .quicklinks: (.workspace, "link")
+        case .documents: (.workspace, "doc.on.doc")
+        case .agents: (.data, "terminal")
+        case .sync: (.data, "arrow.triangle.2.circlepath")
+        case .connections: (.data, "point.3.connected.trianglepath.dotted")
+        case .privacy: (.data, "hand.raised")
+        case .importing: (.data, "waveform.badge.plus")
+        case .workImport: (.data, "square.and.arrow.down")
+        case .debug: (.data, "stethoscope")
+        }
+    }
+
+    private static let pages = Dictionary(grouping: SettingsPlace.allCases) { entry($0).category }
+
+    var body: some View {
+        @Bindable var model = model
+        let term = model.settingsPageFilter.trimmingCharacters(in: .whitespacesAndNewlines)
+        let pages = term.isEmpty ? Self.pages : Self.pages.mapValues {
+            $0.filter { $0.title.localizedStandardContains(term) }
+        }
+        VStack(alignment: .leading, spacing: 0) {
+            HStack(spacing: Space.xs) {
+                SearchField(prompt: "Find a page", text: $model.settingsPageFilter)
+                    .onSubmit {
+                        guard !term.isEmpty,
+                              let first = Category.allCases.lazy.compactMap({ pages[$0]?.first }).first else { return }
+                        model.settingsPlace = first
+                    }
+                if !model.settingsPageFilter.isEmpty {
+                    Button { model.settingsPageFilter = "" } label: { Image(systemName: "xmark.circle") }
+                        .buttonStyle(.icon)
+                        .accessibilityLabel("Clear page filter")
+                }
+            }
+            .padding(.horizontal, Space.m)
+            .frame(height: Theme.headerHeight)
+            if pages.values.allSatisfy(\.isEmpty) {
+                Text("No matching pages").metaText()
+                    .padding(Space.l)
+                Spacer()
+            } else {
+                ScrollViewReader { scroll in
+                    List(selection: Binding<SettingsPlace?>(
+                        get: { model.settingsPlace },
+                        set: { if let page = $0 { model.settingsPlace = page } })
+                    ) {
+                        ForEach(Category.allCases, id: \.self) { category in
+                            if let matches = pages[category], !matches.isEmpty {
+                                Section(category.rawValue) {
+                                    ForEach(matches) { page in
+                                        Label(page.title, systemImage: Self.entry(page).icon)
+                                            .font(TypeScale.list)
+                                            .labelStyle(.titleAndIcon)
+                                            .tag(page)
+                                            .id(page)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    .listStyle(.sidebar)
+                    .scrollContentBackground(.hidden)
+                    .onAppear { scroll.scrollTo(model.settingsPlace) }
+                    .onChange(of: model.settingsPlace) { _, page in scroll.scrollTo(page) }
+                    .onChange(of: term) { _, term in
+                        if term.isEmpty { scroll.scrollTo(model.settingsPlace) }
+                    }
+                }
+            }
+        }
+        .frame(width: Theme.sidebarWidth)
+        .sidebarSurface(model.about.material)
+        .keepsWindowToolbar()
     }
 }
 
