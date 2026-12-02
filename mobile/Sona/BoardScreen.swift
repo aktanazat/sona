@@ -35,10 +35,10 @@ struct BoardScreen: View {
     /// many columns as fit.
     @ViewBuilder
     private var board: some View {
-        let sections = model.board?.sections() ?? []
+        let sections = model.boardSections
         if sizeClass == .regular {
             ScrollView {
-                if model.board?.workToday != nil {
+                if model.boardToday != nil {
                     TodayEntry(model: model)
                         .padding(16)
                         .background(Theme.surface, in: RoundedRectangle(cornerRadius: Theme.cardRadius, style: .continuous))
@@ -69,7 +69,7 @@ struct BoardScreen: View {
             .contentMargins(Theme.pageInset, for: .scrollContent)
         } else {
             List {
-                if model.board?.workToday != nil {
+                if model.boardToday != nil {
                     Section {
                         TodayEntry(model: model)
                             .listRowBackground(Theme.surface)

@@ -146,15 +146,27 @@ struct RecordingScreen: View {
         }
     }
 
-    private var elapsed: some View {
-        Text(elapsedText)
+    @ViewBuilder private var elapsed: some View {
+        if let start = recorder.startedAt {
+            TimelineView(.periodic(from: start, by: 1)) { context in
+                clockText(context.date.timeIntervalSince(start))
+            }
+        } else {
+            clockText(recorder.lastDuration)
+        }
+    }
+
+    private func clockText(_ duration: TimeInterval) -> some View {
+        let total = Int(max(0, duration))
+        let value = String(format: "%02d:%02d", total / 60, total % 60)
+        return Text(value)
             .font(.system(size: timerSize, weight: .regular))
             .monospacedDigit()
             .foregroundStyle(Theme.textPrimary)
             .lineLimit(1)
             .minimumScaleFactor(0.65)
             .accessibilityLabel(Text("a11y.elapsed"))
-            .accessibilityValue(elapsedText)
+            .accessibilityValue(value)
     }
 
     private var control: some View {
@@ -212,11 +224,6 @@ struct RecordingScreen: View {
         .accessibilityLabel(Text("a11y.pair"))
         .accessibilityValue(Text(model.isPaired ? "pairing.line.paired" : "pairing.line.notPaired"))
         .accessibilityIdentifier("pairing-line")
-    }
-
-    private var elapsedText: String {
-        let total = Int(recorder.elapsed)
-        return String(format: "%02d:%02d", total / 60, total % 60)
     }
 
     /// One line, and it never claims more than is true: a refused recording is not

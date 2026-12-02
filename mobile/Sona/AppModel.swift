@@ -53,6 +53,9 @@ final class AppModel: NSObject, ObservableObject {
     @Published private(set) var queued: [QueuedObject] = []
     @Published private(set) var outbox: OutboxState = .empty
     @Published private(set) var board: BoardIndex?
+    private(set) var boardSections: [BoardSection] = []
+    private(set) var boardToday: WorkToday?
+    private var keyboardProfile: DictationProfile?
     @Published private(set) var boardState: BoardState = .idle
     /// How many thoughts this run has queued; the capture screen watches it change.
     @Published private(set) var thoughtsKept = 0
@@ -1051,12 +1054,10 @@ final class AppModel: NSObject, ObservableObject {
     /// through a failed sync; only the status line says the vault was out of reach.
     func refreshBoard() async {
         guard isPaired, boardState != .syncing else { return }
-        if let current = await reader.current() { adopt(current.dictationProfile ?? .empty) }
         boardState = .syncing
-        if board == nil { board = await reader.current() }
         do {
-            board = try await reader.sync()
-            adopt(board?.dictationProfile ?? .empty)
+            if board == nil { updateBoard(await reader.current()) }
+            updateBoard(try await reader.sync())
             boardState = .idle
             await settleToday()
         } catch {
@@ -1067,7 +1068,7 @@ final class AppModel: NSObject, ObservableObject {
     /// Reads what the Mac's newest Today says about the decisions on their way, and hands
     /// the widgets a fresh copy when it changed.
     func settleToday() async {
-        let snapshot = board?.workToday
+        let snapshot = boardToday
         await today.reconcile(snapshot)
         let glance = snapshot.map(WorkTodayGlance.init)
         guard glance != WorkTodayGlance.load() else { return }
@@ -1093,18 +1094,32 @@ final class AppModel: NSObject, ObservableObject {
         }
     }
 
+    private func updateBoard(_ next: BoardIndex?) {
+        let changed = board != next
+        if changed {
+            boardSections = next?.sections() ?? []
+            boardToday = next?.workToday
+            board = next
+        }
+        if let next, changed || keyboardProfile == nil || keyboardProfile != dictation.profile {
+            adopt(next.dictationProfile ?? .empty)
+        }
+    }
+
     /// The keyboard keeps the vocabulary's written forms as typed, so they reach the app
     /// group whenever the profile arrives from the Mac.
     private func adopt(_ profile: DictationProfile) {
-        dictation.profile = profile
-        try? KeyboardVocabularyStore.shared().save(profile)
+        if dictation.profile != profile { dictation.profile = profile }
+        if keyboardProfile != profile, (try? KeyboardVocabularyStore.shared().save(profile)) != nil {
+            keyboardProfile = profile
+        }
     }
 
     /// Remove a thought and every card written about it, from the vault and the board.
     func deleteThought(id: String) async {
         do {
             try await reader.deleteThought(id)
-            board = await reader.current()
+            updateBoard(await reader.current())
         } catch {
             boardState = .offline
         }
@@ -1179,7 +1194,7 @@ extension AppModel: TodayTransport {
 
     func deleteObject(_ objectId: String) async throws {
         try await reader.deleteAgentObject(objectId)
-        board = await reader.current()
+        updateBoard(await reader.current())
     }
 }
 
@@ -1203,18 +1218,18 @@ extension AppModel: AgentTransport {
 
     func replies() async throws -> [String: AgentReplyManifest] {
         let index = try await reader.sync()
-        board = index
+        updateBoard(index)
         return index.agentReplies
     }
 
     func deleteAsk(_ askObjectId: String) async throws {
         try await reader.deleteAgentObject(askObjectId)
-        board = await reader.current()
+        updateBoard(await reader.current())
     }
 
     func deleteReply(_ askObjectId: String) async throws {
         try await reader.deleteAgentObject(AgentAskObject.replyObjectId(askObjectId: askObjectId))
-        board = await reader.current()
+        updateBoard(await reader.current())
     }
 
     /// An answer, a failure or an overdue question becomes a notification while Sona is
