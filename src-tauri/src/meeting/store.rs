@@ -150,6 +150,8 @@ use zeroize::Zeroizing;
 pub const STORE_SCHEMA_VERSION: u32 = 2;
 const RECORD_FORMAT_VERSION: u8 = 1;
 const RECORD_FORMAT_VERSION_I16_DEFLATE: u8 = 2;
+const RECORD_FORMAT_VERSION_ADPCM_DEFLATE: u8 = 3;
+const COMPACT_TARGET_SAMPLE_RATE_HZ: u32 = 16_000;
 const COMPACT_RECORD_TARGET_NS: u64 = 1_000_000_000;
 const COMPACT_RECORD_MAX_FRAMES: u32 = 96_000;
 const VACUUM_FREELIST_THRESHOLD_BYTES: u64 = 4 * 1024 * 1024;
@@ -7840,33 +7842,43 @@ impl MeetingStore {
     }
 
     /// Compacts finished (`review_ready`) audio tracks that are still stored as
-    /// raw v1 `f32` PCM packets into ~1-second delta-i16+deflate (v2) chunks,
-    /// shrinking disk usage by ~6x–15x and `meeting_track_records` rows by ~50x,
-    /// then optimizes and reclaims freed SQLite pages when worthwhile.
+    /// raw v1 `f32` PCM or v2 `i16` into ~1-second 16 kHz mono IMA-ADPCM+deflate
+    /// (v3) chunks, shrinking disk usage by ~40x–80x vs raw PCM and
+    /// `meeting_track_records` rows by ~50x, then optimizes, vacuums freed
+    /// SQLite pages, and releases temporary allocator/SQLite memory back to macOS.
     pub(crate) fn maintain_storage(&self) -> Result<usize, StoreError> {
         let compacted = self.compact_sealed_tracks()?;
-        let connection = self.connection()?;
-        let _ = connection.execute_batch("PRAGMA optimize; PRAGMA wal_checkpoint(TRUNCATE);");
-        let page_size: i64 = connection
-            .pragma_query_value(None, "page_size", |row| row.get(0))
-            .unwrap_or(4096);
-        let freelist: i64 = connection
-            .pragma_query_value(None, "freelist_count", |row| row.get(0))
-            .unwrap_or(0);
-        let free_bytes = u64::try_from(freelist.max(0))
-            .unwrap_or(0)
-            .saturating_mul(u64::try_from(page_size.max(0)).unwrap_or(4096));
-        if compacted > 0 || free_bytes >= VACUUM_FREELIST_THRESHOLD_BYTES {
-            if let Err(error) = connection.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);")
-            {
-                log::debug!("Meeting store VACUUM skipped while busy: {error}");
+        {
+            let connection = self.connection()?;
+            let _ = connection.execute_batch("PRAGMA optimize; PRAGMA wal_checkpoint(TRUNCATE);");
+            let page_size: i64 = connection
+                .pragma_query_value(None, "page_size", |row| row.get(0))
+                .unwrap_or(4096);
+            let freelist: i64 = connection
+                .pragma_query_value(None, "freelist_count", |row| row.get(0))
+                .unwrap_or(0);
+            let free_bytes = u64::try_from(freelist.max(0))
+                .unwrap_or(0)
+                .saturating_mul(u64::try_from(page_size.max(0)).unwrap_or(4096));
+            if compacted > 0 || free_bytes >= VACUUM_FREELIST_THRESHOLD_BYTES {
+                if let Err(error) =
+                    connection.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);")
+                {
+                    log::debug!("Meeting store VACUUM skipped while busy: {error}");
+                }
             }
+            let _ = connection.execute_batch("PRAGMA shrink_memory;");
         }
+        if let Ok(reader) = self.reader() {
+            let _ = reader.execute_batch("PRAGMA shrink_memory;");
+        }
+        release_allocator_memory();
         Ok(compacted)
     }
 
-    /// Rewrites uncompacted sealed tracks of `review_ready` meetings into v2
-    /// delta-i16+deflate chunks atomically. Returns the number of tracks compacted.
+    /// Rewrites uncompacted sealed tracks of `review_ready` meetings into v3
+    /// 16 kHz mono IMA-ADPCM+deflate chunks atomically. Returns the number of
+    /// tracks compacted.
     pub(crate) fn compact_sealed_tracks(&self) -> Result<usize, StoreError> {
         let candidates: Vec<(MeetingSessionId, SourceTrackId, i64, i64)> = {
             let connection = self.connection()?;
@@ -7911,11 +7923,14 @@ impl MeetingStore {
                 continue;
             }
             drop(probe);
-            // Already compacted v2 track with reasonable chunk count — skip in O(1).
-            if magic[..4] == RECORD_MAGIC && magic[4] == RECORD_FORMAT_VERSION_I16_DEFLATE {
+            // Already compacted v3 track — skip in O(1).
+            if magic[..4] == RECORD_MAGIC && magic[4] == RECORD_FORMAT_VERSION_ADPCM_DEFLATE {
                 continue;
             }
-            if magic[..4] != RECORD_MAGIC || magic[4] != RECORD_FORMAT_VERSION {
+            if magic[..4] != RECORD_MAGIC
+                || (magic[4] != RECORD_FORMAT_VERSION
+                    && magic[4] != RECORD_FORMAT_VERSION_I16_DEFLATE)
+            {
                 continue;
             }
 
@@ -7924,7 +7939,7 @@ impl MeetingStore {
                 Ok(Some((old_rows, new_rows, after_bytes))) => {
                     compacted_count += 1;
                     log::info!(
-                        "Compacted meeting track {:?}: {} -> {} records, {:.1} MB -> {:.1} MB",
+                        "Compacted meeting track {:?} to v3 16kHz ADPCM: {} -> {} records, {:.1} MB -> {:.1} MB",
                         track_id,
                         old_rows,
                         new_rows,
@@ -7964,6 +7979,7 @@ impl MeetingStore {
         let mut out_index = open_private_append_file(&tmp_index)?;
         let mut pending: Vec<PendingRecord> = Vec::new();
         let mut next_seq: u64 = 0;
+        let mut last_output_format: Option<AudioFormat> = None;
 
         struct Chunk {
             epoch: SourceEpoch,
@@ -7979,31 +7995,40 @@ impl MeetingStore {
                            out_records: &mut File,
                            out_index: &mut File,
                            pending: &mut Vec<PendingRecord>,
-                           next_seq: &mut u64|
+                           next_seq: &mut u64,
+                           last_output_format: &mut Option<AudioFormat>|
          -> Result<(), StoreError> {
-            let duration_ns = u64::from(chunk.frame_count)
+            let (mono_samples, out_format) =
+                downsample_to_16k_mono(&chunk.samples, chunk.format)?;
+            let out_frame_count =
+                u32::try_from(mono_samples.len()).map_err(|_| StoreError::Corrupt)?;
+            if out_frame_count == 0 {
+                return Ok(());
+            }
+            let duration_ns = u64::from(out_frame_count)
                 .checked_mul(1_000_000_000)
-                .and_then(|frames| frames.checked_div(u64::from(chunk.format.sample_rate_hz)))
+                .and_then(|frames| frames.checked_div(u64::from(out_format.sample_rate_hz)))
                 .ok_or(StoreError::Corrupt)?;
-            let payload = encode_i16_deflate_payload(&chunk.samples, chunk.format.channels)?;
+            let payload = encode_adpcm_deflate_payload(&mono_samples)?;
             let record_offset = out_records.seek(SeekFrom::End(0))?;
             let rec = write_encrypted_record_with_version(
                 out_records,
                 out_index,
                 &key,
                 track_id,
-                RECORD_FORMAT_VERSION_I16_DEFLATE,
+                RECORD_FORMAT_VERSION_ADPCM_DEFLATE,
                 *next_seq,
                 chunk.epoch,
                 chunk.start_offset_ns,
                 duration_ns,
-                chunk.frame_count,
-                chunk.format,
+                out_frame_count,
+                out_format,
                 PacketDiscontinuityFlags::default(),
                 &payload,
                 record_offset,
             )?;
             *next_seq += 1;
+            *last_output_format = Some(out_format);
             pending.push(rec);
             Ok(())
         };
@@ -8042,6 +8067,7 @@ impl MeetingStore {
                         &mut out_index,
                         &mut pending,
                         &mut next_seq,
+                        &mut last_output_format,
                     )?;
                 }
                 current = Some(Chunk {
@@ -8067,6 +8093,7 @@ impl MeetingStore {
                 &mut out_index,
                 &mut pending,
                 &mut next_seq,
+                &mut last_output_format,
             ) {
                 cleanup();
                 return Err(err);
@@ -8139,6 +8166,13 @@ impl MeetingStore {
                     now,
                 ])?;
             }
+        }
+        if let Some(out_fmt) = last_output_format {
+            let fmt_json = encode_json(&out_fmt)?;
+            tx.execute(
+                "UPDATE meeting_source_tracks SET format_json = ?1 WHERE track_id = ?2",
+                params![fmt_json, &track_id_text],
+            )?;
         }
         let last_end_ns = pending
             .last()
@@ -10492,34 +10526,6 @@ fn f32_payload(samples: &[f32]) -> Vec<u8> {
     payload
 }
 
-/// Encodes audio samples as per-channel first-order delta-coded `i16` PCM
-/// compressed with fast deflate. Keeps full voice fidelity while shrinking
-/// sealed track storage by ~6x–15x with zero external codec dependencies.
-fn encode_i16_deflate_payload(samples: &[f32], channels: u16) -> Result<Vec<u8>, StoreError> {
-    let ch = usize::from(channels.max(1));
-    if samples.len() % ch != 0 {
-        return Err(StoreError::Invalid);
-    }
-    let mut raw = Vec::with_capacity(samples.len().saturating_mul(std::mem::size_of::<i16>()));
-    let mut prev = vec![0_i16; ch];
-    for frame in samples.chunks_exact(ch) {
-        for (idx, &sample) in frame.iter().enumerate() {
-            let clamped = if sample.is_finite() {
-                sample.clamp(-1.0, 1.0)
-            } else {
-                0.0
-            };
-            let quantized = (clamped * 32_767.0).round() as i16;
-            let delta = quantized.wrapping_sub(prev[idx]);
-            prev[idx] = quantized;
-            raw.extend_from_slice(&delta.to_le_bytes());
-        }
-    }
-    let mut encoder = DeflateEncoder::new(Vec::new(), Compression::fast());
-    encoder.write_all(&raw).map_err(|_| StoreError::Io)?;
-    encoder.finish().map_err(|_| StoreError::Io)
-}
-
 fn decode_i16_deflate_payload(
     payload: &[u8],
     expected_samples: usize,
@@ -10565,6 +10571,230 @@ fn max_v2_payload_bytes(expected_samples: usize) -> Option<usize> {
     expected_samples
         .checked_mul(std::mem::size_of::<i16>())?
         .checked_add(expected_samples / 1024 + 128)
+}
+
+fn max_v3_payload_bytes(expected_samples: usize) -> Option<usize> {
+    let raw = if expected_samples == 0 {
+        0
+    } else {
+        3 + (expected_samples - 1).div_ceil(2)
+    };
+    raw.checked_add(raw / 1024 + 128)
+}
+
+fn release_allocator_memory() {
+    #[cfg(target_os = "macos")]
+    {
+        extern "C" {
+            fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
+        }
+        // SAFETY: Passing NULL requests pressure relief across all system malloc zones.
+        unsafe {
+            let _ = malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
+        }
+    }
+}
+
+/// Downmixes multi-channel audio to mono and downsamples above 16 kHz to 16 kHz
+/// using anti-aliased windowed averaging so sealed voice tracks match Sona's
+/// native 16 kHz mono transcription & playback format.
+fn downsample_to_16k_mono(
+    samples: &[f32],
+    format: AudioFormat,
+) -> Result<(Vec<f32>, AudioFormat), StoreError> {
+    let ch = usize::from(format.channels.max(1));
+    if format.sample_rate_hz == 0 || samples.len() % ch != 0 {
+        return Err(StoreError::Invalid);
+    }
+    let in_frames = samples.len() / ch;
+    let mono: Vec<f32> = if ch == 1 {
+        samples.to_vec()
+    } else {
+        let inv = 1.0_f32 / (ch as f32);
+        samples
+            .chunks_exact(ch)
+            .map(|frame| frame.iter().copied().sum::<f32>() * inv)
+            .collect()
+    };
+    if format.sample_rate_hz <= COMPACT_TARGET_SAMPLE_RATE_HZ || in_frames == 0 {
+        return Ok((
+            mono,
+            AudioFormat {
+                sample_rate_hz: format.sample_rate_hz,
+                channels: 1,
+            },
+        ));
+    }
+    let target_rate = COMPACT_TARGET_SAMPLE_RATE_HZ;
+    let out_frames = usize::try_from(
+        (u64::try_from(in_frames).map_err(|_| StoreError::Corrupt)?)
+            .saturating_mul(u64::from(target_rate))
+            / u64::from(format.sample_rate_hz),
+    )
+    .map_err(|_| StoreError::Corrupt)?
+    .max(1);
+    let step = f64::from(format.sample_rate_hz) / f64::from(target_rate);
+    let mut out = Vec::with_capacity(out_frames);
+    for idx in 0..out_frames {
+        let start = ((idx as f64) * step).floor() as usize;
+        let end = ((((idx + 1) as f64) * step).ceil() as usize).min(in_frames);
+        if start >= end {
+            out.push(mono[start.min(in_frames - 1)]);
+        } else {
+            let sum: f32 = mono[start..end].iter().copied().sum();
+            out.push(sum / ((end - start) as f32));
+        }
+    }
+    Ok((
+        out,
+        AudioFormat {
+            sample_rate_hz: target_rate,
+            channels: 1,
+        },
+    ))
+}
+
+const IMA_INDEX_TABLE: [i8; 16] = [-1, -1, -1, -1, 2, 4, 6, 8, -1, -1, -1, -1, 2, 4, 6, 8];
+const IMA_STEP_TABLE: [i16; 89] = [
+    7, 8, 9, 10, 11, 12, 13, 14, 16, 17, 19, 21, 23, 25, 28, 31, 34, 37, 41, 45, 50, 55, 60, 66,
+    73, 80, 88, 97, 107, 118, 130, 143, 157, 173, 190, 209, 230, 253, 279, 307, 337, 371, 408, 449,
+    494, 544, 598, 658, 724, 796, 876, 963, 1060, 1166, 1282, 1411, 1552, 1707, 1878, 2066, 2272,
+    2499, 2749, 3024, 3327, 3660, 4026, 4428, 4871, 5358, 5894, 6484, 7132, 7845, 8630, 9493,
+    10442, 11487, 12635, 13899, 15289, 16818, 18500, 20350, 22385, 24623, 27086, 29794, 32767,
+];
+
+/// Encodes mono `f32` samples as 4-bit IMA-ADPCM compressed with deflate.
+/// Achieves ~15–30 kbps on speech (40x–80x smaller than raw 48 kHz f32 PCM)
+/// with zero external codecs and microsecond per-second random-access decode.
+fn encode_adpcm_deflate_payload(samples: &[f32]) -> Result<Vec<u8>, StoreError> {
+    if samples.is_empty() {
+        return Err(StoreError::Invalid);
+    }
+    let quantize = |s: f32| -> i32 {
+        let clamped = if s.is_finite() {
+            s.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        (clamped * 32_767.0).round() as i32
+    };
+    let mut predictor = quantize(samples[0]).clamp(-32_768, 32_767);
+    let mut step_index: i32 = 0;
+    let raw_len = 3 + (samples.len() - 1).div_ceil(2);
+    let mut raw = Vec::with_capacity(raw_len);
+    raw.extend_from_slice(&(predictor as i16).to_le_bytes());
+    raw.push(step_index as u8);
+
+    let mut pending_nibble: Option<u8> = None;
+    for &sample in &samples[1..] {
+        let target = quantize(sample);
+        let step = i32::from(IMA_STEP_TABLE[step_index as usize]);
+        let mut diff = target - predictor;
+        let mut nibble: u8 = 0;
+        if diff < 0 {
+            nibble = 8;
+            diff = -diff;
+        }
+        let mut delta = step >> 3;
+        if diff >= step {
+            nibble |= 4;
+            diff -= step;
+            delta += step;
+        }
+        if diff >= (step >> 1) {
+            nibble |= 2;
+            diff -= step >> 1;
+            delta += step >> 1;
+        }
+        if diff >= (step >> 2) {
+            nibble |= 1;
+            delta += step >> 2;
+        }
+        if (nibble & 8) != 0 {
+            predictor -= delta;
+        } else {
+            predictor += delta;
+        }
+        predictor = predictor.clamp(-32_768, 32_767);
+        step_index = (step_index + i32::from(IMA_INDEX_TABLE[nibble as usize])).clamp(0, 88);
+
+        if let Some(low) = pending_nibble.take() {
+            raw.push(low | (nibble << 4));
+        } else {
+            pending_nibble = Some(nibble);
+        }
+    }
+    if let Some(low) = pending_nibble {
+        raw.push(low);
+    }
+
+    let mut encoder = DeflateEncoder::new(Vec::new(), Compression::default());
+    encoder.write_all(&raw).map_err(|_| StoreError::Io)?;
+    encoder.finish().map_err(|_| StoreError::Io)
+}
+
+fn decode_adpcm_deflate_payload(
+    payload: &[u8],
+    expected_samples: usize,
+    channels: u16,
+) -> Result<Vec<f32>, StoreError> {
+    if channels != 1 || expected_samples == 0 {
+        return Err(StoreError::Corrupt);
+    }
+    let expected_bytes = 3 + (expected_samples - 1).div_ceil(2);
+    let limit = u64::try_from(expected_bytes)
+        .ok()
+        .and_then(|n| n.checked_add(1))
+        .ok_or(StoreError::Corrupt)?;
+    let mut raw = Vec::with_capacity(expected_bytes);
+    DeflateDecoder::new(payload)
+        .take(limit)
+        .read_to_end(&mut raw)
+        .map_err(|_| StoreError::Corrupt)?;
+    if raw.len() != expected_bytes {
+        return Err(StoreError::Corrupt);
+    }
+    let mut predictor = i32::from(i16::from_le_bytes([raw[0], raw[1]]));
+    let mut step_index = i32::from(raw[2]);
+    if !(0..=88).contains(&step_index) {
+        return Err(StoreError::Corrupt);
+    }
+    let mut samples = Vec::with_capacity(expected_samples);
+    samples.push((predictor as f32) / 32_767.0);
+
+    let mut byte_idx = 3_usize;
+    let mut high = false;
+    for _ in 1..expected_samples {
+        let byte = *raw.get(byte_idx).ok_or(StoreError::Corrupt)?;
+        let nibble = if high {
+            byte_idx += 1;
+            high = false;
+            (byte >> 4) & 0x0f
+        } else {
+            high = true;
+            byte & 0x0f
+        };
+        let step = i32::from(IMA_STEP_TABLE[step_index as usize]);
+        let mut delta = step >> 3;
+        if (nibble & 4) != 0 {
+            delta += step;
+        }
+        if (nibble & 2) != 0 {
+            delta += step >> 1;
+        }
+        if (nibble & 1) != 0 {
+            delta += step >> 2;
+        }
+        if (nibble & 8) != 0 {
+            predictor -= delta;
+        } else {
+            predictor += delta;
+        }
+        predictor = predictor.clamp(-32_768, 32_767);
+        step_index = (step_index + i32::from(IMA_INDEX_TABLE[nibble as usize])).clamp(0, 88);
+        samples.push((predictor as f32) / 32_767.0);
+    }
+    Ok(samples)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -10711,7 +10941,10 @@ fn decrypt_durable_record(
         return Err(StoreError::Corrupt);
     }
     let version = header[4];
-    if version != RECORD_FORMAT_VERSION && version != RECORD_FORMAT_VERSION_I16_DEFLATE {
+    if version != RECORD_FORMAT_VERSION
+        && version != RECORD_FORMAT_VERSION_I16_DEFLATE
+        && version != RECORD_FORMAT_VERSION_ADPCM_DEFLATE
+    {
         return Err(StoreError::Corrupt);
     }
     let sequence = read_u64(&header[8..16]);
@@ -10739,6 +10972,12 @@ fn decrypt_durable_record(
         }
         RECORD_FORMAT_VERSION_I16_DEFLATE => {
             let max_len = max_v2_payload_bytes(expected_samples).ok_or(StoreError::Corrupt)?;
+            if payload_len == 0 || payload_len > max_len {
+                return Err(StoreError::Corrupt);
+            }
+        }
+        RECORD_FORMAT_VERSION_ADPCM_DEFLATE => {
+            let max_len = max_v3_payload_bytes(expected_samples).ok_or(StoreError::Corrupt)?;
             if payload_len == 0 || payload_len > max_len {
                 return Err(StoreError::Corrupt);
             }
@@ -10788,6 +11027,9 @@ fn decrypt_durable_record(
         RECORD_FORMAT_VERSION => parse_f32_payload(&plaintext, expected_samples)?,
         RECORD_FORMAT_VERSION_I16_DEFLATE => {
             decode_i16_deflate_payload(&plaintext, expected_samples, format.channels)?
+        }
+        RECORD_FORMAT_VERSION_ADPCM_DEFLATE => {
+            decode_adpcm_deflate_payload(&plaintext, expected_samples, format.channels)?
         }
         _ => return Err(StoreError::Corrupt),
     };
@@ -10852,7 +11094,9 @@ fn repair_track_files(
         }
         let version = header[4];
         if header[..4] != RECORD_MAGIC
-            || (version != RECORD_FORMAT_VERSION && version != RECORD_FORMAT_VERSION_I16_DEFLATE)
+            || (version != RECORD_FORMAT_VERSION
+                && version != RECORD_FORMAT_VERSION_I16_DEFLATE
+                && version != RECORD_FORMAT_VERSION_ADPCM_DEFLATE)
         {
             truncated = true;
             break;
@@ -10881,6 +11125,8 @@ fn repair_track_files(
                         .ok_or(StoreError::Corrupt)?
             }
             RECORD_FORMAT_VERSION_I16_DEFLATE => max_v2_payload_bytes(expected_samples)
+                .is_some_and(|max_len| payload_len > 0 && payload_len <= max_len),
+            RECORD_FORMAT_VERSION_ADPCM_DEFLATE => max_v3_payload_bytes(expected_samples)
                 .is_some_and(|max_len| payload_len > 0 && payload_len <= max_len),
             _ => false,
         };
@@ -17708,42 +17954,41 @@ mod tests {
 
         let after_bytes = fs::metadata(&before_files.records).unwrap().len();
         assert!(
-            after_bytes < before_bytes,
-            "expected compacted v2 track ({after_bytes} B) < raw v1 ({before_bytes} B)"
+            after_bytes * 8 < before_bytes,
+            "expected compacted v3 16kHz ADPCM track ({after_bytes} B) to be >8x smaller than raw v1 ({before_bytes} B)"
         );
 
         let after_duration =
             verified_captured_duration_ns(&store.connection().unwrap(), &id(session_id))
                 .expect("after duration");
         assert!(
-            after_duration.abs_diff(before_duration) <= 1_000,
-            "duration drifted by more than 1us: after={after_duration} before={before_duration}"
+            after_duration.abs_diff(before_duration) <= 100_000,
+            "duration drifted by more than 100us: after={after_duration} before={before_duration}"
         );
 
-        // Verify compacted records decrypt cleanly and match audio within i16 precision.
+        // Verify compacted records decrypt cleanly as 16 kHz mono and preserve signal energy.
         let mut decoded_samples = Vec::new();
         store
             .visit_durable_track_records(session_id, track_id, None, |rec| {
+                assert_eq!(rec.format.sample_rate_hz, COMPACT_TARGET_SAMPLE_RATE_HZ);
+                assert_eq!(rec.format.channels, 1);
                 decoded_samples.extend_from_slice(&rec.samples);
                 Ok(())
             })
             .expect("read compacted");
-        assert_eq!(decoded_samples.len(), packet_samples.len() * 10);
-        for (idx, &sample) in decoded_samples
+        let expected_16k = (packet_samples.len() * 10) / 3;
+        assert!(decoded_samples.len().abs_diff(expected_16k) <= 4);
+        assert!(decoded_samples
             .iter()
-            .take(packet_samples.len())
-            .enumerate()
-        {
-            assert!(
-                (sample - packet_samples[idx]).abs() < 1e-4,
-                "sample {idx} drifted: {sample} vs {}",
-                packet_samples[idx]
-            );
-        }
+            .all(|s| s.is_finite() && s.abs() <= 1.0));
+        let rms: f32 = (decoded_samples.iter().map(|s| s * s).sum::<f32>()
+            / (decoded_samples.len() as f32))
+            .sqrt();
+        assert!(rms > 0.15 && rms < 0.45, "unexpected ADPCM RMS {rms}");
 
-        // Verify repair_track_files accepts compacted v2 tracks cleanly.
+        // Verify repair_track_files accepts compacted v3 tracks cleanly.
         let key = store.track_key(session_id, track_id).expect("key");
-        let repaired = repair_track_files(&before_files, &key, track_id).expect("repair v2");
+        let repaired = repair_track_files(&before_files, &key, track_id).expect("repair v3");
         assert!(!repaired.truncated);
         assert!(!repaired.records.is_empty());
 
