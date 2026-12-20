@@ -443,13 +443,22 @@ final class MeetingLiveStore {
         }
         // The Apple Intelligence switch is in System Settings, so the answer
         // to "can notes be written here" changes while this app is in the
-        // back. Coming to the front is the moment to ask again.
+        // back. Coming to the front asks again, throttled to avoid IPC storms
+        // during rapid Cmd-Tabbing.
         NotificationCenter.default.addObserver(
             forName: NSApplication.didBecomeActiveNotification, object: nil, queue: nil
         ) { [weak self] _ in
-            Task { await self?.loadEngine() }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let now = Date()
+                guard now.timeIntervalSince(self.lastActivationEngineCheck) >= 20 else { return }
+                self.lastActivationEngineCheck = now
+                await self.loadEngine()
+            }
         }
     }
+
+    @ObservationIgnored private var lastActivationEngineCheck: Date = .distantPast
 
     /// The first read: what detection sees, the offers standing, the meetings
     /// left unfinished, whether anything here can write notes, and the panel's

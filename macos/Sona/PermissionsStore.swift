@@ -40,16 +40,23 @@ final class PermissionsStore {
     /// After this many consecutive failed checks the poll stops for good, and
     /// the rows fall back to their own "Re-check".
     private static let failureBudget = 3
+    @ObservationIgnored private var lastActivationRefresh: Date = .distantPast
 
     init(core: Core) {
         self.core = core
         // A permission revoked in System Settings after setup comes back into
-        // view with the app: one non-prompting look on each activation, so
-        // the rows and the recovery banner say what is true now.
+        // view with the app: one non-prompting look on activation, throttled
+        // so rapid Cmd-Tabbing does not re-probe OS privacy APIs.
         NotificationCenter.default.addObserver(
             forName: NSApplication.didBecomeActiveNotification, object: nil, queue: nil
         ) { [weak self] _ in
-            Task { await self?.refresh() }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let now = Date()
+                guard now.timeIntervalSince(self.lastActivationRefresh) >= 15 else { return }
+                self.lastActivationRefresh = now
+                await self.refresh()
+            }
         }
     }
 

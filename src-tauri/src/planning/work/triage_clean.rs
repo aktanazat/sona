@@ -82,7 +82,7 @@ const SYSTEM_PROMPT: &str = "You clean and sort incoming meeting commitments in 
 
 For each item in items, return exactly one verdict:
 - keep: a concrete, actionable post-meeting task or commitment worth tracking (either something the user owes or a substantive deliverable another person owes).
-- drop: NOT a real post-meeting task. Drop conversational sign-offs and vague follow-up pleasantries (e.g. 'get back with next steps', 'get back to you about working together', 'be in touch'), third-party speculation with no real ask ('he will take a look'), in-call logistics already happening during the call ('pass the demo over', 'share my screen'), or vague scraps with no concrete deliverable ('make the password', 'do the stuff') when meeting context does not specify a real deliverable.
+- drop: NOT a real post-meeting task. Drop conversational sign-offs and vague follow-up pleasantries (e.g. 'get back with next steps', 'get back to you about working together', 'be in touch'), third-party speculation with no real ask ('he will take a look'), in-call logistics already happening during the call ('pass the demo over', 'share my screen'), items that duplicate an already-active task in existing_open_tasks, or vague scraps with no concrete deliverable ('make the password', 'do the stuff') when meeting context does not specify a real deliverable.
 - duplicate: another item in the same batch already covers the same follow-up thread or deliverable (for example, a recruiter sharing candidate info with a hiring manager and promising next steps are one waiting-on thread, not multiple items). Set duplicate_of to the handle of the single best item to keep; never create cycles or point to a dropped item.
 
 Fields per item:
@@ -161,6 +161,8 @@ struct BatchInput<'a> {
     meeting_title: Option<&'a str>,
     meeting_summary: Option<&'a str>,
     people: &'a [String],
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    existing_open_tasks: Vec<&'a str>,
     items: Vec<ItemInput<'a>>,
 }
 
@@ -336,6 +338,7 @@ struct GatheredBatch {
     candidates: Vec<Candidate>,
     people_names: Vec<String>,
     people_lookup: HashMap<String, String>,
+    existing_open_tasks: Vec<String>,
 }
 
 struct CleanOptions<'a> {
@@ -383,9 +386,13 @@ fn gather_candidates(
     let mut reader = MeetingReader::new(meetings, user_name);
     let mut contexts: HashMap<String, (Option<String>, Option<String>)> = HashMap::new();
     let mut candidates = Vec::new();
+    let mut existing_open_tasks = Vec::new();
 
     for item in items::items(history, false)? {
         if item.status != WorkStatus::Triage {
+            if item.status.is_open() && existing_open_tasks.len() < 25 {
+                existing_open_tasks.push(item.title);
+            }
             continue;
         }
         if sync::user_touched(history, &item.id)? {
@@ -497,19 +504,64 @@ fn gather_candidates(
         candidates,
         people_names,
         people_lookup,
+        existing_open_tasks,
     })
 }
 
 fn parse_reply(text: &str) -> Result<Vec<ModelVerdict>, String> {
-    let start = text
-        .find('{')
-        .ok_or("triage reply contains no JSON object")?;
-    let end = text
-        .rfind('}')
-        .ok_or("triage reply contains no JSON object")?;
-    serde_json::from_str::<ModelReply>(&text[start..=end])
-        .map(|reply| reply.items)
-        .map_err(|error| format!("triage reply did not match schema: {error}"))
+    // Strip markdown code fences and scan balanced JSON objects so CLI status
+    // prefixes (e.g. "Working...") or trailing commentary never break parsing.
+    let cleaned = text
+        .replace("```json", "")
+        .replace("```JSON", "")
+        .replace("```", "");
+    let bytes = cleaned.as_bytes();
+    let mut last_err: Option<String> = None;
+    let mut idx = 0_usize;
+    while idx < bytes.len() {
+        if bytes[idx] == b'{' {
+            let mut depth = 0_i32;
+            let mut in_string = false;
+            let mut escaped = false;
+            let mut end_idx = None;
+            for (pos, &b) in bytes[idx..].iter().enumerate() {
+                if in_string {
+                    if escaped {
+                        escaped = false;
+                    } else if b == b'\\' {
+                        escaped = true;
+                    } else if b == b'"' {
+                        in_string = false;
+                    }
+                    continue;
+                }
+                match b {
+                    b'"' => in_string = true,
+                    b'{' => depth += 1,
+                    b'}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            end_idx = Some(idx + pos);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(end) = end_idx {
+                match serde_json::from_str::<ModelReply>(&cleaned[idx..=end]) {
+                    Ok(reply) => return Ok(reply.items),
+                    Err(error) => {
+                        last_err = Some(format!("triage reply did not match schema: {error}"));
+                    }
+                }
+                idx = end + 1;
+                continue;
+            }
+        }
+        idx += 1;
+    }
+    Err(last_err.unwrap_or_else(|| "triage reply contains no JSON object".to_owned()))
 }
 
 fn valid_rewritten_title(title: &str) -> Option<String> {
@@ -719,6 +771,7 @@ fn judge_batch(
     user_name: Option<&str>,
     batch: &[&Candidate],
     people_names: &[String],
+    existing_open_tasks: &[String],
 ) -> Result<Vec<ModelVerdict>, String> {
     let first = batch.first().ok_or("empty batch")?;
     let input = BatchInput {
@@ -726,6 +779,7 @@ fn judge_batch(
         meeting_title: first.meeting_title.as_deref(),
         meeting_summary: first.meeting_summary.as_deref(),
         people: people_names,
+        existing_open_tasks: existing_open_tasks.iter().map(String::as_str).collect(),
         items: batch
             .iter()
             .map(|c| ItemInput {
@@ -743,11 +797,15 @@ fn judge_batch(
 
     if !primary_failed.load(Ordering::Relaxed) {
         if let Some(generator) = generator.filter(|g| g.is_available()) {
-            match generator.generate(SYSTEM_PROMPT, &payload, MAX_TOKENS, ReplyShape::Json) {
-                Ok(raw_text) => return parse_reply(&raw_text),
+            match generator
+                .generate(SYSTEM_PROMPT, &payload, MAX_TOKENS, ReplyShape::Json)
+                .map_err(|error| format!("{error:?}"))
+                .and_then(|raw_text| parse_reply(&raw_text))
+            {
+                Ok(verdicts) => return Ok(verdicts),
                 Err(error) => {
                     primary_failed.store(true, Ordering::Relaxed);
-                    last_error = Some(format!("{error:?}"));
+                    last_error = Some(error);
                 }
             }
         }
@@ -755,8 +813,8 @@ fn judge_batch(
 
     if allow_omp {
         if let Some(omp) = find_omp() {
-            match run_omp(&omp, &payload) {
-                Ok(raw_text) => return parse_reply(&raw_text),
+            match run_omp(&omp, &payload).and_then(|raw_text| parse_reply(&raw_text)) {
+                Ok(verdicts) => return Ok(verdicts),
                 Err(error) => {
                     last_error = Some(error);
                 }
@@ -765,10 +823,14 @@ fn judge_batch(
     }
 
     if let Some(local) = fallback_generator.filter(|g| g.is_available()) {
-        match local.generate(SYSTEM_PROMPT, &payload, MAX_TOKENS, ReplyShape::Json) {
-            Ok(raw_text) => return parse_reply(&raw_text),
+        match local
+            .generate(SYSTEM_PROMPT, &payload, MAX_TOKENS, ReplyShape::Json)
+            .map_err(|error| format!("{error:?}"))
+            .and_then(|raw_text| parse_reply(&raw_text))
+        {
+            Ok(verdicts) => return Ok(verdicts),
             Err(error) => {
-                last_error = Some(format!("{error:?}"));
+                last_error = Some(error);
             }
         }
     }
@@ -1002,6 +1064,7 @@ fn clean_with_generator(
             options.user_name,
             &batch,
             &gathered.people_names,
+            &gathered.existing_open_tasks,
         ) {
             Ok(raw) => {
                 let (checked, skipped) = validate_verdicts(raw, &batch, &gathered.people_lookup);
@@ -1105,6 +1168,7 @@ fn run_phases(
                     .map(|(group_key, batch)| {
                         let primary_failed = &primary_failed;
                         let people_names = &gathered.people_names;
+                        let existing_open_tasks = &gathered.existing_open_tasks;
                         let generator = options.generator;
                         let fallback_generator = options.fallback_generator;
                         let allow_omp = options.allow_omp;
@@ -1118,6 +1182,7 @@ fn run_phases(
                                 user_name,
                                 batch,
                                 people_names,
+                                existing_open_tasks,
                             );
                             (group_key.clone(), batch.as_slice(), res)
                         })
@@ -1203,13 +1268,17 @@ pub(crate) fn clean_meeting_async(app: &AppHandle, session_id: MeetingSessionId)
         let user_name = store.user_name();
         let outcome = tauri::async_runtime::spawn_blocking(move || {
             let now = now_ms();
+            let prefer_omp = find_omp().is_some();
+            let primary_gen = generator
+                .as_deref()
+                .filter(|g| !(prefer_omp && g.model_id() == "apple-intelligence"));
             run_phases(
                 &history,
                 Some(&store),
                 CleanOptions {
                     user_name: user_name.as_deref(),
                     only_meeting: Some(session_id),
-                    generator: generator.as_deref(),
+                    generator: primary_gen,
                     fallback_generator: local_gen.as_deref(),
                     allow_omp: true,
                     dry_run: false,
@@ -1284,13 +1353,17 @@ pub(crate) async fn run(
                 }
                 _ => None,
             };
+            let prefer_omp = find_omp().is_some();
+            let primary_gen = session_gen
+                .as_deref()
+                .filter(|g| !(prefer_omp && g.model_id() == "apple-intelligence"));
             run_phases(
                 &history,
                 store.as_deref(),
                 CleanOptions {
                     user_name: user_name.as_deref(),
                     only_meeting: None,
-                    generator: session_gen.as_deref(),
+                    generator: primary_gen,
                     fallback_generator: local_gen.as_deref(),
                     allow_omp: true,
                     dry_run,
@@ -1391,6 +1464,266 @@ pub async fn work_triage_mute(
         tell(&app, &effects);
     }
     Ok(u32::try_from(declined.len()).unwrap_or(u32::MAX))
+}
+
+/// Replaces whole-word, case-insensitive occurrences of `needle` with `replacement`.
+fn replace_name_in_title(title: &str, needle: &str, replacement: &str) -> Option<String> {
+    let needle = needle.trim();
+    let replacement = replacement.trim();
+    if needle.is_empty() || replacement.is_empty() || needle.eq_ignore_ascii_case(replacement) {
+        return None;
+    }
+    let lower_title = title.to_ascii_lowercase();
+    let lower_needle = needle.to_ascii_lowercase();
+    if lower_title.len() != title.len() || lower_needle.len() != needle.len() {
+        // Non-ASCII byte lengths can shift indices; only rewrite ASCII matches safely.
+        return title
+            .contains(needle)
+            .then(|| title.replace(needle, replacement));
+    }
+    let bytes = title.as_bytes();
+    let mut out = String::with_capacity(title.len());
+    let mut cursor = 0_usize;
+    let mut replaced = false;
+    while let Some(rel) = lower_title[cursor..].find(&lower_needle) {
+        let start = cursor + rel;
+        let end = start + lower_needle.len();
+        let before_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
+        let after_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if before_ok && after_ok {
+            out.push_str(&title[cursor..start]);
+            out.push_str(replacement);
+            cursor = end;
+            replaced = true;
+        } else {
+            out.push_str(&title[cursor..=start]);
+            cursor = start + 1;
+        }
+    }
+    if !replaced {
+        return None;
+    }
+    out.push_str(&title[cursor..]);
+    Some(out)
+}
+
+/// Retroactively updates open Triage titles linked to `session_id` when a
+/// speaker is renamed (e.g. `"Speaker 5"` → `"Alimamy"`) and refreshes
+/// meeting-derived ownership attribution.
+pub(crate) fn propagate_speaker_rename_in(
+    history: &Connection,
+    meetings: Option<&Connection>,
+    session_id: MeetingSessionId,
+    old_name: &str,
+    new_name: &str,
+    user_name: Option<&str>,
+    now: i64,
+) -> Result<Vec<WorkItem>> {
+    let mut touched = Vec::new();
+    let session_text = session_id.uuid().to_string();
+    let mut stmt = history.prepare(
+        "SELECT DISTINCT t.id
+           FROM planning_tasks t
+           LEFT JOIN planning_evidence_links e
+             ON e.target_id = t.id AND e.target_kind = 'task' AND e.source_kind = 'meeting'
+          WHERE t.status = 'triage'
+            AND t.archived_at_ms IS NULL
+            AND t.trashed_at_ms IS NULL
+            AND (e.source_id = ?1 OR t.source_loop_id LIKE ?2)",
+    )?;
+    let prefix = format!("{session_text}:%");
+    let task_ids: Vec<String> = stmt
+        .query_map(params![&session_text, &prefix], |row| row.get(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(stmt);
+
+    for task_id in task_ids {
+        let Ok(item) = items::item(history, &task_id) else {
+            continue;
+        };
+        if let Some(updated_title) = replace_name_in_title(&item.title, old_name, new_name) {
+            let patch = WorkPatch {
+                title: Some(updated_title),
+                ..Default::default()
+            };
+            if let Ok(changed) = items::apply(
+                history,
+                &item.id,
+                &patch,
+                WorkActivityKind::Title,
+                WorkActor::Sona,
+                now,
+            ) {
+                touched.push(changed.after);
+            }
+        }
+    }
+
+    if let Some(meetings_conn) = meetings {
+        if let Ok(reconciled) =
+            sync::take_in_meeting(history, meetings_conn, session_id, user_name, now)
+        {
+            touched.extend(reconciled);
+        }
+    }
+    Ok(touched)
+}
+
+pub(crate) fn propagate_speaker_rename_async(
+    app: &AppHandle,
+    session_id: MeetingSessionId,
+    old_name: String,
+    new_name: String,
+) {
+    let Some(history) = app.try_state::<Arc<HistoryManager>>() else {
+        return;
+    };
+    let meetings = app
+        .try_state::<Arc<MeetingSessionManager>>()
+        .map(|m| m.inner().clone());
+    let history = history.inner().clone();
+    let app = app.clone();
+
+    tauri::async_runtime::spawn(async move {
+        let store = match meetings.as_ref() {
+            Some(m) => m.store().await.ok(),
+            None => None,
+        };
+        let user_name = meetings.as_ref().and_then(|m| m.user_name());
+        let outcome = tauri::async_runtime::spawn_blocking(move || {
+            let now = now_ms();
+            match store.as_deref() {
+                Some(store) => in_both(store, &history, |hc, mc| {
+                    propagate_speaker_rename_in(
+                        hc,
+                        Some(mc),
+                        session_id,
+                        &old_name,
+                        &new_name,
+                        user_name.as_deref(),
+                        now,
+                    )
+                }),
+                None => history.with_connection(|hc| {
+                    propagate_speaker_rename_in(
+                        hc,
+                        None,
+                        session_id,
+                        &old_name,
+                        &new_name,
+                        user_name.as_deref(),
+                        now,
+                    )
+                }),
+            }
+        })
+        .await;
+        if let Ok(Ok(touched)) = outcome {
+            if !touched.is_empty() {
+                let mut effects = Effects::default();
+                for item in &touched {
+                    effects.item(item);
+                }
+                tell(&app, &effects);
+            }
+        }
+    });
+}
+
+/// Appends up to 6 open Work items (`For you` / `Waiting on`) tied to the
+/// upcoming calendar event's attendees or prior meetings into `sources` so
+/// Sona's existing Pre-Meeting Brief surfaces live commitments automatically.
+pub(crate) fn append_prep_work_sources(
+    history: &HistoryManager,
+    store: &MeetingStore,
+    event: &crate::meeting::detection::machine::CalendarEventSummary,
+    sources: &mut Vec<crate::meeting::prep::BriefSource>,
+) {
+    let attendee_names: Vec<String> = event
+        .attendees
+        .iter()
+        .filter(|a| !a.is_self)
+        .map(|a| a.name.trim().to_ascii_lowercase())
+        .filter(|n| n.len() >= 3)
+        .collect();
+    let linked_meetings: HashSet<String> = sources
+        .iter()
+        .filter_map(|s| s.meeting_id.map(|id| id.uuid().to_string()))
+        .collect();
+    if attendee_names.is_empty() && linked_meetings.is_empty() {
+        return;
+    }
+
+    let Ok(rows) = in_both(store, history, |hc, mc| {
+        let people = People::read(mc).unwrap_or_default();
+        let matched_person_ids: HashSet<String> = people
+            .choices
+            .iter()
+            .filter(|p| {
+                let name_lc = p.name.trim().to_ascii_lowercase();
+                attendee_names
+                    .iter()
+                    .any(|att| name_lc == *att || name_lc.contains(att) || att.contains(&name_lc))
+            })
+            .map(|p| p.id.clone())
+            .collect();
+
+        let mut picked: Vec<(String, String, Option<MeetingSessionId>)> = Vec::new();
+        for item in items::items(hc, false)? {
+            if item.status != WorkStatus::Triage && !item.status.is_open() {
+                continue;
+            }
+            let title_lc = item.title.to_ascii_lowercase();
+            let meeting_from_loop = item
+                .source_loop_id
+                .as_deref()
+                .and_then(|lid| lid.split_once(':').map(|(m, _)| m));
+            let matches_person = item
+                .owner_person_id
+                .as_deref()
+                .is_some_and(|pid| matched_person_ids.contains(pid));
+            let matches_meeting =
+                meeting_from_loop.is_some_and(|mid| linked_meetings.contains(mid));
+            let matches_name = attendee_names.iter().any(|att| title_lc.contains(att));
+            if !matches_person && !matches_meeting && !matches_name {
+                continue;
+            }
+            let owner_label = if item.owner_is_self {
+                "For you".to_owned()
+            } else if let Some(name) = item
+                .owner_person_id
+                .as_deref()
+                .and_then(|pid| people.name(pid))
+            {
+                format!("Waiting on {name}")
+            } else if item.direction == WorkDirection::WaitingOn {
+                "Waiting on others".to_owned()
+            } else {
+                "Open task".to_owned()
+            };
+            let sid = meeting_from_loop
+                .and_then(|mid| Uuid::parse_str(mid).ok())
+                .map(MeetingSessionId::from_uuid);
+            picked.push((format!("Work · {owner_label}"), item.title, sid));
+            if picked.len() >= 6 {
+                break;
+            }
+        }
+        Ok(picked)
+    }) else {
+        return;
+    };
+
+    for (label, text, meeting_id) in rows {
+        let id = format!("s{}", sources.len() + 1);
+        sources.push(crate::meeting::prep::BriefSource {
+            id,
+            label,
+            text,
+            meeting_id,
+            external_url: None,
+        });
+    }
 }
 
 #[cfg(test)]
@@ -1777,5 +2110,82 @@ mod tests {
         let all = items::items(&history, true).expect("items");
         assert_eq!(all.len(), 1);
         assert_eq!(all[0].title, "Share CAD measurements by Friday");
+    }
+
+    #[test]
+    fn parse_reply_handles_cli_prefix_and_markdown_fences() {
+        let noisy = "Working...\n```json\n{\"items\":[{\"handle\":\"S-1\",\"action\":\"keep\",\"title\":\"Send slides\",\"direction\":\"mine\",\"owner\":null,\"duplicate_of\":null,\"reason\":\"Clear ask.\"}]}\n```\nDone.";
+        let parsed = parse_reply(noisy).expect("parse noisy reply");
+        assert_eq!(parsed.len(), 1);
+        assert_eq!(parsed[0].handle, "S-1");
+        assert_eq!(parsed[0].action, TriageCleanAction::Keep);
+    }
+
+    #[test]
+    fn propagate_speaker_rename_rewrites_open_triage_titles_for_that_meeting_only() {
+        let (_dir, meetings) = workflow_core_tests::store();
+        let target = workflow_core_tests::meeting(&meetings, "Magnet Design", NOW);
+        let other = workflow_core_tests::meeting(&meetings, "Other Call", NOW + 1_000);
+        let history = Connection::open_in_memory().expect("history db");
+        schema::apply_all(&history).expect("schema");
+
+        let item_target = items::insert(
+            &history,
+            &NewItem {
+                title: "Wait for Speaker 5 to send cryostat specs",
+                details: None,
+                status: WorkStatus::Triage,
+                priority: 0,
+                project_id: None,
+                milestone_id: None,
+                owner: &WorkOwner::Nobody,
+                due_at_ms: None,
+                label_ids: &[],
+                source_loop_id: Some(&format!("{}:loop-1", target.uuid())),
+                recurrence: None,
+            },
+            WorkActor::Sona,
+            NOW,
+        )
+        .expect("target item");
+        let item_other = items::insert(
+            &history,
+            &NewItem {
+                title: "Ask Speaker 5 about budget",
+                details: None,
+                status: WorkStatus::Triage,
+                priority: 0,
+                project_id: None,
+                milestone_id: None,
+                owner: &WorkOwner::Nobody,
+                due_at_ms: None,
+                label_ids: &[],
+                source_loop_id: Some(&format!("{}:loop-2", other.uuid())),
+                recurrence: None,
+            },
+            WorkActor::Sona,
+            NOW,
+        )
+        .expect("other item");
+
+        let touched = propagate_speaker_rename_in(
+            &history,
+            None,
+            target,
+            "Speaker 5",
+            "Alimamy",
+            Some("Aktan"),
+            NOW + 500,
+        )
+        .expect("propagate");
+        assert_eq!(touched.len(), 1);
+        assert_eq!(
+            items::item(&history, &item_target.id).unwrap().title,
+            "Wait for Alimamy to send cryostat specs"
+        );
+        assert_eq!(
+            items::item(&history, &item_other.id).unwrap().title,
+            "Ask Speaker 5 about budget"
+        );
     }
 }

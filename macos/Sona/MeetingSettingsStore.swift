@@ -263,6 +263,7 @@ private struct MeetingSettingsSessionParam: Encodable {
     private(set) var remoteRowFailed = false
     /// The core announces no event when a series is kept on this Mac.
     @ObservationIgnored var keptLocalChanged: () -> Void = {}
+    @ObservationIgnored private var lastActivationRecheck: Date = .distantPast
 
     init(core: Core) {
         self.core = core
@@ -285,7 +286,13 @@ private struct MeetingSettingsSessionParam: Encodable {
         NotificationCenter.default.addObserver(
             forName: NSApplication.didBecomeActiveNotification, object: nil, queue: nil
         ) { [weak self] _ in
-            Task { await self?.recheckEngineStatus() }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let now = Date()
+                guard now.timeIntervalSince(self.lastActivationRecheck) >= 30 else { return }
+                self.lastActivationRecheck = now
+                await self.recheckEngineStatus()
+            }
         }
     }
 

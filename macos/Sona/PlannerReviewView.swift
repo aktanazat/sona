@@ -21,6 +21,7 @@ struct PlannerReviewView: View {
     @State private var sourceError: String?
     @State private var generationError: String?
     @State private var quietReviewSaveError: String?
+    @State private var lastActivationRefresh: Date = .distantPast
     @FocusState private var searchFocused: Bool
 
     private var search: PlannerReviewSourceSearch {
@@ -104,8 +105,10 @@ struct PlannerReviewView: View {
             generationError = nil
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            let now = Date()
+            guard selected.isEmpty, now.timeIntervalSince(lastActivationRefresh) >= 60 else { return }
+            lastActivationRefresh = now
             store.invalidateSuggestions()
-            selected = []
             loopMeeting = nil
             clearSourceResults()
             browserRevision += 1

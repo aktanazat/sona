@@ -248,6 +248,10 @@ impl MeetingTextGenerator for RelayTextGenerator {
         RELAY_MAX_INPUT_BYTES
     }
 
+    fn supports_parallel_reads(&self) -> bool {
+        true
+    }
+
     /// One turn, submitted and waited for.
     ///
     /// The trait is synchronous and its callers are the meeting job thread and

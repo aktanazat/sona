@@ -768,12 +768,27 @@ impl MeetingSessionManager {
 
     pub(crate) fn start_retention_sweeper(self: &Arc<Self>) {
         let manager = Arc::clone(self);
-        thread::spawn(move || loop {
-            thread::sleep(RETENTION_SWEEP_INTERVAL);
-            if let Err(error) =
-                tauri::async_runtime::block_on(manager.sweep_retention_at(utc_now_ms()))
-            {
-                log::warn!("Meeting retention sweep is unavailable: {error:?}");
+        thread::spawn(move || {
+            // Run one deferred storage maintenance pass shortly after launch so
+            // startup stays instant while existing raw PCM tracks compact cleanly.
+            thread::sleep(Duration::from_secs(15));
+            if let Ok(store) = tauri::async_runtime::block_on(manager.store()) {
+                if let Err(error) = store.maintain_storage() {
+                    log::warn!("Meeting storage maintenance skipped: {error:?}");
+                }
+            }
+            loop {
+                thread::sleep(RETENTION_SWEEP_INTERVAL);
+                if let Err(error) =
+                    tauri::async_runtime::block_on(manager.sweep_retention_at(utc_now_ms()))
+                {
+                    log::warn!("Meeting retention sweep is unavailable: {error:?}");
+                }
+                if let Ok(store) = tauri::async_runtime::block_on(manager.store()) {
+                    if let Err(error) = store.maintain_storage() {
+                        log::warn!("Meeting storage maintenance skipped: {error:?}");
+                    }
+                }
             }
         });
     }
@@ -3543,8 +3558,18 @@ impl MeetingSessionManager {
             .as_ref()
             .map(|app| crate::settings::get_settings(app).meeting_prep)
             .unwrap_or_default();
-        let sources = super::prep::gather_sources(&store, &event)
+        let mut sources = super::prep::gather_sources(&store, &event)
             .map_err(|_| "Past meeting context could not be read.")?;
+        if let Some(history) = self.app.as_ref().and_then(|app| {
+            tauri::Manager::try_state::<Arc<crate::managers::history::HistoryManager>>(app)
+        }) {
+            crate::planning::work::triage_clean::append_prep_work_sources(
+                &history,
+                &store,
+                &event,
+                &mut sources,
+            );
+        }
         // Email may reach only a local model. Everything else follows the
         // remote choice of every meeting the brief draws on.
         let local = if preferences.email_context_enabled {
@@ -3813,6 +3838,10 @@ impl MeetingSessionManager {
             .transcript_correction_identity_snapshot(request.session_id, &[request.speaker_id])
             .map_err(map_store_error)?;
         let user_name = self.user_name();
+        let old_display_name = store
+            .speaker_display_names(request.session_id)
+            .ok()
+            .and_then(|mut names| names.remove(&request.speaker_id));
         let display_name = request.display_name.clone();
         let operation_id = request.operation_id;
         let session_id = request.session_id;
@@ -3836,6 +3865,16 @@ impl MeetingSessionManager {
         );
         let result = self.result_for_receipt(Arc::clone(&store), receipt, request.session_id)?;
         self.emit_session_changed(&result.snapshot);
+        if result.receipt.result == OperationResult::Committed {
+            if let (Some(app), Some(old_name)) = (self.app.as_ref(), old_display_name) {
+                crate::planning::work::triage_clean::propagate_speaker_rename_async(
+                    app,
+                    session_id,
+                    old_name,
+                    display_name.clone(),
+                );
+            }
+        }
         // Person linking reads a renamed speaker's name without About me, so it
         // would make a person of the user.
         if result.receipt.result == OperationResult::Committed

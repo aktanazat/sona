@@ -546,6 +546,12 @@ pub trait MeetingTextGenerator: Send + Sync {
         usize::try_from(requested_output_tokens).unwrap_or(0)
     }
 
+    /// True when the underlying engine handles concurrent independent readings
+    /// (e.g. notes + ledger in parallel) without contending on a single local slot.
+    fn supports_parallel_reads(&self) -> bool {
+        false
+    }
+
     fn generate(
         &self,
         system_prompt: &str,
@@ -3237,14 +3243,54 @@ impl MeetingProcessingService {
             .map_err(RunFailure::from)?;
         let speakers = turn_speakers(&segments, &speaker_names);
         let mut sources = ReadingSources::new(&evidence.transcript);
-        let mut content = match complete_reading::notes(
-            generator.as_ref(),
-            &evidence,
-            &sources,
-            &speakers,
-            &system_prompt,
-            checkpoint,
-        ) {
+        let profile_context = settings
+            .as_ref()
+            .map(|s| s.meeting_prep.about_me.prompt_context())
+            .unwrap_or_default();
+
+        // When the backing engine supports concurrent requests (e.g. remote relay),
+        // run structured notes and the independent commitment ledger in parallel
+        // to cut post-meeting wait time roughly in half.
+        let (notes_result, parallel_ledger) = if generator.supports_parallel_reads() {
+            std::thread::scope(|scope| {
+                let ledger_handle = scope.spawn(|| {
+                    let ledger_sources = ReadingSources::new(&evidence.transcript);
+                    generate_ledger_with_sources(
+                        generator.as_ref(),
+                        &evidence,
+                        &ledger_sources,
+                        &speakers,
+                        &segments,
+                        &speaker_names,
+                        &profile_context,
+                        session_id,
+                        checkpoint,
+                    )
+                });
+                let notes_out = complete_reading::notes(
+                    generator.as_ref(),
+                    &evidence,
+                    &sources,
+                    &speakers,
+                    &system_prompt,
+                    checkpoint,
+                );
+                let ledger_out = ledger_handle.join().ok();
+                (notes_out, ledger_out)
+            })
+        } else {
+            let notes_out = complete_reading::notes(
+                generator.as_ref(),
+                &evidence,
+                &sources,
+                &speakers,
+                &system_prompt,
+                checkpoint,
+            );
+            (notes_out, None)
+        };
+
+        let mut content = match notes_result {
             Ok(content) => content,
             Err(complete_reading::ReadingError::Stopped(failure)) => return Err(failure),
             Err(complete_reading::ReadingError::Engine(
@@ -3298,21 +3344,20 @@ impl MeetingProcessingService {
                 content.ledger_failure = Some(stop);
             }
             _ => {
-                let profile_context = settings
-                    .as_ref()
-                    .map(|s| s.meeting_prep.about_me.prompt_context())
-                    .unwrap_or_default();
-                match generate_ledger_with_sources(
-                    generator.as_ref(),
-                    &evidence,
-                    &sources,
-                    &speakers,
-                    &segments,
-                    &speaker_names,
-                    &profile_context,
-                    session_id,
-                    checkpoint,
-                ) {
+                let ledger_outcome = parallel_ledger.unwrap_or_else(|| {
+                    generate_ledger_with_sources(
+                        generator.as_ref(),
+                        &evidence,
+                        &sources,
+                        &speakers,
+                        &segments,
+                        &speaker_names,
+                        &profile_context,
+                        session_id,
+                        checkpoint,
+                    )
+                });
+                match ledger_outcome {
                     Ok(ledger) => content.ledger = Some(ledger),
                     Err(cause) => {
                         log::warn!("Meeting {session_id:?} got notes but no ledger: {cause:?}");

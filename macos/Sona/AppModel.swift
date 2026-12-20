@@ -599,10 +599,18 @@ final class AppModel {
         NotificationCenter.default.addObserver(
             forName: NSApplication.didBecomeActiveNotification, object: nil, queue: nil
         ) { [weak self] _ in
-            Task { await self?.morningCheck() }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let now = Date()
+                guard now.timeIntervalSince(self.lastActivationMorningCheck) >= 60 else { return }
+                self.lastActivationMorningCheck = now
+                await self.morningCheck()
+            }
         }
         Task { await start() }
     }
+
+    @ObservationIgnored private var lastActivationMorningCheck: Date = .distantPast
 
     var activeModel: Model? { models.first { $0.status == .active } }
 
