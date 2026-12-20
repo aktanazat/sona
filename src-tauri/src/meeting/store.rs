@@ -8317,8 +8317,11 @@ fn configure_connection(connection: &Connection) -> Result<(), StoreError> {
     connection.execute_batch(
         "
         PRAGMA foreign_keys = ON;
+        PRAGMA busy_timeout = 5000;
         PRAGMA journal_mode = WAL;
-        PRAGMA synchronous = FULL;
+        PRAGMA synchronous = NORMAL;
+        PRAGMA cache_size = -32768;
+        PRAGMA temp_store = MEMORY;
         PRAGMA secure_delete = ON;
         PRAGMA cipher_memory_security = ON;
         ",

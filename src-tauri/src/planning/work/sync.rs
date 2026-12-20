@@ -694,6 +694,7 @@ pub(crate) fn take_in_row(
     }
     if any(history, TRACKED, &lineage)?
         || any(history, DISMISSED, &lineage)?
+        || super::triage_clean::is_meeting_muted(history, &meeting.title)?
         || is_low_signal_commitment(row)
         || same_meeting_duplicate(history, meetings, user_name, row)?
     {

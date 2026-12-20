@@ -202,7 +202,6 @@ private struct QuickEntryPanel: View {
         let reading = entry.reading
         let work = model.work
         let order = reading.tokens.inChipOrder
-        let shape = RoundedRectangle(cornerRadius: Theme.radiusDialog)
         VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: Space.m) {
                 HStack(spacing: Space.m) {
@@ -255,10 +254,7 @@ private struct QuickEntryPanel: View {
             keys(reading)
         }
         .frame(width: 600)
-        .background(Theme.elevated)
-        .clipShape(shape)
-        .overlay(shape.strokeBorder(Theme.border, lineWidth: 1))
-        .elevation(.medium)
+        .floatingPanel(model.about.material, cornerRadius: Theme.radiusCard + 4)
         .padding(Space.l)
         .onExitCommand {
             if reading.selected != nil {

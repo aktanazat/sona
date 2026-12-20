@@ -7,11 +7,74 @@ extension View {
     @ViewBuilder
     func floatingControl(_ material: AppearanceMaterial) -> some View {
         if material == .glass, #available(macOS 26.0, *) {
-            glassEffect(.regular, in: Capsule())
+            glassEffect(.regular.interactive(), in: Capsule())
         } else {
             background(material == .glass ? AnyShapeStyle(.regularMaterial) : AnyShapeStyle(Theme.surface), in: Capsule())
                 .overlay(Capsule().strokeBorder(Theme.border, lineWidth: 1))
                 .elevation(.high)
+        }
+    }
+
+    /// A floating panel (bulk action bar, quick entry, toast, modal surface)
+    /// rendered with native macOS 26 Liquid Glass when glass is active.
+    @ViewBuilder
+    func floatingPanel(_ material: AppearanceMaterial, cornerRadius: CGFloat = Theme.radiusCard) -> some View {
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        if material == .glass, #available(macOS 26.0, *) {
+            glassEffect(.regular, in: shape)
+                .shadow(color: .black.opacity(0.14), radius: 18, y: 6)
+        } else if material == .glass {
+            background(.regularMaterial, in: shape)
+                .overlay(shape.strokeBorder(Theme.border, lineWidth: 1))
+                .elevation(.medium)
+        } else {
+            background {
+                shape
+                    .fill(Theme.elevated)
+                    .overlay(shape.strokeBorder(Theme.border, lineWidth: 1))
+                    .elevation(.medium)
+            }
+        }
+    }
+
+    /// An inset floating inspector pane (TaskPeek) rendered as a Liquid Glass
+    /// pane when glass is active, matching macOS 26 native inspectors.
+    @ViewBuilder
+    func glassInspector(_ material: AppearanceMaterial) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 16, style: .continuous)
+        if material == .glass, #available(macOS 26.0, *) {
+            clipShape(shape)
+                .glassEffect(.regular, in: shape)
+                .shadow(color: .black.opacity(0.16), radius: 22, y: 8)
+                .padding(.vertical, 10)
+                .padding(.trailing, 10)
+        } else if material == .glass {
+            background(.regularMaterial, in: shape)
+                .clipShape(shape)
+                .overlay(shape.strokeBorder(Theme.border, lineWidth: 1))
+                .elevation(.high)
+                .padding(.vertical, 10)
+                .padding(.trailing, 10)
+        } else {
+            background {
+                Rectangle()
+                    .fill(Theme.elevated)
+                    .overlay(alignment: .leading) { Rectangle().fill(Theme.border).frame(width: 1) }
+                    .elevation(.high)
+            }
+        }
+    }
+
+    /// An active navigation tab pill rendered with interactive Liquid Glass.
+    @ViewBuilder
+    func glassTabPill(_ material: AppearanceMaterial, on: Bool) -> some View {
+        if on, material == .glass, #available(macOS 26.0, *) {
+            glassEffect(.regular.interactive(), in: Capsule())
+        } else if on, material == .glass {
+            background(.regularMaterial, in: Capsule())
+                .overlay(Capsule().strokeBorder(Theme.border, lineWidth: 0.75))
+        } else {
+            background(on ? Theme.control : .clear, in: RoundedRectangle(cornerRadius: Theme.radiusControl))
         }
     }
 }

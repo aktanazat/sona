@@ -727,6 +727,22 @@ final class WorkStore {
         let force: Bool
     }
 
+    func muteTriageMeeting(_ pattern: String, declineIds: [String]) async -> Result<Int, Error> {
+        do {
+            let count: Int = try await core.request(
+                "work_triage_mute", TriageMuteParams(pattern: pattern, declineIds: declineIds))
+            await refresh()
+            return .success(count)
+        } catch {
+            return .failure(error)
+        }
+    }
+
+    private struct TriageMuteParams: Encodable {
+        let pattern: String
+        let declineIds: [String]
+    }
+
     func accept(_ ids: [String], applySuggestions: Bool) {
         let before = rows(ids).filter { $0.status == .triage }
         guard !before.isEmpty else { return }

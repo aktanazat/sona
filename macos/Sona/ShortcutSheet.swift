@@ -2,6 +2,7 @@ import SwiftUI
 
 /// The keyboard guide for the main window.
 struct ShortcutSheet: View {
+    @Environment(AppModel.self) private var model
     @Environment(\.dismiss) private var dismiss
 
     private struct Entry: Identifiable {
@@ -184,7 +185,7 @@ struct ShortcutSheet: View {
             .frame(minHeight: 320, maxHeight: 640)
         }
         .frame(width: 1080)
-        .background(Theme.elevated)
+        .floatingPanel(model.about.material, cornerRadius: Theme.radiusCard + 4)
     }
 
     private func line(_ entry: Entry) -> some View {

@@ -3193,3 +3193,48 @@ fn meeting_export_keeps_private_global_voice_evidence_out() -> Result<(), StoreE
     assert_eq!(store.user_voiceprint()?, Some(user_voiceprint));
     Ok(())
 }
+
+#[test]
+fn one_on_one_calendar_names_resolve_mic_and_single_remote_without_overwriting_manual_edits(
+) -> Result<(), StoreError> {
+    let (_directory, store) = store();
+    let current = reviewable_meeting(&store, "Aktan <> Ada", 1);
+    let mic = store.local_diarization_speaker(current, None)?;
+    let remote = store.diarization_speaker(current, SourceKind::SystemAudio, 0)?;
+
+    let event_json = serde_json::json!({
+        "attendees": [
+            {"name": "Aktan Azat", "isSelf": true},
+            {"name": "Ada Lovelace", "isSelf": false}
+        ]
+    })
+    .to_string();
+    store.connection()?.execute(
+        "INSERT INTO meeting_calendar_facts (session_id, event_key, event_json)
+         VALUES (?1, ?2, ?3)",
+        rusqlite::params![id(current), "evt-1", event_json],
+    )?;
+
+    store.apply_one_on_one_calendar_names(current, Some("Aktan Azat"))?;
+    assert_eq!(
+        speaker_names(&store, &[(current, mic), (current, remote)])?,
+        ["Aktan Azat", "Ada Lovelace"]
+    );
+
+    // Manual rename (revision > 0) must never be overwritten on a subsequent run.
+    let manual = reviewable_meeting(&store, "Manual 1:1", 2);
+    let manual_remote = store.diarization_speaker(manual, SourceKind::SystemAudio, 0)?;
+    rename(&store, manual, manual_remote, "Grace Hopper", None)?;
+    store.connection()?.execute(
+        "INSERT INTO meeting_calendar_facts (session_id, event_key, event_json)
+         VALUES (?1, ?2, ?3)",
+        rusqlite::params![id(manual), "evt-2", event_json],
+    )?;
+
+    store.apply_one_on_one_calendar_names(manual, Some("Aktan Azat"))?;
+    assert_eq!(
+        speaker_names(&store, &[(manual, manual_remote)])?,
+        ["Grace Hopper"]
+    );
+    Ok(())
+}

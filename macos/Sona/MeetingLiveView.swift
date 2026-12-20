@@ -761,16 +761,41 @@ extension View {
     /// flush into the screen's edge: only the left corners round, and the
     /// hairline runs on past the edge.
     func panelSurface(docked: Bool, radius: CGFloat = PanelSurface.radius) -> some View {
+        modifier(FloatingPanelSurfaceModifier(docked: docked, radius: radius))
+    }
+}
+
+private struct FloatingPanelSurfaceModifier: ViewModifier {
+    let docked: Bool
+    let radius: CGFloat
+    @Environment(AppModel.self) private var model: AppModel?
+
+    func body(content: Content) -> some View {
         let shape = UnevenRoundedRectangle(
             topLeadingRadius: radius,
             bottomLeadingRadius: radius,
             bottomTrailingRadius: docked ? 0 : radius,
             topTrailingRadius: docked ? 0 : radius,
             style: .continuous)
-        return background(Theme.surface, in: shape)
-            .overlay(shape.strokeBorder(Theme.border, lineWidth: 1).padding(.trailing, docked ? -1 : 0))
-            .elevation(.medium)
-            .contentShape(shape)
+        let isGlass = model?.about.material == .glass
+        if isGlass, #available(macOS 26.0, *) {
+            content
+                .glassEffect(.regular, in: shape)
+                .shadow(color: .black.opacity(0.16), radius: 18, y: 6)
+                .contentShape(shape)
+        } else if isGlass {
+            content
+                .background(.regularMaterial, in: shape)
+                .overlay(shape.strokeBorder(Theme.border, lineWidth: 1).padding(.trailing, docked ? -1 : 0))
+                .elevation(.medium)
+                .contentShape(shape)
+        } else {
+            content
+                .background(Theme.surface, in: shape)
+                .overlay(shape.strokeBorder(Theme.border, lineWidth: 1).padding(.trailing, docked ? -1 : 0))
+                .elevation(.medium)
+                .contentShape(shape)
+        }
     }
 }
 

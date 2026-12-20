@@ -5,8 +5,8 @@ use super::people::{
 use super::{
     append_event, committed_receipt, decode_json, id, insert_operation_receipt,
     mark_artifacts_out_of_date, operation_receipt_in, phase_from_db, rebuild_search_documents_in,
-    session_row, to_i64, utc_now_ms, DurableTrackRecord, MeetingStore, SessionRow, StoreError,
-    StoreMutation, LOCAL_SPEAKER_LABEL,
+    session_row, source_kind_from_db, to_i64, utc_now_ms, DurableTrackRecord, MeetingStore,
+    SessionRow, StoreError, StoreMutation, LOCAL_SPEAKER_LABEL,
 };
 use crate::meeting::diarization::{
     cosine_similarity, match_speaker_profile, pair_same_voices, wespeaker_embedding_model_key,
@@ -924,6 +924,122 @@ impl MeetingStore {
         if names_changed {
             rebuild_search_documents_in(&transaction, session_id)?;
         }
+        transaction.commit()?;
+        Ok(())
+    }
+
+    /// Resolves unambiguous 1-on-1 speaker labels using the microphone lane
+    /// (for the user when `user_name` is set) and Calendar attendees (when
+    /// there is exactly one remote speaker and one non-self attendee). Never
+    /// overwrites speakers that were already renamed (`revision > 0`) or
+    /// explicitly blocked from auto-naming.
+    pub(crate) fn apply_one_on_one_calendar_names(
+        &self,
+        session_id: MeetingSessionId,
+        user_name: Option<&str>,
+    ) -> Result<(), StoreError> {
+        let mut connection = self.connection()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut statement = transaction.prepare(
+            "SELECT speaker_id, display_name, source_kind, revision
+               FROM meeting_speakers
+              WHERE session_id = ?1 AND merged_into_speaker_id IS NULL",
+        )?;
+        let speakers = statement
+            .query_map([id(session_id)], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(statement);
+
+        let mut mic_speakers = Vec::new();
+        let mut remote_speakers = Vec::new();
+        for (raw_id, name, lane_raw, revision) in speakers {
+            let Ok(uuid) = uuid::Uuid::parse_str(&raw_id) else {
+                continue;
+            };
+            let speaker_id = SpeakerId::from_uuid(uuid);
+            let lane = source_kind_from_db(&lane_raw)?;
+            match lane {
+                SourceKind::Microphone => mic_speakers.push((speaker_id, name, revision)),
+                SourceKind::SystemAudio => remote_speakers.push((speaker_id, name, revision)),
+            }
+        }
+
+        let mut renames: Vec<(SpeakerId, i64, String)> = Vec::new();
+
+        // 1) Single microphone speaker in a call -> user's configured name.
+        if mic_speakers.len() == 1 && !remote_speakers.is_empty() {
+            if let Some(name) = user_name.map(str::trim).filter(|n| !n.is_empty()) {
+                let (speaker_id, current, revision) = &mic_speakers[0];
+                if *revision == 0
+                    && (is_generated_speaker_label(current) || current == LOCAL_SPEAKER_LABEL)
+                    && !automatic_name_blocked_in(&transaction, *speaker_id)?
+                {
+                    renames.push((*speaker_id, *revision, name.to_owned()));
+                }
+            }
+        }
+
+        // 2) Single remote speaker -> single non-self Calendar attendee.
+        if remote_speakers.len() == 1 {
+            let (speaker_id, current, revision) = &remote_speakers[0];
+            if *revision == 0
+                && is_generated_speaker_label(current)
+                && !automatic_name_blocked_in(&transaction, *speaker_id)?
+            {
+                if let Some(attendee) =
+                    single_remote_calendar_attendee_in(&transaction, session_id, user_name)?
+                {
+                    renames.push((*speaker_id, *revision, attendee));
+                }
+            }
+        }
+
+        if renames.is_empty() {
+            return Ok(());
+        }
+
+        for (speaker_id, revision, new_name) in renames {
+            let speaker_revision = from_i64(revision)?
+                .checked_add(1)
+                .ok_or(StoreError::VoiceInvariant)?;
+            transaction.execute(
+                "UPDATE meeting_speakers SET display_name = ?1, revision = ?2
+                  WHERE speaker_id = ?3 AND session_id = ?4",
+                params![
+                    new_name,
+                    to_i64(speaker_revision)?,
+                    id(speaker_id),
+                    id(session_id)
+                ],
+            )?;
+            mark_artifacts_out_of_date(&transaction, session_id)?;
+            let session = session_row(&transaction, session_id)?;
+            let next_revision = session
+                .revision
+                .checked_add(1)
+                .ok_or(StoreError::VoiceInvariant)?;
+            transaction.execute(
+                "UPDATE meeting_sessions SET revision = ?1 WHERE id = ?2",
+                params![to_i64(next_revision)?, id(session_id)],
+            )?;
+            append_event(
+                &transaction,
+                session_id,
+                next_revision,
+                session.phase,
+                session.phase,
+                "speaker_named_from_calendar",
+                None,
+            )?;
+        }
+        rebuild_search_documents_in(&transaction, session_id)?;
         transaction.commit()?;
         Ok(())
     }
@@ -2080,6 +2196,65 @@ pub(super) fn known_voices_in(
             })
             .collect(),
         waiting: unnamed,
+    })
+}
+
+/// Returns the single non-self attendee display name from `meeting_calendar_facts`
+/// when a meeting has exactly one counterpart on the invite.
+fn single_remote_calendar_attendee_in(
+    transaction: &Transaction<'_>,
+    session_id: MeetingSessionId,
+    user_name: Option<&str>,
+) -> Result<Option<String>, StoreError> {
+    let raw: Option<String> = transaction
+        .query_row(
+            "SELECT event_json FROM meeting_calendar_facts WHERE session_id = ?1 LIMIT 1",
+            [id(session_id)],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&raw) else {
+        return Ok(None);
+    };
+    let Some(attendees) = value.get("attendees").and_then(serde_json::Value::as_array) else {
+        return Ok(None);
+    };
+    let mut others = Vec::new();
+    for attendee in attendees {
+        let is_self = attendee
+            .get("isSelf")
+            .or_else(|| attendee.get("is_self"))
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        if is_self {
+            continue;
+        }
+        let name = attendee
+            .get("name")
+            .or_else(|| attendee.get("displayName"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|n| !n.is_empty() && !n.contains('@'));
+        let Some(name) = name else {
+            continue;
+        };
+        if names_user(name, user_name) {
+            continue;
+        }
+        if !others
+            .iter()
+            .any(|seen: &String| seen.eq_ignore_ascii_case(name))
+        {
+            others.push(name.to_owned());
+        }
+    }
+    Ok(if others.len() == 1 {
+        others.into_iter().next()
+    } else {
+        None
     })
 }
 

@@ -808,18 +808,23 @@ fn repair_summary_comparisons(
     let mut index = 0;
     while index < lines.len() {
         let line = &lines[index];
-        let mut cited_sources: Vec<_> = sources.evidence
+        let mut cited_sources: Vec<_> = sources
+            .evidence
             .iter()
             .filter(|source| line.citations.contains(&source.citation.entity_id))
             .collect();
-        let spoken: Vec<_> = cited_sources.iter().map(|source| source.text.as_str()).collect();
+        let spoken: Vec<_> = cited_sources
+            .iter()
+            .map(|source| source.text.as_str())
+            .collect();
         if !crate::meeting::said_and_written::unsupported_comparison(&line.text, &spoken) {
             index += 1;
             continue;
         }
         validate_cited_text(line, sources, "summary")?;
         cited_sources.sort_by_key(|source| source.citation.start_offset_ns);
-        cited_sources.dedup_by(|first, second| first.citation.entity_id == second.citation.entity_id);
+        cited_sources
+            .dedup_by(|first, second| first.citation.entity_id == second.citation.entity_id);
         if lines.len() - 1 + cited_sources.len() > MAX_SUMMARY_LINES {
             return Err(ReplyRule::Count.on("summary"));
         }
@@ -1171,8 +1176,7 @@ pub(super) fn notes(
     prompt: &str,
     check: impl Fn() -> Result<(), RunFailure>,
 ) -> Result<GeneratedMeetingArtifacts, ReadingError> {
-    let source_scope =
-        SourceScope::new(sources).map_err(|()| EngineFailureCause::EvidencePack)?;
+    let source_scope = SourceScope::new(sources).map_err(|()| EngineFailureCause::EvidencePack)?;
     let budget = part_budget(generator, prompt, ARTIFACT_MAX_TOKENS);
     let mut reply_tokens = budget.reply_tokens;
     let mut longest = usize::MAX;
@@ -2249,12 +2253,12 @@ pub(super) fn ledger(
     evidence: &ArtifactEvidence,
     sources: &ReadingSources<'_>,
     speakers: &HashMap<String, &str>,
+    profile_context: &str,
     haystack: &str,
     check: impl Fn() -> Result<(), RunFailure>,
 ) -> Result<MeetingLedger, ReadingError> {
-    let prompt = ledger_system_prompt();
-    let source_scope =
-        SourceScope::new(sources).map_err(|()| EngineFailureCause::EvidencePack)?;
+    let prompt = super::ledger_system_prompt_with_context(profile_context);
+    let source_scope = SourceScope::new(sources).map_err(|()| EngineFailureCause::EvidencePack)?;
     let budget = part_budget(generator, &prompt, LEDGER_MAX_TOKENS);
     let input = ledger_packs(&source_scope, speakers, budget.evidence_bytes)?;
     let mut sections = Vec::with_capacity(input.len());
@@ -2387,7 +2391,15 @@ pub(super) fn dated_decision(text: &str) -> Option<DatedDecision> {
     let (verb, date, again) = words.iter().enumerate().find_map(|(index, word)| {
         if !matches!(
             word.as_str(),
-            "move" | "moves" | "moved" | "shift" | "shifts" | "shifted" | "change" | "changes" | "changed"
+            "move"
+                | "moves"
+                | "moved"
+                | "shift"
+                | "shifts"
+                | "shifted"
+                | "change"
+                | "changes"
+                | "changed"
         ) {
             return None;
         }
@@ -2400,11 +2412,23 @@ pub(super) fn dated_decision(text: &str) -> Option<DatedDecision> {
         }
     })?;
     let months = [
-        "january", "february", "march", "april", "may", "june", "july", "august",
-        "september", "october", "november", "december",
+        "january",
+        "february",
+        "march",
+        "april",
+        "may",
+        "june",
+        "july",
+        "august",
+        "september",
+        "october",
+        "november",
+        "december",
     ];
     if verb < 2
-        || !words.get(date).is_some_and(|month| months.contains(&month.as_str()))
+        || !words
+            .get(date)
+            .is_some_and(|month| months.contains(&month.as_str()))
         || !words
             .get(date + 1)
             .and_then(|day| day.parse::<u8>().ok())
@@ -2458,33 +2482,36 @@ fn discard_superseded_summary_lines(
         .iter()
         .enumerate()
         .map(|(line, text)| {
-            let anchor = trace.iter().find(|entry| {
-                usize::try_from(entry.line).ok() == Some(line)
-            })?;
+            let anchor = trace
+                .iter()
+                .find(|entry| usize::try_from(entry.line).ok() == Some(line))?;
             let words = normalized_words(text);
-            replacements.iter().enumerate().find_map(|(index, replacement)| {
-                let next = (*replacement)?;
-                let old = dated[index].as_ref()?;
-                let new = dated[next].as_ref()?;
-                let phrase = &old.words[..old.date + 2];
-                let suffix = words.strip_prefix(phrase)?;
-                if !decisions[index]
-                    .citations
-                    .iter()
-                    .any(|citation| citation.segment_id == anchor.anchor.segment_id)
-                    || says_words(&words, &new.words[new.date..new.date + 2])
-                    || suffix.iter().any(|word| {
-                        word.bytes().all(|byte| byte.is_ascii_digit())
-                            || matches!(
-                                word.as_str(),
-                                "and" | "or" | "but" | "while" | "then" | "instead" | "because"
-                            )
-                    })
-                {
-                    return None;
-                }
-                Some(next)
-            })
+            replacements
+                .iter()
+                .enumerate()
+                .find_map(|(index, replacement)| {
+                    let next = (*replacement)?;
+                    let old = dated[index].as_ref()?;
+                    let new = dated[next].as_ref()?;
+                    let phrase = &old.words[..old.date + 2];
+                    let suffix = words.strip_prefix(phrase)?;
+                    if !decisions[index]
+                        .citations
+                        .iter()
+                        .any(|citation| citation.segment_id == anchor.anchor.segment_id)
+                        || says_words(&words, &new.words[new.date..new.date + 2])
+                        || suffix.iter().any(|word| {
+                            word.bytes().all(|byte| byte.is_ascii_digit())
+                                || matches!(
+                                    word.as_str(),
+                                    "and" | "or" | "but" | "while" | "then" | "instead" | "because"
+                                )
+                        })
+                    {
+                        return None;
+                    }
+                    Some(next)
+                })
         })
         .collect();
     if stale.iter().all(Option::is_none) {
@@ -2509,7 +2536,10 @@ fn discard_superseded_summary_lines(
                     summary.citations.push(citation.clone());
                 }
             }
-            decision.citations.iter().min_by_key(|citation| citation.start_offset_ns)
+            decision
+                .citations
+                .iter()
+                .min_by_key(|citation| citation.start_offset_ns)
         } else {
             kept.push(text);
             old_trace.map(|entry| &entry.anchor)
@@ -2546,7 +2576,11 @@ fn discard_superseded_decisions(
             if !cited_dated_decision(previous, old, evidence, None) {
                 return None;
             }
-            let Some(end) = previous.citations.iter().map(|citation| citation.end_offset_ns).max()
+            let Some(end) = previous
+                .citations
+                .iter()
+                .map(|citation| citation.end_offset_ns)
+                .max()
             else {
                 return None;
             };
@@ -2556,7 +2590,7 @@ fn discard_superseded_decisions(
                     && old.words[..=old.verb] == new.words[..=new.verb]
                     && old.words[old.date..old.date + 2] != new.words[new.date..new.date + 2]
                     && cited_dated_decision(decision, new, evidence, Some(end)))
-                    .then_some(other)
+                .then_some(other)
             })
         })
         .collect();

@@ -69,6 +69,11 @@ final class OverviewStore {
     /// The Today read waiting out a burst of meeting events.
     @ObservationIgnored private var todayRefresh: Task<Void, Never>?
     @ObservationIgnored private var todayGeneration = 0
+    /// Coalesced meeting-derived refresh so bursts of events don't storm SQLite.
+    @ObservationIgnored private var meetingRefresh: Task<Void, Never>?
+    @ObservationIgnored private var pendingMeetingFeed = false
+    @ObservationIgnored private var pendingMeetingSuggestions = false
+    @ObservationIgnored private var lastActivateRefresh: ContinuousClock.Instant?
 
     init(core: Core) {
         self.core = core
@@ -96,28 +101,16 @@ final class OverviewStore {
             self.modes = snapshot
         }
         // A meeting that finished, gained an artifact, or was removed changes
-        // the recent lists and the meetings column alike; an answered
-        // suggestion arrives as an artifact change with no session.
+        // the recent lists and the meetings column alike; coalesce bursts into
+        // one round-trip instead of firing 5 queries per event.
         core.observe(CoreEvent.overviewMeetingArtifactChanged) { [weak self] _ in
-            guard let self else { return }
-            self.refreshFeed()
-            self.refreshToday()
-            Task { await self.loadMeetingTrend() }
-            Task { await self.loadSuggestions() }
-            Task { await self.loadRecent() }
+            self?.scheduleMeetingRefresh(includeFeed: true, includeSuggestions: true)
         }
         core.observe(CoreEvent.meetingSessionChanged) { [weak self] _ in
-            guard let self else { return }
-            self.refreshToday()
-            Task { await self.loadMeetingTrend() }
-            Task { await self.loadRecent() }
+            self?.scheduleMeetingRefresh(includeFeed: false, includeSuggestions: false)
         }
         core.observe(CoreEvent.overviewMeetingRemoved) { [weak self] _ in
-            guard let self else { return }
-            self.refreshFeed()
-            self.refreshToday()
-            Task { await self.loadMeetingTrend() }
-            Task { await self.loadRecent() }
+            self?.scheduleMeetingRefresh(includeFeed: true, includeSuggestions: false)
         }
         core.observe(CoreEvent.scratchpadChanged) { [weak self] _ in
             Task { await self?.loadRecent() }
@@ -127,12 +120,41 @@ final class OverviewStore {
             self.capturing = activity.state != "idle"
         }
         // The calendar moves while this app is in the back: coming to the
-        // front is the moment to read the week ahead again.
+        // front is the moment to read the week ahead again (throttled so
+        // rapid Cmd-Tabbing does not hammer Calendar/SQLite).
         NotificationCenter.default.addObserver(
             forName: NSApplication.didBecomeActiveNotification, object: nil, queue: nil
         ) { [weak self] _ in
-            Task { await self?.loadUpcoming() }
-            Task { await self?.refreshToday() }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let now = ContinuousClock.now
+                if let last = self.lastActivateRefresh, now - last < .seconds(15) {
+                    return
+                }
+                self.lastActivateRefresh = now
+                await self.loadUpcoming()
+                self.refreshToday()
+            }
+        }
+    }
+
+    private func scheduleMeetingRefresh(includeFeed: Bool, includeSuggestions: Bool) {
+        if includeFeed { pendingMeetingFeed = true }
+        if includeSuggestions { pendingMeetingSuggestions = true }
+        refreshToday()
+        meetingRefresh?.cancel()
+        meetingRefresh = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(450))
+            guard !Task.isCancelled, let self else { return }
+            let wantFeed = self.pendingMeetingFeed
+            let wantSuggestions = self.pendingMeetingSuggestions
+            self.pendingMeetingFeed = false
+            self.pendingMeetingSuggestions = false
+            if wantFeed { self.refreshFeed() }
+            if wantSuggestions { Task { await self.loadSuggestions() } }
+            async let recent: Void = self.loadRecent()
+            async let trend: Void = self.loadMeetingTrend()
+            _ = await (recent, trend)
         }
     }
 

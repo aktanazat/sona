@@ -425,6 +425,7 @@ struct WorkTab: View {
     var icon: String?
     let on: Bool
     let select: () -> Void
+    @Environment(AppModel.self) private var model
 
     var body: some View {
         Button(action: select) {
@@ -442,7 +443,7 @@ struct WorkTab: View {
             .foregroundStyle(on ? Theme.ink : Theme.inkSecondary)
             .padding(.horizontal, 10)
             .frame(height: 28)
-            .background(on ? Theme.control : .clear, in: RoundedRectangle(cornerRadius: Theme.radiusControl))
+            .glassTabPill(model.about.material, on: on)
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -459,6 +460,7 @@ struct TaskListBody<Row: View, Lead: View>: View {
     var scrolls = true
     var add: ((TaskGroup) -> Void)?
     var declineGroup: ((TaskGroup) -> Void)?
+    var muteGroup: ((TaskGroup) -> Void)?
     @ViewBuilder let lead: () -> Lead
     @ViewBuilder let row: (WorkItemRow) -> Row
     @Environment(AppModel.self) private var model
@@ -527,7 +529,8 @@ struct TaskListBody<Row: View, Lead: View>: View {
                             add: group.patch == nil ? nil : add.map { add in { add(group) } },
                             reschedule: group.mark == .bucket(.overdue)
                                 ? { model.perform(.due, on: group.rows.map(\.id)) } : nil,
-                            declineAll: declineGroup.map { decline in { decline(group) } })
+                            declineAll: declineGroup.map { decline in { decline(group) } },
+                            muteGroup: muteGroup.map { mute in { mute(group) } })
                     }
                 }
             }

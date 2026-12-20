@@ -59,12 +59,7 @@ struct TaskPeek: View {
         }
         .frame(width: 480)
         .frame(maxHeight: .infinity)
-        .background {
-            Rectangle()
-                .fill(Theme.elevated)
-                .overlay(alignment: .leading) { Rectangle().fill(Theme.border).frame(width: 1) }
-                .elevation(.high)
-        }
+        .glassInspector(model.about.material)
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Peek at #\(row.number)")
     }

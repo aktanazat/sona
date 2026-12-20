@@ -40,8 +40,38 @@ CREATE TRIGGER planning_triage_clean_delete AFTER DELETE ON planning_tasks BEGIN
     DELETE FROM planning_triage_clean WHERE task_id = old.id;
 END;";
 
+pub(crate) const TRIAGE_MUTE_MIGRATION: &str = "CREATE TABLE planning_triage_muted (
+    id TEXT PRIMARY KEY NOT NULL,
+    pattern TEXT NOT NULL UNIQUE CHECK(length(trim(pattern)) > 0),
+    created_at_ms INTEGER NOT NULL
+);";
+
+/// Returns true when `meeting_title` matches any user-muted triage pattern.
+pub(crate) fn is_meeting_muted(history: &Connection, meeting_title: &str) -> Result<bool> {
+    let exists: bool = history.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'planning_triage_muted')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !exists {
+        return Ok(false);
+    }
+    let title = meeting_title.trim().to_ascii_lowercase();
+    if title.is_empty() {
+        return Ok(false);
+    }
+    let mut stmt = history.prepare_cached("SELECT pattern FROM planning_triage_muted")?;
+    let patterns = stmt
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(patterns
+        .iter()
+        .any(|p| !p.trim().is_empty() && title.contains(&p.trim().to_ascii_lowercase())))
+}
+
 const MAX_TOKENS: i32 = 1600;
 const OMP_DEADLINE: Duration = Duration::from_secs(90);
+const MAX_CONCURRENT_BATCHES: usize = 4;
 const MAX_SUMMARY_CHARS: usize = 900;
 const MIN_TITLE_CHARS: usize = 4;
 const MAX_TITLE_CHARS: usize = 140;
@@ -639,7 +669,13 @@ fn run_omp(omp: &Path, payload: &str) -> Result<String, String> {
 
     let mut command = Command::new(omp);
     command
-        .args(["-p", "--no-tools", "--no-context-files", "--no-session"])
+        .args([
+            "-p",
+            "--no-tools",
+            "--no-context-files",
+            "--no-session",
+            "--thinking=low",
+        ])
         .arg(format!("@{}", prompt_file.display()))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -679,7 +715,7 @@ fn judge_batch(
     generator: Option<&dyn MeetingTextGenerator>,
     fallback_generator: Option<&dyn MeetingTextGenerator>,
     allow_omp: bool,
-    primary_failed: &mut bool,
+    primary_failed: &AtomicBool,
     user_name: Option<&str>,
     batch: &[&Candidate],
     people_names: &[String],
@@ -705,12 +741,12 @@ fn judge_batch(
     let payload = serde_json::to_string(&input).map_err(|e| e.to_string())?;
     let mut last_error: Option<String> = None;
 
-    if !*primary_failed {
+    if !primary_failed.load(Ordering::Relaxed) {
         if let Some(generator) = generator.filter(|g| g.is_available()) {
             match generator.generate(SYSTEM_PROMPT, &payload, MAX_TOKENS, ReplyShape::Json) {
                 Ok(raw_text) => return parse_reply(&raw_text),
                 Err(error) => {
-                    *primary_failed = true;
+                    primary_failed.store(true, Ordering::Relaxed);
                     last_error = Some(format!("{error:?}"));
                 }
             }
@@ -956,13 +992,13 @@ fn clean_with_generator(
         .map(|c| (c.item.id.as_str(), c))
         .collect();
 
-    let mut primary_failed = false;
+    let primary_failed = AtomicBool::new(false);
     for (group_key, batch) in groups {
         match judge_batch(
             options.generator,
             options.fallback_generator,
             options.allow_omp,
-            &mut primary_failed,
+            &primary_failed,
             options.user_name,
             &batch,
             &gathered.people_names,
@@ -1048,7 +1084,7 @@ fn run_phases(
         return Ok((report, touched));
     }
 
-    // Phase 2: judge each meeting group with NO DB lock held.
+    // Phase 2: judge meeting groups in parallel (bounded) with NO DB lock held.
     let mut groups: BTreeMap<String, Vec<&Candidate>> = BTreeMap::new();
     for candidate in &gathered.candidates {
         let key = candidate
@@ -1057,26 +1093,51 @@ fn run_phases(
             .unwrap_or_else(|| "__other__".to_owned());
         groups.entry(key).or_default().push(candidate);
     }
+    let group_list: Vec<(String, Vec<&Candidate>)> = groups.into_iter().collect();
 
+    let primary_failed = AtomicBool::new(false);
     let mut all_checked: Vec<CheckedVerdict> = Vec::new();
-    let mut primary_failed = false;
-    for (group_key, batch) in groups {
-        match judge_batch(
-            options.generator,
-            options.fallback_generator,
-            options.allow_omp,
-            &mut primary_failed,
-            options.user_name,
-            &batch,
-            &gathered.people_names,
-        ) {
-            Ok(raw) => {
-                let (checked, skipped) = validate_verdicts(raw, &batch, &gathered.people_lookup);
-                report.skipped.extend(skipped);
-                all_checked.extend(checked);
-            }
-            Err(error) => {
-                report.skipped.push(format!("{group_key}: {error}"));
+    for chunk in group_list.chunks(MAX_CONCURRENT_BATCHES) {
+        let results: Vec<(String, &[&Candidate], Result<Vec<ModelVerdict>, String>)> =
+            std::thread::scope(|scope| {
+                let handles: Vec<_> = chunk
+                    .iter()
+                    .map(|(group_key, batch)| {
+                        let primary_failed = &primary_failed;
+                        let people_names = &gathered.people_names;
+                        let generator = options.generator;
+                        let fallback_generator = options.fallback_generator;
+                        let allow_omp = options.allow_omp;
+                        let user_name = options.user_name;
+                        scope.spawn(move || {
+                            let res = judge_batch(
+                                generator,
+                                fallback_generator,
+                                allow_omp,
+                                primary_failed,
+                                user_name,
+                                batch,
+                                people_names,
+                            );
+                            (group_key.clone(), batch.as_slice(), res)
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .filter_map(|handle| handle.join().ok())
+                    .collect()
+            });
+        for (group_key, batch, outcome) in results {
+            match outcome {
+                Ok(raw) => {
+                    let (checked, skipped) = validate_verdicts(raw, batch, &gathered.people_lookup);
+                    report.skipped.extend(skipped);
+                    all_checked.extend(checked);
+                }
+                Err(error) => {
+                    report.skipped.push(format!("{group_key}: {error}"));
+                }
             }
         }
     }
@@ -1263,6 +1324,73 @@ pub async fn work_triage_clean(
     force: Option<bool>,
 ) -> Result<TriageCleanReport, String> {
     run(&app, false, force.unwrap_or(false)).await
+}
+
+/// Mutes future triage intake from meetings whose title contains `pattern`,
+/// and declines any `decline_ids` currently waiting in Triage.
+#[tauri::command]
+#[specta::specta]
+pub async fn work_triage_mute(
+    app: AppHandle,
+    history: State<'_, Arc<HistoryManager>>,
+    pattern: String,
+    decline_ids: Option<Vec<String>>,
+) -> Result<u32, String> {
+    let trimmed = pattern.trim().to_owned();
+    if trimmed.is_empty() {
+        return Err("A meeting pattern cannot be empty.".to_owned());
+    }
+    let now = now_ms();
+    let ids = decline_ids.unwrap_or_default();
+    let meetings = app
+        .try_state::<Arc<MeetingSessionManager>>()
+        .map(|m| m.inner().clone());
+    let store = match meetings.as_ref() {
+        Some(m) => m.store().await.ok(),
+        None => None,
+    };
+
+    let apply =
+        |history_conn: &Connection, meetings_conn: Option<&Connection>| -> Result<Vec<WorkItem>> {
+            history_conn.execute(
+                "INSERT INTO planning_triage_muted (id, pattern, created_at_ms)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(pattern) DO NOTHING",
+                params![Uuid::new_v4().to_string(), trimmed, now],
+            )?;
+            let mut declined = Vec::new();
+            for task_id in &ids {
+                if let Ok(item) = items::item(history_conn, task_id) {
+                    if item.status == WorkStatus::Triage {
+                        let (after, _) = sync::decline(
+                            history_conn,
+                            meetings_conn,
+                            &item,
+                            Some(&format!("Muted meeting pattern: {trimmed}")),
+                            WorkActor::Me,
+                            now,
+                        )?;
+                        declined.push(after);
+                    }
+                }
+            }
+            Ok(declined)
+        };
+
+    let declined = match store.as_deref() {
+        Some(store) => in_both(store, &history, |hc, mc| apply(hc, Some(mc))),
+        None => history.with_connection(|hc| apply(hc, None)),
+    }
+    .map_err(|e| format!("{e:#}"))?;
+
+    if !declined.is_empty() {
+        let mut effects = Effects::default();
+        for item in &declined {
+            effects.item(item);
+        }
+        tell(&app, &effects);
+    }
+    Ok(u32::try_from(declined.len()).unwrap_or(u32::MAX))
 }
 
 #[cfg(test)]
@@ -1587,5 +1715,67 @@ mod tests {
         });
         assert_eq!(second.examined, 0);
         assert_eq!(fake.calls.load(AtomicOrdering::SeqCst), 1);
+    }
+
+    #[test]
+    fn muted_meeting_skips_new_triage_intake_while_allowing_other_meetings() {
+        let (_dir, meetings) = workflow_core_tests::store();
+        let muted_session = workflow_core_tests::meeting(&meetings, "Weekly Standup", NOW);
+        let active_session = workflow_core_tests::meeting(&meetings, "Design Review", NOW + 1_000);
+        let history = Connection::open_in_memory().expect("history db");
+        schema::apply_all(&history).expect("schema");
+
+        assert!(!is_meeting_muted(&history, "Weekly Standup").expect("check unmuted"));
+        history
+            .execute(
+                "INSERT INTO planning_triage_muted (id, pattern, created_at_ms)
+                 VALUES (?1, ?2, ?3)",
+                params!["mute-1", "weekly standup", NOW],
+            )
+            .expect("insert mute");
+        assert!(is_meeting_muted(&history, "  Weekly Standup ").expect("check muted"));
+        assert!(!is_meeting_muted(&history, "Design Review").expect("check other"));
+
+        workflow_core_tests::transcript_segments(
+            &meetings,
+            muted_session,
+            &["I will send the updated roadmap slides tomorrow."],
+        );
+        loops_tests::file_ledger(
+            &meetings,
+            muted_session,
+            ledger_with(vec![(
+                "Aktan",
+                "Send updated roadmap slides tomorrow",
+                LedgerFirmness::Firm,
+                "I will send the updated roadmap slides tomorrow.",
+            )]),
+        );
+
+        workflow_core_tests::transcript_segments(
+            &meetings,
+            active_session,
+            &["I will share the CAD measurements by Friday."],
+        );
+        loops_tests::file_ledger(
+            &meetings,
+            active_session,
+            ledger_with(vec![(
+                "Aktan",
+                "Share CAD measurements by Friday",
+                LedgerFirmness::Firm,
+                "I will share the CAD measurements by Friday.",
+            )]),
+        );
+
+        with_mc(&meetings, |mc| {
+            sync::take_in_meeting(&history, mc, muted_session, Some("Aktan"), NOW + 2_000)?;
+            sync::take_in_meeting(&history, mc, active_session, Some("Aktan"), NOW + 2_500)?;
+            Ok(())
+        });
+
+        let all = items::items(&history, true).expect("items");
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].title, "Share CAD measurements by Friday");
     }
 }

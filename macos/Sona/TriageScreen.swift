@@ -256,8 +256,11 @@ private struct VoiceTriageBar: View {
             Button("Stop") { voice.stop() }
                 .buttonStyle(QuietButton(compact: true))
         }
-        .padding(.horizontal, 16)
+        .padding(.horizontal, 14)
         .padding(.vertical, 8)
+        .floatingPanel(model.about.material, cornerRadius: Theme.radiusCard)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 6)
     }
 }
 
@@ -422,6 +425,20 @@ private struct TriageList: View {
                 declineGroup: { group in
                     model.perform(.decline, on: group.rows.map(\.id))
                 },
+                muteGroup: { group in
+                    guard group.title != "Not from a meeting", group.title != "A meeting" else { return }
+                    let ids = group.rows.map(\.id)
+                    let title = group.title
+                    Task {
+                        let result = await model.work.muteTriageMeeting(title, declineIds: ids)
+                        switch result {
+                        case .success:
+                            model.workFocus.announce("Muted future triage items from “\(title)”.", undoes: false)
+                        case let .failure(error):
+                            model.workFocus.announce(error.localizedDescription, undoes: false)
+                        }
+                    }
+                },
                 lead: {
                     if !documents.isEmpty { DocumentProposals(proposals: documents) }
                     if !proposed.isEmpty { TriageProposals(rows: proposed) }
@@ -462,9 +479,11 @@ private struct TriageList: View {
                             }
                             .buttonStyle(.quiet)
                         }
-                        .padding(.horizontal, 22)
+                        .padding(.horizontal, 16)
                         .padding(.vertical, 8)
-                        .background(Theme.inset.opacity(0.6))
+                        .floatingPanel(model.about.material, cornerRadius: Theme.radiusControl + 2)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 6)
                     }
                 }
             ) { item in

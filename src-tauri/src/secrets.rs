@@ -365,6 +365,10 @@ fn write_and_verify_native_secret(
 
 struct NativeSecretBackend {
     service: String,
+    /// In-memory zeroizing read-through cache so hot paths (such as relay
+    /// request signing) do not hit macOS Keychain IPC on every call. Updated
+    /// on writes and deletes; `None` caches an explicit `NotFound`.
+    cache: std::sync::RwLock<std::collections::HashMap<String, Option<Zeroizing<String>>>>,
 }
 
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
@@ -372,6 +376,7 @@ impl NativeSecretBackend {
     fn new(service: impl Into<String>) -> Self {
         Self {
             service: service.into(),
+            cache: std::sync::RwLock::new(std::collections::HashMap::new()),
         }
     }
 
@@ -383,27 +388,56 @@ impl NativeSecretBackend {
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 impl SecretBackend for NativeSecretBackend {
     fn read(&self, account: &str) -> Result<SecretRead, SecretStoreError> {
-        let entry = self.entry(account)?;
-        match entry.get_password() {
-            Ok(secret) => Ok(SecretRead::Found(SecretValue::new(secret))),
-            Err(keyring::Error::NoEntry) => Ok(SecretRead::NotFound),
-            Err(error) => Err(map_keyring_error(error)),
+        if let Ok(guard) = self.cache.read() {
+            if let Some(cached) = guard.get(account) {
+                return Ok(match cached {
+                    Some(secret) => SecretRead::Found(SecretValue::new(secret.as_str().to_owned())),
+                    None => SecretRead::NotFound,
+                });
+            }
         }
+        let entry = self.entry(account)?;
+        let result = match entry.get_password() {
+            Ok(secret) => {
+                if let Ok(mut guard) = self.cache.write() {
+                    guard.insert(account.to_owned(), Some(Zeroizing::new(secret.clone())));
+                }
+                Ok(SecretRead::Found(SecretValue::new(secret)))
+            }
+            Err(keyring::Error::NoEntry) => {
+                if let Ok(mut guard) = self.cache.write() {
+                    guard.insert(account.to_owned(), None);
+                }
+                Ok(SecretRead::NotFound)
+            }
+            Err(error) => Err(map_keyring_error(error)),
+        };
+        result
     }
 
     fn write(&self, account: &str, secret: &str) -> Result<(), SecretStoreError> {
         self.entry(account)?
             .set_password(secret)
-            .map_err(map_keyring_error)
+            .map_err(map_keyring_error)?;
+        if let Ok(mut guard) = self.cache.write() {
+            guard.insert(account.to_owned(), Some(Zeroizing::new(secret.to_owned())));
+        }
+        Ok(())
     }
 
     fn delete(&self, account: &str) -> Result<DeleteResult, SecretStoreError> {
         let entry = self.entry(account)?;
-        match entry.delete_credential() {
+        let result = match entry.delete_credential() {
             Ok(()) => Ok(DeleteResult::Deleted),
             Err(keyring::Error::NoEntry) => Ok(DeleteResult::NotFound),
             Err(error) => Err(map_keyring_error(error)),
+        };
+        if result.is_ok() {
+            if let Ok(mut guard) = self.cache.write() {
+                guard.insert(account.to_owned(), None);
+            }
         }
+        result
     }
 }
 

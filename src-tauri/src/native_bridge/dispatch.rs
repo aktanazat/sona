@@ -5435,6 +5435,20 @@ pub(super) async fn call(
                 .await,
             )
         }
+        "work_triage_mute" => {
+            let mut args = Args::parse(params)?;
+            let pattern: String = args.take("pattern")?;
+            let decline_ids: Option<Vec<String>> = args.take("declineIds")?;
+            reply(
+                crate::planning::work::triage_clean::work_triage_mute(
+                    app.clone(),
+                    app.state(),
+                    pattern,
+                    decline_ids,
+                )
+                .await,
+            )
+        }
         "work_mark_duplicate" => {
             let mut args = Args::parse(params)?;
             let operation_id = args.take("operationId")?;

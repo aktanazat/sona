@@ -479,6 +479,12 @@ fn open_keyed(path: &Path, key: &DatabaseKey) -> Result<Connection> {
             row.get::<_, i64>(0)
         })
         .context("history database could not be read with the stored key")?;
+    connection.execute_batch(
+        "PRAGMA busy_timeout = 5000;
+         PRAGMA synchronous = NORMAL;
+         PRAGMA cache_size = -32768;
+         PRAGMA temp_store = MEMORY;",
+    )?;
     Ok(connection)
 }
 

@@ -19,6 +19,7 @@ final class EveningStore {
     /// A read that lands after a newer one started is stale.
     @ObservationIgnored private var generation = 0
     @ObservationIgnored private var refresh: Task<Void, Never>?
+    @ObservationIgnored private var lastActivateRefresh: ContinuousClock.Instant?
 
     init(core: Core) {
         self.core = core
@@ -36,11 +37,20 @@ final class EveningStore {
         ] {
             core.observe(event) { [weak self] _ in self?.refreshSoon() }
         }
-        // A new day starts while the app is in the back.
+        // A new day starts while the app is in the back (throttled so rapid
+        // Cmd-Tabbing does not re-query evening summary).
         NotificationCenter.default.addObserver(
             forName: NSApplication.didBecomeActiveNotification, object: nil, queue: nil
         ) { [weak self] _ in
-            Task { await self?.refreshSoon() }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                let now = ContinuousClock.now
+                if let last = self.lastActivateRefresh, now - last < .seconds(20) {
+                    return
+                }
+                self.lastActivateRefresh = now
+                self.refreshSoon()
+            }
         }
     }
 

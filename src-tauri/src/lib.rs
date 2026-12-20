@@ -2196,6 +2196,7 @@ pub fn run(cli_args: CliArgs) {
             planning::work::work_triage_accept,
             planning::work::work_triage_decline,
             planning::work::triage_clean::work_triage_clean,
+            planning::work::triage_clean::work_triage_mute,
             planning::work::work_mark_duplicate,
             planning::work::work_relation_add,
             planning::work::work_relation_remove,

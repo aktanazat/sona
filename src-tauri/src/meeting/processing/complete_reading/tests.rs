@@ -12,7 +12,12 @@ mod tests {
         check: impl Fn() -> Result<(), RunFailure>,
     ) -> Result<GeneratedMeetingArtifacts, ReadingError> {
         super::super::notes(
-            generator, evidence, &ReadingSources::new(&evidence.transcript), speakers, prompt, check,
+            generator,
+            evidence,
+            &ReadingSources::new(&evidence.transcript),
+            speakers,
+            prompt,
+            check,
         )
     }
 
@@ -24,7 +29,12 @@ mod tests {
         check: impl Fn() -> Result<(), RunFailure>,
     ) -> Result<MeetingLedger, ReadingError> {
         super::super::ledger(
-            generator, evidence, &ReadingSources::new(&evidence.transcript), speakers, haystack,
+            generator,
+            evidence,
+            &ReadingSources::new(&evidence.transcript),
+            speakers,
+            "",
+            haystack,
             check,
         )
     }
@@ -303,11 +313,17 @@ mod tests {
             }
         };
         let notes = GeneratedMeetingArtifacts {
-            summary: cited("The launch was March 14 and is now March 21; lighting cost $40,000.", 1),
+            summary: cited(
+                "The launch was March 14 and is now March 21; lighting cost $40,000.",
+                1,
+            ),
             summary_trace: Vec::new(),
             outline: Vec::new(),
             decisions: vec![
-                cited("The public launch of the harbour map moves again to March 21", 1),
+                cited(
+                    "The public launch of the harbour map moves again to March 21",
+                    1,
+                ),
                 cited("The public launch of the harbour map moves to March 14", 0),
                 cited("The lighting cap is 30,000", 2),
             ],
@@ -341,7 +357,11 @@ mod tests {
         let summary = notes.summary.text.clone();
         confirm_dated_decisions(&evidence, &mut notes);
         assert_eq!(
-            notes.decisions.iter().map(|item| item.text.as_str()).collect::<Vec<_>>(),
+            notes
+                .decisions
+                .iter()
+                .map(|item| item.text.as_str())
+                .collect::<Vec<_>>(),
             [
                 "The public launch of the harbour map moves again to March 21",
                 "The lighting cap is 30,000",
@@ -353,7 +373,13 @@ mod tests {
 
     #[test]
     fn a_dated_decision_stays_without_a_supported_later_revision() {
-        for case in ["different subject", "conditional", "earlier", "same date", "marked"] {
+        for case in [
+            "different subject",
+            "conditional",
+            "earlier",
+            "same date",
+            "marked",
+        ] {
             let (mut evidence, mut notes) = dated_decisions();
             match case {
                 "different subject" => {
@@ -362,7 +388,8 @@ mod tests {
                 }
                 "conditional" => {
                     evidence.transcript[1].text =
-                        "If the public launch of the harbour map moves again to March 21.".to_string();
+                        "If the public launch of the harbour map moves again to March 21."
+                            .to_string();
                 }
                 "earlier" => {
                     notes.decisions[0].citations[0].start_offset_ns = 0;
@@ -396,12 +423,22 @@ mod tests {
             "The harbour map launch date moved to March 21.",
             "The public launch of the harbour map moves to March 14 after initial change",
             "The LED fixtures cost $40,000.",
-        ].join("\n");
+        ]
+        .join("\n");
         notes.summary.citations = vec![latest.clone(), old.clone(), lighting.clone()];
         notes.summary_trace = vec![
-            SummaryLineTrace { line: 0, anchor: latest.clone() },
-            SummaryLineTrace { line: 1, anchor: old },
-            SummaryLineTrace { line: 2, anchor: lighting.clone() },
+            SummaryLineTrace {
+                line: 0,
+                anchor: latest.clone(),
+            },
+            SummaryLineTrace {
+                line: 1,
+                anchor: old,
+            },
+            SummaryLineTrace {
+                line: 2,
+                anchor: lighting.clone(),
+            },
         ];
 
         confirm_dated_decisions(&evidence, &mut notes);
@@ -413,8 +450,14 @@ mod tests {
         assert_eq!(
             notes.summary_trace,
             [
-                SummaryLineTrace { line: 0, anchor: latest },
-                SummaryLineTrace { line: 1, anchor: lighting },
+                SummaryLineTrace {
+                    line: 0,
+                    anchor: latest
+                },
+                SummaryLineTrace {
+                    line: 1,
+                    anchor: lighting
+                },
             ]
         );
         assert_eq!(notes.summary.citations.len(), 3);
@@ -427,7 +470,10 @@ mod tests {
         let old = notes.decisions[1].citations[0].clone();
         notes.summary.text = "The public launch of the harbour map moves to March 14".to_string();
         notes.summary.citations = vec![old.clone()];
-        notes.summary_trace = vec![SummaryLineTrace { line: 0, anchor: old }];
+        notes.summary_trace = vec![SummaryLineTrace {
+            line: 0,
+            anchor: old,
+        }];
 
         confirm_dated_decisions(&evidence, &mut notes);
 
@@ -435,7 +481,13 @@ mod tests {
             notes.summary.text,
             "The public launch of the harbour map moves again to March 21"
         );
-        assert_eq!(notes.summary_trace, [SummaryLineTrace { line: 0, anchor: latest.clone() }]);
+        assert_eq!(
+            notes.summary_trace,
+            [SummaryLineTrace {
+                line: 0,
+                anchor: latest.clone()
+            }]
+        );
         assert!(notes.summary.citations.contains(&latest));
     }
 
@@ -458,21 +510,37 @@ mod tests {
             let latest = notes.decisions[2].citations[0].clone();
             notes.summary.text = notes.decisions[0].text.clone();
             notes.summary.citations = vec![original.clone()];
-            notes.summary_trace = vec![SummaryLineTrace { line: 0, anchor: original }];
+            notes.summary_trace = vec![SummaryLineTrace {
+                line: 0,
+                anchor: original,
+            }];
 
             confirm_dated_decisions(&evidence, &mut notes);
 
             assert_eq!(notes.summary.text, final_text, "marked: {marked}");
-            let decisions: Vec<_> = notes.decisions.iter().map(|item| item.text.as_str()).collect();
+            let decisions: Vec<_> = notes
+                .decisions
+                .iter()
+                .map(|item| item.text.as_str())
+                .collect();
             if marked {
                 assert_eq!(
                     decisions,
-                    ["The public launch of the harbour map moves again to March 21", final_text]
+                    [
+                        "The public launch of the harbour map moves again to March 21",
+                        final_text
+                    ]
                 );
             } else {
                 assert_eq!(decisions, [final_text]);
             }
-            assert_eq!(notes.summary_trace, [SummaryLineTrace { line: 0, anchor: latest.clone() }]);
+            assert_eq!(
+                notes.summary_trace,
+                [SummaryLineTrace {
+                    line: 0,
+                    anchor: latest.clone()
+                }]
+            );
             assert!(notes.summary.citations.contains(&latest));
         }
     }
@@ -480,15 +548,27 @@ mod tests {
     #[test]
     fn historical_or_untraced_summary_details_are_not_discarded() {
         for (text, traced) in [
-            ("The public launch of the harbour map moves to March 14 and later to March 21", true),
-            ("The public launch of the harbour map moves to March 14 and lighting cost $40,000", true),
-            ("The public launch of the harbour map moves to March 14", false),
+            (
+                "The public launch of the harbour map moves to March 14 and later to March 21",
+                true,
+            ),
+            (
+                "The public launch of the harbour map moves to March 14 and lighting cost $40,000",
+                true,
+            ),
+            (
+                "The public launch of the harbour map moves to March 14",
+                false,
+            ),
         ] {
             let (evidence, mut notes) = dated_decisions();
             let old = notes.decisions[1].citations[0].clone();
             notes.summary.text = text.to_string();
             notes.summary_trace = if traced {
-                vec![SummaryLineTrace { line: 0, anchor: old }]
+                vec![SummaryLineTrace {
+                    line: 0,
+                    anchor: old,
+                }]
             } else {
                 Vec::new()
             };
@@ -511,7 +591,10 @@ mod tests {
             artifact_system_prompt(&evidence.template, false, MeetingNotesLanguage::default());
         let sources = ReadingSources::new(&evidence.transcript);
         let speakers = HashMap::new();
-        let notes = super::super::notes(&generator, &evidence, &sources, &speakers, &prompt, || Ok(()))
+        let notes =
+            super::super::notes(&generator, &evidence, &sources, &speakers, &prompt, || {
+                Ok(())
+            })
             .expect("complete notes");
         assert_eq!(notes.decisions.len(), 3);
         assert_eq!(
@@ -531,7 +614,13 @@ mod tests {
         let haystack =
             ledger::fold_haystack(evidence.transcript.iter().map(|item| item.text.as_str()));
         let ledger = super::super::ledger(
-            &generator, &evidence, &sources, &speakers, &haystack, || Ok(()),
+            &generator,
+            &evidence,
+            &sources,
+            &speakers,
+            "",
+            &haystack,
+            || Ok(()),
         )
         .expect("complete ledger");
         assert_eq!(
@@ -1011,13 +1100,8 @@ mod tests {
                 citations: vec![evidence.transcript[0].citation.entity_id.clone()],
             },
         };
-        let section = validate_artifact_output(
-            &raw,
-            &sources,
-            &HashMap::new(),
-            &evidence.template,
-        )
-        .expect("valid independently cited summary lines");
+        let section = validate_artifact_output(&raw, &sources, &HashMap::new(), &evidence.template)
+            .expect("valid independently cited summary lines");
         let rows = notes_facts(&raw.summary, &section, &scope).expect("validated notes facts");
         let packed = packs(rows, "{\"section_facts\":[", "]}", 2_000, Fill::Even)
             .expect("individual summary lines fit even when their joined display block does not");
@@ -2052,13 +2136,9 @@ mod tests {
                 "risks": risks, "follow_up_draft": cited(0, "Share the plan.")
             }))
             .expect("section notes");
-            let content = validate_artifact_output(
-                &raw,
-                &sources,
-                &HashMap::new(),
-                &evidence.template,
-            )
-            .expect("cited section notes");
+            let content =
+                validate_artifact_output(&raw, &sources, &HashMap::new(), &evidence.template)
+                    .expect("cited section notes");
             (raw.summary, content)
         };
         let design = || cited(0, "The team chose the blue design.");
@@ -2104,13 +2184,9 @@ mod tests {
                 "follow_up_draft": {"text": "Share the plan.", "citations": [id]}
             }))
             .expect("section notes");
-            let content = validate_artifact_output(
-                &raw,
-                &sources,
-                &HashMap::new(),
-                &evidence.template,
-            )
-            .expect("cited section notes");
+            let content =
+                validate_artifact_output(&raw, &sources, &HashMap::new(), &evidence.template)
+                    .expect("cited section notes");
             (raw.summary, content)
         };
         let content = joined_as_written(
@@ -2562,13 +2638,8 @@ mod tests {
         }))
         .expect("returning decision fixture");
         let sources = ReadingSources::new(&evidence.transcript);
-        let section = validate_artifact_output(
-            &raw,
-            &sources,
-            &HashMap::new(),
-            &evidence.template,
-        )
-        .expect("cited returning decisions");
+        let section = validate_artifact_output(&raw, &sources, &HashMap::new(), &evidence.template)
+            .expect("cited returning decisions");
         let scope = SourceScope::new(&sources).expect("original sources");
         let decisions: Vec<Value> = notes_facts(&raw.summary, &section, &scope)
             .expect("chronological note facts")
@@ -2615,13 +2686,8 @@ mod tests {
         }))
         .expect("separately cited narrative fixture");
         let sources = ReadingSources::new(&evidence.transcript);
-        let section = validate_artifact_output(
-            &raw,
-            &sources,
-            &HashMap::new(),
-            &evidence.template,
-        )
-        .expect("valid narrative");
+        let section = validate_artifact_output(&raw, &sources, &HashMap::new(), &evidence.template)
+            .expect("valid narrative");
         let scope = SourceScope::new(&sources).expect("original sources");
         let rows: Vec<Value> = notes_facts(&raw.summary, &section, &scope)
             .expect("compacted narrative facts")
@@ -3067,7 +3133,9 @@ mod tests {
         let positions = [0, 1].into_iter().collect();
         let notes_ids = serde_json::to_value(SourceIndexes(&notes, &positions)).unwrap();
         let mut restored = citation_ids(&notes_ids);
-        notes.restore_ids(&mut restored).expect("notes group exists");
+        notes
+            .restore_ids(&mut restored)
+            .expect("notes group exists");
         assert_eq!(restored, source_ids(&evidence));
 
         let mut reply: RawLedgerOutput = serde_json::from_value(json!({

@@ -409,6 +409,7 @@ pub(crate) static MIGRATIONS: &[M] = &[
         CREATE TRIGGER sorter_deletion_update AFTER UPDATE ON scratch_phone_thought_deletions BEGIN UPDATE history_phone_snapshot_revisions SET sorter=sorter+1; END;
         CREATE TRIGGER sorter_deletion_delete AFTER DELETE ON scratch_phone_thought_deletions BEGIN UPDATE history_phone_snapshot_revisions SET sorter=sorter+1; END;"),
     M::up(crate::planning::work::triage_clean::TRIAGE_CLEAN_MIGRATION),
+    M::up(crate::planning::work::triage_clean::TRIAGE_MUTE_MIGRATION),
 ];
 
 const MAX_HISTORY_PAGE_SIZE: usize = 100;

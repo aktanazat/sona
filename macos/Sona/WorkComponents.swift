@@ -469,6 +469,8 @@ struct TaskGroupHeader: View {
     var reschedule: (() -> Void)?
     /// Declines every triage task in this meeting group.
     var declineAll: (() -> Void)?
+    /// Declines and permanently mutes future triage intake from this meeting title.
+    var muteGroup: (() -> Void)?
     @State private var hovering = false
 
     var body: some View {
@@ -505,6 +507,14 @@ struct TaskGroupHeader: View {
                 Button("Reschedule all", action: reschedule)
                 .buttonStyle(QuietButton(compact: true))
                 .accessibilityLabel("Reschedule all overdue")
+            }
+            if let muteGroup {
+                Button("Mute", action: muteGroup)
+                    .buttonStyle(QuietButton(compact: true))
+                    .opacity(hovering ? 1 : 0)
+                    .hoverFade(hovering)
+                    .help("Decline and mute future triage items from \(group.title)")
+                    .accessibilityLabel("Mute \(group.title)")
             }
             if let declineAll {
                 Button("Decline all", action: declineAll)
@@ -781,14 +791,9 @@ struct UndoToast: View {
     private func toast<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
         HStack(spacing: 12) { content() }
             .padding(.leading, 14)
-            .padding(.trailing, 8)
+            .padding(.trailing, 10)
             .frame(height: Theme.listRow)
-            .background {
-                RoundedRectangle(cornerRadius: Theme.radiusCard, style: .continuous)
-                    .fill(Theme.elevated)
-                    .overlay(RoundedRectangle(cornerRadius: Theme.radiusCard, style: .continuous).strokeBorder(Theme.border, lineWidth: 1))
-                    .elevation(.medium)
-            }
+            .floatingControl(model.about.material)
             .transition(reduceMotion ? .opacity : .opacity.combined(with: .offset(y: 8)))
     }
 }

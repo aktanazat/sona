@@ -18,9 +18,38 @@ use crate::agent_panel::protocol::SONA_MODEL_ALIAS;
 use crate::agent_panel::{self, ChatTurnError};
 use std::borrow::Cow;
 use std::future::Future;
-use std::sync::mpsc;
-use std::time::Duration;
+use std::sync::{mpsc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
 use tauri::AppHandle;
+
+/// How long an unreachable relay is bypassed before probing it again.
+const RELAY_BACKOFF: Duration = Duration::from_secs(180);
+
+/// `(relay_url, backoff_until)` for the last unreachable relay attempt so
+/// background jobs do not burn 30-40s per request against a down host.
+static RELAY_CIRCUIT: LazyLock<Mutex<Option<(String, Instant)>>> =
+    LazyLock::new(|| Mutex::new(None));
+
+fn circuit_open(url: &str) -> bool {
+    let Ok(guard) = RELAY_CIRCUIT.lock() else {
+        return false;
+    };
+    matches!(guard.as_ref(), Some((tripped, until)) if tripped == url && Instant::now() < *until)
+}
+
+fn trip_circuit(url: String) {
+    if let Ok(mut guard) = RELAY_CIRCUIT.lock() {
+        *guard = Some((url, Instant::now() + RELAY_BACKOFF));
+    }
+}
+
+fn reset_circuit(url: &str) {
+    if let Ok(mut guard) = RELAY_CIRCUIT.lock() {
+        if guard.as_ref().is_some_and(|(tripped, _)| tripped == url) {
+            *guard = None;
+        }
+    }
+}
 
 /// What an artifact records as the engine that wrote it. Stable, and hashed
 /// into every generation key, so it may not change without retiring every
@@ -199,6 +228,9 @@ fn relay_model_version(relay_url: Option<&str>) -> Cow<'static, str> {
 
 impl MeetingTextGenerator for RelayTextGenerator {
     fn is_available(&self) -> bool {
+        if self.relay_url().as_deref().is_some_and(circuit_open) {
+            return false;
+        }
         self.app
             .as_ref()
             .is_some_and(agent_panel::relay_is_reachable)
@@ -241,6 +273,10 @@ impl MeetingTextGenerator for RelayTextGenerator {
         shape: ReplyShape,
     ) -> Result<String, MeetingTextGenerationError> {
         let _ = max_tokens;
+        let url = self.relay_url();
+        if url.as_deref().is_some_and(circuit_open) {
+            return Err(MeetingTextGenerationError::Unreachable);
+        }
         let app = self
             .app
             .clone()
@@ -258,10 +294,18 @@ impl MeetingTextGenerator for RelayTextGenerator {
             )
             .await
         };
-        match join_turn(turn, RELAY_JOIN_TIMEOUT) {
+        let outcome = match join_turn(turn, RELAY_JOIN_TIMEOUT) {
             Some(answer) => answer.map_err(generation_error),
             None => Err(MeetingTextGenerationError::Unreachable),
+        };
+        if let Some(url) = url {
+            match &outcome {
+                Ok(_) => reset_circuit(&url),
+                Err(MeetingTextGenerationError::Unreachable) => trip_circuit(url),
+                Err(_) => {}
+            }
         }
+        outcome
     }
 }
 

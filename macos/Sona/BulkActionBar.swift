@@ -17,12 +17,7 @@ struct BulkActionBar: View {
             bar(compact: true, ids: ids, rows: rows, summary: summary)
         }
         .padding(6)
-        .background {
-            RoundedRectangle(cornerRadius: Theme.radiusCard)
-                .fill(Theme.elevated)
-                .overlay(RoundedRectangle(cornerRadius: Theme.radiusCard).strokeBorder(Theme.border, lineWidth: 1))
-                .elevation(.medium)
-        }
+        .floatingPanel(model.about.material, cornerRadius: Theme.radiusCard + 4)
         .accessibilityElement(children: .contain)
         .accessibilityLabel("Selected tasks")
     }
