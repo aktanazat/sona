@@ -506,7 +506,7 @@ private struct TriageList: View {
         }
         let dueRank = row.dueAtMs == nil ? 1 : 0
         let prioRank = TaskPriority(row.priority).rank
-        let firmRank = row.sourceFirmness == "soft" ? 1 : 0
+        let firmRank = row.sourceFirmness?.lowercased() == "soft" ? 1 : 0
         let at = inMeeting ? (row.sourceAtMs ?? row.createdAtMs) : row.createdAtMs
         return (dirRank, dueRank, prioRank, firmRank, at, row.number)
     }

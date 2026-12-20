@@ -41,7 +41,6 @@ CREATE TRIGGER planning_triage_clean_delete AFTER DELETE ON planning_tasks BEGIN
 END;";
 
 const MAX_TOKENS: i32 = 1600;
-const OMP_MODEL: &str = "anthropic/claude-haiku-4-5";
 const OMP_DEADLINE: Duration = Duration::from_secs(90);
 const MAX_SUMMARY_CHARS: usize = 900;
 const MIN_TITLE_CHARS: usize = 4;
@@ -313,6 +312,8 @@ struct CleanOptions<'a> {
     user_name: Option<&'a str>,
     only_meeting: Option<MeetingSessionId>,
     generator: Option<&'a dyn MeetingTextGenerator>,
+    fallback_generator: Option<&'a dyn MeetingTextGenerator>,
+    allow_omp: bool,
     dry_run: bool,
     force: bool,
     now: i64,
@@ -638,14 +639,7 @@ fn run_omp(omp: &Path, payload: &str) -> Result<String, String> {
 
     let mut command = Command::new(omp);
     command
-        .args([
-            "-p",
-            "--no-tools",
-            "--no-context-files",
-            "--no-session",
-            "--model",
-            OMP_MODEL,
-        ])
+        .args(["-p", "--no-tools", "--no-context-files", "--no-session"])
         .arg(format!("@{}", prompt_file.display()))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -683,6 +677,9 @@ fn run_omp(omp: &Path, payload: &str) -> Result<String, String> {
 
 fn judge_batch(
     generator: Option<&dyn MeetingTextGenerator>,
+    fallback_generator: Option<&dyn MeetingTextGenerator>,
+    allow_omp: bool,
+    primary_failed: &mut bool,
     user_name: Option<&str>,
     batch: &[&Candidate],
     people_names: &[String],
@@ -706,16 +703,41 @@ fn judge_batch(
             .collect(),
     };
     let payload = serde_json::to_string(&input).map_err(|e| e.to_string())?;
-    let raw_text = if let Some(generator) = generator.filter(|g| g.is_available()) {
-        generator
-            .generate(SYSTEM_PROMPT, &payload, MAX_TOKENS, ReplyShape::Json)
-            .map_err(|e| format!("{e:?}"))?
-    } else if let Some(omp) = find_omp() {
-        run_omp(&omp, &payload)?
-    } else {
-        return Err("no text model available for triage cleanup".to_owned());
-    };
-    parse_reply(&raw_text)
+    let mut last_error: Option<String> = None;
+
+    if !*primary_failed {
+        if let Some(generator) = generator.filter(|g| g.is_available()) {
+            match generator.generate(SYSTEM_PROMPT, &payload, MAX_TOKENS, ReplyShape::Json) {
+                Ok(raw_text) => return parse_reply(&raw_text),
+                Err(error) => {
+                    *primary_failed = true;
+                    last_error = Some(format!("{error:?}"));
+                }
+            }
+        }
+    }
+
+    if allow_omp {
+        if let Some(omp) = find_omp() {
+            match run_omp(&omp, &payload) {
+                Ok(raw_text) => return parse_reply(&raw_text),
+                Err(error) => {
+                    last_error = Some(error);
+                }
+            }
+        }
+    }
+
+    if let Some(local) = fallback_generator.filter(|g| g.is_available()) {
+        match local.generate(SYSTEM_PROMPT, &payload, MAX_TOKENS, ReplyShape::Json) {
+            Ok(raw_text) => return parse_reply(&raw_text),
+            Err(error) => {
+                last_error = Some(format!("{error:?}"));
+            }
+        }
+    }
+
+    Err(last_error.unwrap_or_else(|| "no text model available for triage cleanup".to_owned()))
 }
 
 fn record_verdict(
@@ -934,9 +956,13 @@ fn clean_with_generator(
         .map(|c| (c.item.id.as_str(), c))
         .collect();
 
+    let mut primary_failed = false;
     for (group_key, batch) in groups {
         match judge_batch(
             options.generator,
+            options.fallback_generator,
+            options.allow_omp,
+            &mut primary_failed,
             options.user_name,
             &batch,
             &gathered.people_names,
@@ -1033,9 +1059,13 @@ fn run_phases(
     }
 
     let mut all_checked: Vec<CheckedVerdict> = Vec::new();
+    let mut primary_failed = false;
     for (group_key, batch) in groups {
         match judge_batch(
             options.generator,
+            options.fallback_generator,
+            options.allow_omp,
+            &mut primary_failed,
             options.user_name,
             &batch,
             &gathered.people_names,
@@ -1108,6 +1138,7 @@ pub(crate) fn clean_meeting_async(app: &AppHandle, session_id: MeetingSessionId)
         let generator = meetings
             .processing()
             .text_generator_for_session(&store, session_id);
+        let local_gen = meetings.processing().local_text_generator();
         let user_name = store.user_name();
         let outcome = tauri::async_runtime::spawn_blocking(move || {
             let now = now_ms();
@@ -1118,6 +1149,8 @@ pub(crate) fn clean_meeting_async(app: &AppHandle, session_id: MeetingSessionId)
                     user_name: user_name.as_deref(),
                     only_meeting: Some(session_id),
                     generator: generator.as_deref(),
+                    fallback_generator: local_gen.as_deref(),
+                    allow_omp: true,
                     dry_run: false,
                     force: false,
                     now,
@@ -1190,15 +1223,15 @@ pub(crate) async fn run(
                 }
                 _ => None,
             };
-            let chosen = session_gen.or(local_gen);
-
             run_phases(
                 &history,
                 store.as_deref(),
                 CleanOptions {
                     user_name: user_name.as_deref(),
                     only_meeting: None,
-                    generator: chosen.as_deref(),
+                    generator: session_gen.as_deref(),
+                    fallback_generator: local_gen.as_deref(),
+                    allow_omp: true,
                     dry_run,
                     force,
                     now,
@@ -1504,6 +1537,8 @@ mod tests {
                     user_name: Some("Aktan"),
                     only_meeting: Some(session),
                     generator: Some(&fake),
+                    fallback_generator: None,
+                    allow_omp: false,
                     dry_run: false,
                     force: false,
                     now: NOW + 2_000,
@@ -1542,6 +1577,8 @@ mod tests {
                     user_name: Some("Aktan"),
                     only_meeting: Some(session),
                     generator: Some(&fake),
+                    fallback_generator: None,
+                    allow_omp: false,
                     dry_run: false,
                     force: false,
                     now: NOW + 3_000,
