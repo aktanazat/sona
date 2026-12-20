@@ -467,6 +467,8 @@ struct TaskGroupHeader: View {
     var add: (() -> Void)?
     /// Moves every task in the group to one date; the Overdue group has it.
     var reschedule: (() -> Void)?
+    /// Declines every triage task in this meeting group.
+    var declineAll: (() -> Void)?
     @State private var hovering = false
 
     var body: some View {
@@ -503,6 +505,14 @@ struct TaskGroupHeader: View {
                 Button("Reschedule all", action: reschedule)
                 .buttonStyle(QuietButton(compact: true))
                 .accessibilityLabel("Reschedule all overdue")
+            }
+            if let declineAll {
+                Button("Decline all", action: declineAll)
+                    .buttonStyle(QuietButton(compact: true))
+                    .opacity(hovering ? 1 : 0)
+                    .hoverFade(hovering)
+                    .help("Decline all in \(group.title)")
+                    .accessibilityLabel("Decline all in \(group.title)")
             }
             if let add {
                 Button(action: add) {

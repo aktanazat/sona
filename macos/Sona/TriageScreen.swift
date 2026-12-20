@@ -272,13 +272,39 @@ private struct TriageList: View {
         let waiting = Self.waiting(store.items ?? [], now: now)
         let split = focus.triageSplit
         let found = Self.searched(waiting, focus.inboxSearch, projects: store.projects)
-        let groups = Self.groups(found.filter { row in split.map { $0 == row.source } ?? true },
-                                 byMeeting: split.map { $0 == .meeting } ?? true)
+        let scoped = found.filter { row in split.map { $0 == row.source } ?? true }
+        let mineRows = scoped.filter { !$0.isWaitingOnOther }
+        let waitingOnRows = scoped.filter(\.isWaitingOnOther)
+        let byMeeting = split.map { $0 == .meeting } ?? true
+        let primaryRows: [WorkItemRow] = switch focus.triageBucket {
+        case .forYou: mineRows
+        case .waitingOn: waitingOnRows
+        case .all: scoped
+        }
+        let groups = Self.groups(primaryRows, byMeeting: byMeeting)
+        let collapsedWaiting = focus.triageBucket == .forYou
+            ? Self.groups(waitingOnRows, byMeeting: byMeeting, prefix: "triage:waiting")
+            : []
         VStack(spacing: 0) {
             WorkBar {
                 InboxTabs()
             } trailing: {
                 let voice = model.voiceTriage
+                Button {
+                    Task { await runCleanUp() }
+                } label: {
+                    if store.cleaningTriage {
+                        ProgressView()
+                            .controlSize(.small)
+                            .frame(width: 14, height: 14)
+                    } else {
+                        Image(systemName: "sparkles")
+                    }
+                }
+                .buttonStyle(IconButton(on: store.cleaningTriage))
+                .disabled(store.cleaningTriage || waiting.isEmpty)
+                .help("Clean up and sort triage")
+                .accessibilityLabel("Clean up and sort triage")
                 Button {
                     if voice.phase == .off { voice.start() } else { voice.stop() }
                 } label: {
@@ -308,7 +334,12 @@ private struct TriageList: View {
             if model.voiceTriage.phase != .off {
                 VoiceTriageBar()
             }
-            TriageSplits(rows: waiting)
+            TriageBucketsBar(
+                mineCount: mineRows.count,
+                waitingOnCount: waitingOnRows.count,
+                allCount: scoped.count,
+                rows: waiting
+            )
             if let error = store.listError, store.items != nil {
                 HStack(spacing: 10) {
                     Text(error).metaText(Theme.live).lineLimit(1)
@@ -319,7 +350,7 @@ private struct TriageList: View {
                 .padding(.horizontal, 16)
                 .frame(height: 32)
             }
-            content(groups, split: focus.triageSplit, now: now)
+            content(groups, collapsedWaiting: collapsedWaiting, split: focus.triageSplit, now: now)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
         .overlay(alignment: .trailing) {
@@ -339,28 +370,104 @@ private struct TriageList: View {
         .animation(Motion.regular, value: focus.selecting)
     }
 
+    private func runCleanUp() async {
+        let result = await model.work.cleanTriage(force: false)
+        switch result {
+        case let .success(report):
+            var parts: [String] = []
+            if report.dropped > 0 { parts.append("\(report.dropped) dropped") }
+            if report.duplicated > 0 { parts.append("\(report.duplicated) merged") }
+            if report.renamed > 0 { parts.append("\(report.renamed) renamed") }
+            if report.owned > 0 { parts.append("\(report.owned) attributed") }
+            if report.reconciled > 0, parts.isEmpty { parts.append("\(report.reconciled) updated") }
+            let message = parts.isEmpty ? "Triage is clean." : "Cleaned triage: \(parts.joined(separator: ", "))."
+            model.workFocus.announce(message, undoes: false)
+        case let .failure(error):
+            model.workFocus.announce(error.localizedDescription, undoes: false)
+        }
+    }
+
     @ViewBuilder
-    private func content(_ groups: [TaskGroup], split: WorkSource?, now: Int64) -> some View {
+    private func content(_ groups: [TaskGroup], collapsedWaiting: [TaskGroup], split: WorkSource?, now: Int64) -> some View {
         let store = model.work
         let focus = model.workFocus
         let proposed = model.triageProposed
         let documents = split == nil ? store.documentProposals : []
+        let waitingCount = collapsedWaiting.reduce(0) { $0 + $1.rows.count }
         if store.items == nil {
             if let error = store.listError {
                 TaskFailure(message: error) { Task { await store.refresh() } }
             } else {
                 TaskSkeleton(rows: 6, twoLine: true)
             }
-        } else if groups.isEmpty, proposed.isEmpty, documents.isEmpty {
-            TaskEmpty(line: !focus.inboxSearch.trimmingCharacters(in: .whitespaces).isEmpty ? "Nothing matches." : split.map { "Nothing \($0.split.lowercased()) to triage." } ?? "Triage is clear.") {
+        } else if groups.isEmpty, proposed.isEmpty, documents.isEmpty, waitingCount == 0 {
+            let emptyLine: String = if !focus.inboxSearch.trimmingCharacters(in: .whitespaces).isEmpty {
+                "Nothing matches."
+            } else if focus.triageBucket == .waitingOn {
+                "Nothing waiting on others."
+            } else if let split {
+                "Nothing \(split.split.lowercased()) to triage."
+            } else {
+                "Triage is clear."
+            }
+            TaskEmpty(line: emptyLine) {
                 TaskKeyButton(title: "Tasks", keys: "g t") { model.go(.tasks) }
             }
             .onAppear { focus.show([]) }
         } else {
-            TaskListBody(groups: groups, headers: split.map { $0 == .meeting } ?? true, lead: {
-                if !documents.isEmpty { DocumentProposals(proposals: documents) }
-                if !proposed.isEmpty { TriageProposals(rows: proposed) }
-            }) { item in
+            let combinedGroups: [TaskGroup] = focus.triageWaitingExpanded ? (groups + collapsedWaiting) : groups
+            TaskListBody(
+                groups: combinedGroups,
+                headers: split.map { $0 == .meeting } ?? true,
+                declineGroup: { group in
+                    model.perform(.decline, on: group.rows.map(\.id))
+                },
+                lead: {
+                    if !documents.isEmpty { DocumentProposals(proposals: documents) }
+                    if !proposed.isEmpty { TriageProposals(rows: proposed) }
+                    if groups.isEmpty, waitingCount > 0 {
+                        HStack(spacing: 10) {
+                            Text("Nothing waiting on you.")
+                                .bodyText(13, Theme.inkSecondary)
+                            Spacer(minLength: 0)
+                            Button(focus.triageWaitingExpanded ? "Hide waiting on others" : "Show waiting on others (\(waitingCount))") {
+                                focus.triageWaitingExpanded.toggle()
+                            }
+                            .buttonStyle(QuietButton(compact: true))
+                        }
+                        .padding(.horizontal, 22)
+                        .padding(.vertical, 12)
+                    } else if !groups.isEmpty, waitingCount > 0 {
+                        HStack(spacing: 10) {
+                            Button {
+                                focus.triageWaitingExpanded.toggle()
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Image(systemName: "chevron.right")
+                                        .font(.system(size: 9, weight: .bold))
+                                        .rotationEffect(.degrees(focus.triageWaitingExpanded ? 90 : 0))
+                                    Text("Waiting on others")
+                                        .font(TypeScale.label(12))
+                                    Text("\(waitingCount)")
+                                        .font(TypeScale.label(11))
+                                        .monospacedDigit()
+                                        .foregroundStyle(Theme.inkTertiary)
+                                }
+                                .foregroundStyle(Theme.inkSecondary)
+                            }
+                            .buttonStyle(.plain)
+                            Spacer(minLength: 0)
+                            Button("View all") {
+                                focus.switchTriageBucket(.waitingOn)
+                            }
+                            .buttonStyle(.quiet)
+                        }
+                        .padding(.horizontal, 22)
+                        .padding(.vertical, 8)
+                        .background(Theme.inset.opacity(0.6))
+                    }
+                }
+            ) { item in
                 TriageRow(
                     row: item, suggestions: store.suggestions[item.id] ?? [],
                     applied: store.autoApplied[item.id] ?? [],
@@ -389,26 +496,46 @@ private struct TriageList: View {
         }
     }
 
-    /// One group per meeting, the latest meeting first; inside a meeting,
-    /// the order things were said. A split from anywhere else is one list.
-    static func groups(_ waiting: [WorkItemRow], byMeeting: Bool) -> [TaskGroup] {
+    /// Priority rank inside a meeting group: your own commitments first,
+    /// dated or prioritized items next, firm over soft, then spoken order.
+    static func rowOrder(_ row: WorkItemRow, inMeeting: Bool) -> (Int, Int, Int, Int, Int64, Int64) {
+        let dirRank: Int = switch row.triageDirection {
+        case .mine: 0
+        case .unattributed: 1
+        case .waitingOn: 2
+        }
+        let dueRank = row.dueAtMs == nil ? 1 : 0
+        let prioRank = TaskPriority(row.priority).rank
+        let firmRank = row.sourceFirmness == "soft" ? 1 : 0
+        let at = inMeeting ? (row.sourceAtMs ?? row.createdAtMs) : row.createdAtMs
+        return (dirRank, dueRank, prioRank, firmRank, at, row.number)
+    }
+
+    /// One group per meeting: groups with your commitments first, then the
+    /// latest meeting first; inside a meeting, actionable items first.
+    static func groups(_ waiting: [WorkItemRow], byMeeting: Bool, prefix: String = "triage") -> [TaskGroup] {
         let meetings = Dictionary(grouping: waiting) { byMeeting ? $0.sourceMeetingId ?? "" : "" }
         return meetings.map { meeting, rows in
-            let at = { (row: WorkItemRow) in meeting.isEmpty ? row.createdAtMs : row.sourceAtMs ?? row.createdAtMs }
-            let ordered = rows.sorted { (at($0), $0.number) < (at($1), $1.number) }
+            let inMeeting = !meeting.isEmpty
+            let ordered = rows.sorted { rowOrder($0, inMeeting: inMeeting) < rowOrder($1, inMeeting: inMeeting) }
             let title = meeting.isEmpty ? "Not from a meeting" : rows.first?.sourceMeetingTitle ?? "A meeting"
-            return TaskGroup(id: "triage:\(meeting)", title: title, mark: .meeting, rows: ordered)
+            return TaskGroup(id: "\(prefix):\(meeting)", title: title, mark: .meeting, rows: ordered)
         }
         .sorted { left, right in
+            let leftMine = left.rows.contains { !$0.isWaitingOnOther } ? 0 : 1
+            let rightMine = right.rows.contains { !$0.isWaitingOnOther } ? 0 : 1
+            if leftMine != rightMine { return leftMine < rightMine }
             let (a, b) = (left.rows.map(\.createdAtMs).max() ?? 0, right.rows.map(\.createdAtMs).max() ?? 0)
             return a != b ? a > b : left.id < right.id
         }
     }
 }
 
-/// Triage, then each place its suggestions come from that has any; ⇥ and
-/// ⇧⇥ step through them. Nothing to choose between, no row.
-private struct TriageSplits: View {
+/// Direction buckets ("For you", "Waiting on", "All") and optional source splits.
+private struct TriageBucketsBar: View {
+    let mineCount: Int
+    let waitingOnCount: Int
+    let allCount: Int
     let rows: [WorkItemRow]
     @Environment(AppModel.self) private var model
 
@@ -416,13 +543,35 @@ private struct TriageSplits: View {
         let focus = model.workFocus
         let counts = Dictionary(grouping: rows, by: \.source).mapValues(\.count)
         let sources = WorkSource.allCases.filter { counts[$0] != nil || focus.triageSplit == $0 }
-        if sources.count > 1 || focus.triageSplit != nil {
+        let showBuckets = waitingOnCount > 0 || focus.triageBucket != .forYou
+        let showSources = sources.count > 1 || focus.triageSplit != nil
+        if showBuckets || showSources {
             ScrollView(.horizontal) {
                 HStack(spacing: 2) {
-                    WorkTab(title: "All", count: rows.count, on: focus.triageSplit == nil) { focus.split(nil) }
-                    ForEach(sources, id: \.self) { source in
-                        WorkTab(title: source.tab, count: counts[source], on: focus.triageSplit == source) {
-                            focus.split(source)
+                    if showBuckets {
+                        WorkTab(title: "For you", count: mineCount, on: focus.triageBucket == .forYou) {
+                            focus.switchTriageBucket(.forYou)
+                        }
+                        WorkTab(title: "Waiting on", count: waitingOnCount, on: focus.triageBucket == .waitingOn) {
+                            focus.switchTriageBucket(.waitingOn)
+                        }
+                        WorkTab(title: "All", count: allCount, on: focus.triageBucket == .all) {
+                            focus.switchTriageBucket(.all)
+                        }
+                    }
+                    if showBuckets && showSources {
+                        Divider()
+                            .frame(height: 14)
+                            .padding(.horizontal, 6)
+                    }
+                    if showSources {
+                        WorkTab(title: "All sources", count: rows.count, on: focus.triageSplit == nil) {
+                            focus.split(nil)
+                        }
+                        ForEach(sources, id: \.self) { source in
+                            WorkTab(title: source.tab, count: counts[source], on: focus.triageSplit == source) {
+                                focus.split(source)
+                            }
                         }
                     }
                 }
@@ -621,11 +770,15 @@ private struct TriageRow: View {
     let selecting: Bool
     let now: Int64
     let toggle: () -> Void
+    @Environment(AppModel.self) private var model
+    @State private var hovering = false
 
     var body: some View {
+        let ownerLabel = row.triageOwnerLabel
+        let showActions = hovering || highlighted
         HStack(alignment: .top, spacing: 10) {
             TaskCheckbox(on: selected, toggle: toggle)
-                .opacity(selecting || selected || highlighted ? 1 : 0)
+                .opacity(selecting || selected || highlighted || hovering ? 1 : 0)
             TaskStatusIcon(status: row.status)
                 .frame(height: 18)
             VStack(alignment: .leading, spacing: 3) {
@@ -635,22 +788,53 @@ private struct TriageRow: View {
                         .foregroundStyle(Theme.ink)
                         .lineLimit(1)
                         .help(row.title)
+                    if let ownerLabel {
+                        TriageOwnerBadge(label: ownerLabel, isMine: !row.isWaitingOnOther)
+                    }
                     Spacer(minLength: 8)
                     ForEach(Self.onePerField(suggestions), id: \.id) { suggestion in
                         SuggestionChip(itemId: row.id, suggestion: suggestion, now: now)
+                    }
+                    if showActions && !selecting {
+                        HStack(spacing: 2) {
+                            Button {
+                                model.perform(.accept, on: [row.id])
+                            } label: {
+                                Image(systemName: "checkmark")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(Theme.inkSecondary)
+                                    .frame(width: 22, height: 20)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .help("Accept  1")
+                            .accessibilityLabel("Accept \(row.title)")
+                            Button {
+                                model.perform(.decline, on: [row.id])
+                            } label: {
+                                Image(systemName: "xmark")
+                                    .font(.system(size: 10, weight: .semibold))
+                                    .foregroundStyle(Theme.inkSecondary)
+                                    .frame(width: 22, height: 20)
+                                    .contentShape(Rectangle())
+                            }
+                            .buttonStyle(.plain)
+                            .help("Decline  2")
+                            .accessibilityLabel("Decline \(row.title)")
+                        }
                     }
                     Text(TaskDates.ago(row.createdAtMs, now: now))
                         .metaText()
                         .frame(minWidth: 32, alignment: .trailing)
                 }
-                .frame(height: 18)
+                .frame(height: 20)
                 if let quote = row.sourceQuote {
                     HStack(spacing: 6) {
                         Text("“\(quote)”")
                             .font(TypeScale.body(12))
                             .foregroundStyle(Theme.inkSecondary)
                             .lineLimit(1)
-                        if let speaker = row.sourceSpeaker {
+                        if let speaker = visibleSpeaker(ownerLabel: ownerLabel) {
                             Text(speaker).metaText().lineLimit(1).fixedSize()
                         }
                     }
@@ -666,7 +850,22 @@ private struct TriageRow: View {
         .frame(minHeight: 56, alignment: .top)
         .taskHighlight(highlighted, selected: selected)
         .padding(.horizontal, 8)
+        .onHover { hovering = $0 }
         .accessibilityElement(children: .combine)
+    }
+
+    /// Hide redundant or raw generic speaker IDs when a real owner badge is shown.
+    private func visibleSpeaker(ownerLabel: String?) -> String? {
+        guard let speaker = row.sourceSpeaker?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !speaker.isEmpty
+        else { return nil }
+        if let ownerLabel, speaker.caseInsensitiveCompare(ownerLabel) == .orderedSame {
+            return nil
+        }
+        if WorkItemRow.isGenericSpeaker(speaker) && ownerLabel != nil {
+            return nil
+        }
+        return speaker
     }
 
     /// Sona's first guess for each field; the rest wait in the task.
@@ -674,6 +873,25 @@ private struct TriageRow: View {
         suggestions.reduce(into: []) { kept, suggestion in
             if !kept.contains(where: { $0.field == suggestion.field }) { kept.append(suggestion) }
         }
+    }
+}
+
+private struct TriageOwnerBadge: View {
+    let label: String
+    let isMine: Bool
+
+    var body: some View {
+        Text(isMine ? label : "Waiting: \(label)")
+            .font(TypeScale.label(11))
+            .foregroundStyle(isMine ? Theme.accent : Theme.inkSecondary)
+            .lineLimit(1)
+            .fixedSize()
+            .padding(.horizontal, 6)
+            .frame(height: 18)
+            .background(
+                (isMine ? Theme.accentSoft : Theme.inset),
+                in: RoundedRectangle(cornerRadius: Theme.radiusKey)
+            )
     }
 }
 

@@ -221,6 +221,52 @@ fn strip_any<'a>(text: &'a str, prefixes: &[&str]) -> Option<&'a str> {
     prefixes.iter().find_map(|prefix| strip_words(text, prefix))
 }
 
+const SPEAKER_REPORTING_VERBS: &[&str] = &[
+    "says that",
+    "said that",
+    "says",
+    "said",
+    "notes that",
+    "noted that",
+    "notes",
+    "noted",
+    "reports that",
+    "reported that",
+    "explains that",
+    "explained that",
+    "takes on",
+    "took on",
+];
+
+/// Strip meta-commentary openers such as "The demo thread carries the main news: "
+/// and leading generic speaker attributions such as "Speaker 5 says ".
+fn strip_meta_lead(sentence: &str) -> &str {
+    let mut current = sentence.trim();
+    if let Some((prefix, rest)) = current.split_once(": ") {
+        let lower = prefix.to_ascii_lowercase();
+        let meta = lower.contains("main news")
+            || lower.contains("thread carries")
+            || lower.contains("thread covers")
+            || lower.contains("meeting summary")
+            || lower.contains("call summary");
+        if meta && !rest.trim().is_empty() {
+            current = rest.trim();
+        }
+    }
+    if let Some(after_speaker) = strip_words(current, "speaker") {
+        let digits_len = after_speaker.bytes().take_while(u8::is_ascii_digit).count();
+        if digits_len > 0 {
+            let after_num = after_speaker[digits_len..].trim_start();
+            if let Some(after_verb) = strip_any(after_num, SPEAKER_REPORTING_VERBS) {
+                if !after_verb.trim().is_empty() {
+                    current = after_verb.trim();
+                }
+            }
+        }
+    }
+    current
+}
+
 /// The topic a headline sentence names, when it opens by saying a meeting
 /// talked about something: "The meeting addressed the Q3 pricing rollout,
 /// with Dana presenting" is "Q3 pricing rollout".
@@ -229,7 +275,7 @@ fn strip_any<'a>(text: &'a str, prefixes: &[&str]) -> Option<&'a str> {
 /// Dana took the comparison" — comes back unchanged: it says what happened,
 /// which is a better title than any part of it.
 pub(super) fn topic(sentence: &str) -> &str {
-    let sentence = sentence.trim();
+    let sentence = strip_meta_lead(sentence);
     let after_scene = strip_any(sentence, SCENE_SETTERS).unwrap_or(sentence);
     let Some(after_subject) = strip_any(after_scene, MEETING_SUBJECTS) else {
         return sentence;

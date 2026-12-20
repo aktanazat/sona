@@ -63,10 +63,10 @@ mod signal_handle;
 mod slow_connection;
 mod snippets;
 mod transcription_coordinator;
-#[cfg(target_os = "macos")]
-mod typed_snippets;
 mod tray;
 mod tray_i18n;
+#[cfg(target_os = "macos")]
+mod typed_snippets;
 mod utils;
 
 pub use cli::CliArgs;
@@ -2195,6 +2195,7 @@ pub fn run(cli_args: CliArgs) {
             planning::work::work_move,
             planning::work::work_triage_accept,
             planning::work::work_triage_decline,
+            planning::work::triage_clean::work_triage_clean,
             planning::work::work_mark_duplicate,
             planning::work::work_relation_add,
             planning::work::work_relation_remove,

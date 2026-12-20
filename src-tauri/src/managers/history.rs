@@ -408,6 +408,7 @@ pub(crate) static MIGRATIONS: &[M] = &[
         CREATE TRIGGER sorter_deletion_insert AFTER INSERT ON scratch_phone_thought_deletions BEGIN UPDATE history_phone_snapshot_revisions SET sorter=sorter+1; END;
         CREATE TRIGGER sorter_deletion_update AFTER UPDATE ON scratch_phone_thought_deletions BEGIN UPDATE history_phone_snapshot_revisions SET sorter=sorter+1; END;
         CREATE TRIGGER sorter_deletion_delete AFTER DELETE ON scratch_phone_thought_deletions BEGIN UPDATE history_phone_snapshot_revisions SET sorter=sorter+1; END;"),
+    M::up(crate::planning::work::triage_clean::TRIAGE_CLEAN_MIGRATION),
 ];
 
 const MAX_HISTORY_PAGE_SIZE: usize = 100;
@@ -3123,7 +3124,10 @@ impl HistoryManager {
         limit: Option<usize>,
     ) -> Result<(HistoryPage, Option<SemanticQuery<'query>>)> {
         self.ensure_storage_unlocked().await;
-        let semantic = self.semantic.model().map(|model| SemanticQuery::new(query, model));
+        let semantic = self
+            .semantic
+            .model()
+            .map(|model| SemanticQuery::new(query, model));
         let page = self.storage.with_connection(|conn| {
             Self::page_or_gone_with_connection(conn, cursor, |conn| {
                 Self::search_history_entries_for_query(
@@ -3131,7 +3135,9 @@ impl HistoryManager {
                     query,
                     cursor,
                     limit,
-                    semantic.as_ref().map(|query| (query.model(), &query.vector)),
+                    semantic
+                        .as_ref()
+                        .map(|query| (query.model(), &query.vector)),
                 )
             })
         })?;
@@ -3189,7 +3195,11 @@ impl HistoryManager {
     ) -> Result<PaginatedHistory> {
         let vector = OnceLock::new();
         Self::search_history_entries_for_query(
-            conn, query, cursor, limit, semantic_model.map(|model| (model, &vector)),
+            conn,
+            query,
+            cursor,
+            limit,
+            semantic_model.map(|model| (model, &vector)),
         )
     }
 
@@ -3279,8 +3289,9 @@ impl HistoryManager {
         if let (Some((model, cached_vector)), false) = (semantic, lexical_filled_the_page) {
             if let Some(vector) = embed_query(cached_vector, model, query) {
                 let matched: HashSet<i64> = entries.iter().map(|entry| entry.id).collect();
-                let recalled =
-                    semantic_candidates_with_connection(conn, model, vector, position, limit, &matched)?;
+                let recalled = semantic_candidates_with_connection(
+                    conn, model, vector, position, limit, &matched,
+                )?;
                 if !recalled.is_empty() {
                     entries.extend(recalled);
                     entries.sort_unstable_by_key(|entry| {

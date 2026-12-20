@@ -288,6 +288,16 @@ pub struct WorkItemRow {
     pub source_meeting_title: Option<String>,
     pub source_quote: Option<String>,
     pub source_speaker: Option<String>,
+    /// Direction read from the source commitment before triage sets an owner.
+    #[serde(default)]
+    pub source_direction: Option<WorkDirection>,
+    /// Non-generic owner name/role from the source commitment (e.g. "Shahir",
+    /// "Trellis recruiter"), even when not yet in Sona's people directory.
+    #[serde(default)]
+    pub source_owner_name: Option<String>,
+    /// Firmness of the source commitment ("firm" or "soft").
+    #[serde(default)]
+    pub source_firmness: Option<String>,
     /// Offset into the source meeting where the commitment was said.
     pub source_at_ms: Option<i64>,
     pub blocked_by_open_count: u32,

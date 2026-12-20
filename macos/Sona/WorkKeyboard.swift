@@ -474,6 +474,20 @@ final class WorkFocus {
     /// The saved view each project's Tasks tab shows, by project id.
     var projectViews: [String: String] = [:]
     /// Which source Triage shows; nil shows all of it.
+    enum TriageBucket: Hashable, CaseIterable {
+        case forYou, waitingOn, all
+
+        var title: String {
+            switch self {
+            case .forYou: "For you"
+            case .waitingOn: "Waiting on"
+            case .all: "All"
+            }
+        }
+    }
+
+    var triageBucket: TriageBucket = .forYou
+    var triageWaitingExpanded = false
     var triageSplit: WorkSource?
     /// The change the undo toast offers to take back, and a count that
     /// restarts its timer when the same words come twice.
@@ -612,6 +626,14 @@ final class WorkFocus {
     func switchTab(_ tab: TasksTab) {
         guard self.tab != tab else { return }
         self.tab = tab
+        clearSelection()
+        peeking = false
+        highlighted = nil
+    }
+
+    func switchTriageBucket(_ bucket: TriageBucket) {
+        guard triageBucket != bucket else { return }
+        triageBucket = bucket
         clearSelection()
         peeking = false
         highlighted = nil

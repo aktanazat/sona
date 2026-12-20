@@ -703,6 +703,30 @@ final class WorkStore {
         return cycles.filter { $0.startsAtMs >= current.endsAtMs }.min { $0.startsAtMs < $1.startsAtMs }
     }
 
+    private(set) var cleaningTriage = false
+
+    func cleanTriage(force: Bool = false) async -> Result<WorkTriageCleanReport, Error> {
+        guard !cleaningTriage else {
+            return .failure(NSError(domain: "Sona.Triage", code: 1, userInfo: [
+                NSLocalizedDescriptionKey: "Triage cleanup is already running."
+            ]))
+        }
+        cleaningTriage = true
+        defer { cleaningTriage = false }
+        do {
+            let report: WorkTriageCleanReport = try await core.request(
+                "work_triage_clean", TriageCleanParams(force: force))
+            await refresh()
+            return .success(report)
+        } catch {
+            return .failure(error)
+        }
+    }
+
+    private struct TriageCleanParams: Encodable {
+        let force: Bool
+    }
+
     func accept(_ ids: [String], applySuggestions: Bool) {
         let before = rows(ids).filter { $0.status == .triage }
         guard !before.isEmpty else { return }
@@ -2063,7 +2087,9 @@ final class WorkStore {
             projectTitle: projectTitle(item.projectId),
             ownerName: personName(item.ownerPersonId), doer: old?.doer, sourceMeetingId: old?.sourceMeetingId,
             sourceMeetingTitle: old?.sourceMeetingTitle, sourceQuote: old?.sourceQuote,
-            sourceSpeaker: old?.sourceSpeaker, sourceAtMs: old?.sourceAtMs,
+            sourceSpeaker: old?.sourceSpeaker, sourceDirection: old?.sourceDirection,
+            sourceOwnerName: old?.sourceOwnerName, sourceFirmness: old?.sourceFirmness,
+            sourceAtMs: old?.sourceAtMs,
             blockedByOpenCount: old?.blockedByOpenCount ?? 0, raisedIn: old?.raisedIn ?? 0,
             source: old?.source ?? .person, followUpAtMs: old?.followUpAtMs,
             atRisk: item.status.isOpen && (old?.atRisk ?? false), timeBlock: old?.timeBlock, repeat: old?.repeat,

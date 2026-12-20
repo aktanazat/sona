@@ -10,8 +10,11 @@ use tauri_specta::Event as _;
 
 use super::{encode_plain, off_main_thread, on_main_thread, reply, Args, Fault};
 
-fn agent_bridge(app: &AppHandle) -> Result<tauri::State<'_, crate::agent_bridge::AgentBridgeManager>, Fault> {
-    app.try_state().ok_or_else(|| Fault::Bridge("Agent bridge is unavailable.".into()))
+fn agent_bridge(
+    app: &AppHandle,
+) -> Result<tauri::State<'_, crate::agent_bridge::AgentBridgeManager>, Fault> {
+    app.try_state()
+        .ok_or_else(|| Fault::Bridge("Agent bridge is unavailable.".into()))
 }
 
 /// Every typed event the core emits, by the name the bindings export.
@@ -216,7 +219,9 @@ pub(super) async fn call(
         "get_agent_bridge_status" => {
             let handle = app.clone();
             on_main_thread(app, move || {
-                encode_plain(crate::agent_bridge::get_agent_bridge_status(agent_bridge(&handle)?))
+                encode_plain(crate::agent_bridge::get_agent_bridge_status(agent_bridge(
+                    &handle,
+                )?))
             })
             .await?
         }
@@ -484,7 +489,11 @@ pub(super) async fn call(
             let retained = args.take("retained")?;
             let handle = app.clone();
             on_main_thread(app, move || {
-                reply(crate::agent_panel::agent_panel_status(handle.state(), generation, retained))
+                reply(crate::agent_panel::agent_panel_status(
+                    handle.state(),
+                    generation,
+                    retained,
+                ))
             })
             .await?
         }
@@ -549,7 +558,10 @@ pub(super) async fn call(
             let with_turns = args.take("withTurns")?;
             let handle = app.clone();
             off_main_thread(move || {
-                reply(crate::agent_panel::agent_chat_history_list(handle.state(), with_turns))
+                reply(crate::agent_panel::agent_chat_history_list(
+                    handle.state(),
+                    with_turns,
+                ))
             })
             .await?
         }
@@ -4245,7 +4257,8 @@ pub(super) async fn call(
         }
         "shared_publish" => {
             let mut args = Args::parse(params)?;
-            let request = args.take::<crate::commands::shared_pages::SharedPublishRequest>("request")?;
+            let request =
+                args.take::<crate::commands::shared_pages::SharedPublishRequest>("request")?;
             reply(
                 crate::commands::shared_pages::shared_publish(app.clone(), app.state(), request)
                     .await,
@@ -5255,7 +5268,9 @@ pub(super) async fn call(
         "work_person_rows" => {
             let mut args = Args::parse(params)?;
             let person_id = args.take("personId")?;
-            reply(crate::planning::work::work_person_rows(app.state(), app.state(), person_id).await)
+            reply(
+                crate::planning::work::work_person_rows(app.state(), app.state(), person_id).await,
+            )
         }
         "work_insights" => {
             let mut args = Args::parse(params)?;
@@ -5406,6 +5421,18 @@ pub(super) async fn call(
             reply(
                 crate::planning::work::work_triage_decline(app.clone(), operation_id, ids, reason)
                     .await,
+            )
+        }
+        "work_triage_clean" => {
+            let mut args = Args::parse(params)?;
+            let force: Option<bool> = args.take("force")?;
+            reply(
+                crate::planning::work::triage_clean::work_triage_clean(
+                    app.clone(),
+                    app.state(),
+                    force,
+                )
+                .await,
             )
         }
         "work_mark_duplicate" => {
@@ -5932,10 +5959,8 @@ pub(super) async fn call(
         }
         "work_triage_rules" => {
             let handle = app.clone();
-            off_main_thread(move || {
-                reply(crate::planning::work::triage_auto::rules_read(&handle))
-            })
-            .await?
+            off_main_thread(move || reply(crate::planning::work::triage_auto::rules_read(&handle)))
+                .await?
         }
         "work_triage_rule_save" => {
             let mut args = Args::parse(params)?;

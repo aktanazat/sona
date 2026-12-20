@@ -45,6 +45,7 @@ pub(crate) mod sync;
 #[cfg(test)]
 mod tests;
 pub(crate) mod triage_auto;
+pub(crate) mod triage_clean;
 pub(crate) mod triage_hints;
 pub mod types;
 pub(crate) mod versions;
@@ -58,8 +59,8 @@ use self::sync::{MeetingReader, People};
 pub use self::types::WorkChanged;
 use self::types::{
     WorkActivityKind, WorkActor, WorkAttachment, WorkAttachmentFile, WorkComment, WorkCommentPage,
-    WorkCommentSubject, WorkCounts, WorkDay, WorkDoer, WorkItem, WorkItemDetail, WorkItemInput,
-    WorkItemRow, WorkLabel, WorkList, WorkOwner, WorkPatch, WorkPlace, WorkProgress,
+    WorkCommentSubject, WorkCounts, WorkDay, WorkDirection, WorkDoer, WorkItem, WorkItemDetail,
+    WorkItemInput, WorkItemRow, WorkLabel, WorkList, WorkOwner, WorkPatch, WorkPlace, WorkProgress,
     WorkProjectChoice, WorkQuery, WorkReactionSubject, WorkRelation, WorkRelationKind, WorkRepeat,
     WorkSource, WorkStatus, WorkTimeBlock, WorkView, WorkViewInput,
 };
@@ -69,7 +70,7 @@ use super::store::{self, Refusal};
 use super::types::{Milestone, Project};
 use super::PlanningDomain;
 use crate::managers::history::HistoryManager;
-use crate::meeting::loop_types::MeetingLoopId;
+use crate::meeting::loop_types::{MeetingLoopDirection, MeetingLoopId};
 use crate::meeting::session::MeetingSessionManager;
 use crate::meeting::store::{MeetingStore, StoreError};
 use crate::meeting::types::MeetingSessionId;
@@ -658,6 +659,7 @@ pub(crate) fn take_in(app: Option<&AppHandle>, store: &MeetingStore, session_id:
         }
     }
     loops::meeting_ended(app, &history, store, session_id);
+    triage_clean::clean_meeting_async(app, session_id);
 }
 
 /// The meetings filed to a project this one is filed to, on the project or
@@ -977,6 +979,9 @@ impl<'a> RowContext<'a> {
             source_meeting_title: None,
             source_quote: None,
             source_speaker: None,
+            source_direction: None,
+            source_owner_name: None,
+            source_firmness: None,
             source_at_ms: None,
             blocked_by_open_count: self.blockers.get(&item.id).copied().unwrap_or(0),
             raised_in: self
@@ -1003,6 +1008,14 @@ impl<'a> RowContext<'a> {
         } {
             row.source_meeting_id = Some(source.meeting.session_id.uuid().to_string());
             row.source_meeting_title = Some(source.meeting.title.clone());
+            row.source_direction = Some(work_direction_for(source.row.direction));
+            row.source_owner_name = source
+                .row
+                .owner_display_name
+                .clone()
+                .or_else(|| source.row.owner_text.clone())
+                .and_then(meaningful_source_owner);
+            row.source_firmness = source.row.firmness.map(|f| f.wire().to_owned());
             if source.retained {
                 row.source_quote.clone_from(&source.row.quote);
                 row.source_speaker.clone_from(&source.row.speaker);
@@ -1016,6 +1029,38 @@ impl<'a> RowContext<'a> {
         }
         Ok(row)
     }
+}
+
+const fn work_direction_for(direction: MeetingLoopDirection) -> WorkDirection {
+    match direction {
+        MeetingLoopDirection::Mine => WorkDirection::Mine,
+        MeetingLoopDirection::WaitingOn => WorkDirection::WaitingOn,
+        MeetingLoopDirection::Unattributed => WorkDirection::Unattributed,
+    }
+}
+
+/// Drops generic placeholder labels (`Speaker 5`, `Unknown speaker`, `I`) so
+/// the triage UI only shows a real person or role name.
+pub(crate) fn meaningful_source_owner(name: String) -> Option<String> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "i" | "me" | "myself" | "you" | "unknown" | "unknown speaker" | "local speaker" | "someone"
+    ) {
+        return None;
+    }
+    if lower
+        .strip_prefix("speaker ")
+        .or_else(|| lower.strip_prefix("person "))
+        .is_some_and(|rest| !rest.is_empty() && rest.chars().all(|ch| ch.is_ascii_digit()))
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
 }
 
 /// The items a meeting raised or is cited by.
@@ -1279,14 +1324,14 @@ pub(crate) fn list_resolving<'q>(
     for item in candidates {
         if !filters.is_empty()
             && !filter::holds(
-                    &filters,
-                    &item,
-                    context.doers.get(&item.id).map(|doer| doer.agent.as_str()),
-                    context
-                        .repeats
-                        .get(&item.id)
-                        .map(|repeat| repeat.every.as_str()),
-                )
+                &filters,
+                &item,
+                context.doers.get(&item.id).map(|doer| doer.agent.as_str()),
+                context
+                    .repeats
+                    .get(&item.id)
+                    .map(|repeat| repeat.every.as_str()),
+            )
         {
             continue;
         }
@@ -3592,23 +3637,23 @@ pub async fn work_csv(
         Arc::clone(history_state.inner()),
         &meetings,
         move |history, meeting_conn| {
-        let query = WorkQuery {
-            include_archived: true,
-            include_snoozed: true,
-            ..WorkQuery::default()
-        };
-        let listed = list(history, meeting_conn, user_name.as_deref(), &query, now)?;
-        let mut by_id: HashMap<&str, &WorkItemRow> = listed
-            .items
-            .iter()
-            .map(|row| (row.item.id.as_str(), row))
-            .collect();
-        let rows: Vec<WorkItemRow> = ids
-            .iter()
-            .filter_map(|id| by_id.remove(id.as_str()).cloned())
-            .collect();
-        Ok(export::csv(&rows, &listed.items, &listed.labels))
-    },
+            let query = WorkQuery {
+                include_archived: true,
+                include_snoozed: true,
+                ..WorkQuery::default()
+            };
+            let listed = list(history, meeting_conn, user_name.as_deref(), &query, now)?;
+            let mut by_id: HashMap<&str, &WorkItemRow> = listed
+                .items
+                .iter()
+                .map(|row| (row.item.id.as_str(), row))
+                .collect();
+            let rows: Vec<WorkItemRow> = ids
+                .iter()
+                .filter_map(|id| by_id.remove(id.as_str()).cloned())
+                .collect();
+            Ok(export::csv(&rows, &listed.items, &listed.labels))
+        },
     )
     .await
 }

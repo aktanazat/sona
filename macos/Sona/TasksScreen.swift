@@ -458,6 +458,7 @@ struct TaskListBody<Row: View, Lead: View>: View {
     var headers = true
     var scrolls = true
     var add: ((TaskGroup) -> Void)?
+    var declineGroup: ((TaskGroup) -> Void)?
     @ViewBuilder let lead: () -> Lead
     @ViewBuilder let row: (WorkItemRow) -> Row
     @Environment(AppModel.self) private var model
@@ -525,7 +526,8 @@ struct TaskListBody<Row: View, Lead: View>: View {
                             toggle: { toggle(group.id) },
                             add: group.patch == nil ? nil : add.map { add in { add(group) } },
                             reschedule: group.mark == .bucket(.overdue)
-                                ? { model.perform(.due, on: group.rows.map(\.id)) } : nil)
+                                ? { model.perform(.due, on: group.rows.map(\.id)) } : nil,
+                            declineAll: declineGroup.map { decline in { decline(group) } })
                     }
                 }
             }

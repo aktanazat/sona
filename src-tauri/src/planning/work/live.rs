@@ -214,6 +214,59 @@ pub(super) fn heard_live(history: &Connection, row: &MeetingLoopRow) -> Result<O
     }
 }
 
+/// Retires provisional live-card tasks for `meeting_id` that the meeting's
+/// finished notes did not keep as commitments. Only untouched tasks still in
+/// Triage with no `source_loop_id` are retired; anything the user edited,
+/// accepted or created by hand is left alone.
+pub(super) fn drop_uncorroborated(
+    history: &Connection,
+    meeting_id: &str,
+    now_ms: i64,
+) -> Result<Vec<WorkItem>> {
+    let mut statement = history.prepare_cached(
+        "SELECT DISTINCT t.id
+         FROM planning_tasks t
+         JOIN planning_evidence_links e ON e.target_kind = 'task' AND e.target_id = t.id
+         WHERE t.status = 'triage'
+           AND t.source_loop_id IS NULL
+           AND t.archived_at_ms IS NULL
+           AND t.trashed_at_ms IS NULL
+           AND e.source_kind = 'meeting'
+           AND e.source_id = ?1
+           AND e.caption IS NOT NULL
+           AND NOT EXISTS (
+               SELECT 1 FROM planning_task_activity a
+               WHERE a.task_id = t.id AND a.actor = 'me'
+           )",
+    )?;
+    let ids = statement
+        .query_map([meeting_id], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let patch = super::types::WorkPatch {
+        status: Some(WorkStatus::Canceled),
+        ..super::types::WorkPatch::default()
+    };
+    let mut dropped = Vec::with_capacity(ids.len());
+    for id in ids {
+        let changed = items::apply(
+            history,
+            &id,
+            &patch,
+            super::types::WorkActivityKind::Declined,
+            WorkActor::Sona,
+            now_ms,
+        )?;
+        history.execute(
+            "INSERT INTO planning_activity_reasons (activity_id, reason)
+             SELECT id, ?2 FROM planning_task_activity
+             WHERE task_id = ?1 AND kind = 'declined' ORDER BY at_ms DESC, rowid DESC LIMIT 1",
+            params![id, "Not kept in the meeting's final notes"],
+        )?;
+        dropped.push(changed.after);
+    }
+    Ok(dropped)
+}
+
 /// Where each task with no commitment behind it came from in a meeting, by
 /// task id: the words it was heard in when a link carries them, else a link
 /// to the whole meeting. A meeting deleted or with its words purged is left

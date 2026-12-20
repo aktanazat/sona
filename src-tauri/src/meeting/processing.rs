@@ -62,10 +62,10 @@ use super::voice_identity::{
 };
 use super::words::{commits, normalized_words, says_words, title_or_quote};
 use super::workflow_engine::{known_vocabulary, record_meeting_finalized};
-use complete_reading::source_scope::ReadingSources;
 use crate::audio_toolkit::vad::{self, VoiceActivityDetector};
 use crate::managers::transcription::TranscriptionManager;
 use crate::modes::AsrPlan;
+use complete_reading::source_scope::ReadingSources;
 use rustfft::num_traits::ToPrimitive;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -4013,7 +4013,9 @@ impl MeetingProcessingService {
 
     fn emit_transcript_attributions(&self, store: &MeetingStore, session_id: MeetingSessionId) {
         let Some(app) = &self.app else { return };
-        let Ok(snapshot) = store.session_snapshot(session_id) else { return };
+        let Ok(snapshot) = store.session_snapshot(session_id) else {
+            return;
+        };
         let _ = app.emit(
             "meeting:transcript-changed",
             serde_json::json!({
@@ -6703,7 +6705,11 @@ fn validate_summary_lines(
                     .min_by_key(|citation| citation.start_offset_ns)
             });
         let anchor = matching_date
-            .or_else(|| line.citations.iter().min_by_key(|citation| citation.start_offset_ns))
+            .or_else(|| {
+                line.citations
+                    .iter()
+                    .min_by_key(|citation| citation.start_offset_ns)
+            })
             .ok_or(ReplyRule::Uncited.on("summary"))?
             .clone();
         if !text.is_empty() {
@@ -6870,9 +6876,9 @@ const LEDGER_OPEN_LOOPS_RULE: &str = "Registers: add exactly one open_loops row 
 
 const LEDGER_STATE_RULES: &str = r#"States: decided means a choice was made, never a status update or a confirmation that something is unchanged, such as a date that still holds or a problem that persists; agreed means one person's position was taken up by another; action means a named person owns a next step; closed means a social or administrative thread ran its course; open means explicitly unresolved, held or pending; partial means direction exists but specifics do not; ambiguous means the evidence cannot choose a firmer non-question state. A direct question with no later answer is unanswered, never open, partial, ambiguous or dropped, even if another subject is discussed afterward. A non-question subject abandoned on a topic switch is dropped. A question later answered stays one thread with that answer. Use only the state the evidence supports."#;
 const LEDGER_RECEIPT_RULES: &str = r#"Receipts and names: use short verbatim excerpts, at most 240 characters per receipt. Copy the selected words character for character, including any false starts inside that excerpt; do not quote an entire repeated turn. Join exact excerpts with ... when both moments are needed. Every citation is the segment_uuid field of the turn you are citing, copied literally; no other value in the input is a citation. Use the minimum citations that prove the row. A returning row needs both cited moments. "#;
-const LEDGER_NAMING_RULES: &str = r#"Each turn's speaker field names who spoke it: use that name for from and receipt speaker unless the transcript itself supports a real name for that same speaker, which wins over a placeholder such as Unknown speaker or Local speaker. An owner is only a person explicitly given responsibility, never somebody merely speaking. A commitment's who is the person explicitly assigned the work or the speaker making a first-person singular promise. A speaker saying we has not identified an individual owner. Confirming another person's responsibility does not transfer it. Never write Person 1, Person 2 or a Speaker label. Commitments require a named who; omit unsupported commitments. firmness is firm for language such as I'll do X and soft for language such as we should probably."#;
+const LEDGER_NAMING_RULES: &str = r#"Each turn's speaker field names who spoke it: use that name for from and receipt speaker unless the transcript itself supports a real name for that same speaker, which wins over a placeholder such as Unknown speaker or Local speaker. An owner is only a person explicitly given responsibility, never somebody merely speaking. A commitment's who is the person explicitly assigned the work or the speaker making a first-person singular promise. A speaker saying we has not identified an individual owner. Confirming another person's responsibility does not transfer it. Never write Person 1, Person 2 or a Speaker label. Commitments require a named who and a concrete post-meeting deliverable; omit unsupported commitments, conversational sign-offs or vague follow-up pleasantries (such as getting back with next steps or staying in touch), in-call logistics (such as passing a demo or sharing a screen), and third-party narration of what someone absent might do. Write each commitment's what as a self-contained action naming the specific subject from the discussion rather than unresolved pronouns, and merge repeated steps of the same follow-up into one commitment. firmness is firm for language such as I'll do X and soft for language such as we should probably."#;
 const LEDGER_STANCE_RULES: &str = r#"A stance records an explicit position the turn's speaker took, adopted, reaffirmed or changed. Choosing a course of action is a position even when nobody disagrees: a speaker saying we have decided to do something or we will keep a choice has explicitly adopted that position. Record that adoption in stances as well as its decided or agreed thread; the thread is not a substitute. No disagreement, named counterpart or change of mind is required. from is the actual cited speaker; to is null unless a counterpart is supported; what names the adopted position, not merely the fact that people agreed. Reporting someone else's position or assignment does not make that person the speaker or transfer their responsibility. Do not use a bare Agreed as the stance evidence. Use empty arrays when the transcript supports no commitments, stances or caveats."#;
-const LEDGER_HEADLINE_RULES: &str = r#"Headline: headline is one to three sentences about the meeting's news; One sentence at least and three at most. It must not repeat counts, durations or talk-share percentages, and it must not add unsupported facts."#;
+const LEDGER_HEADLINE_RULES: &str = r#"Headline: headline is one to three sentences about the meeting's news; One sentence at least and three at most. Name the concrete subject directly without meta-commentary (never write phrases like "The thread carries the main news") and never use generic speaker labels such as Speaker 1 or Speaker 5. It must not repeat counts, durations or talk-share percentages, and it must not add unsupported facts."#;
 
 fn ledger_system_prompt() -> String {
     format!(
@@ -7036,7 +7042,14 @@ pub(crate) fn generate_ledger(
     let sources = ReadingSources::new(&evidence.transcript);
     let speakers = turn_speakers(segments, speaker_names);
     generate_ledger_with_sources(
-        generator, evidence, &sources, &speakers, segments, speaker_names, session_id, checkpoint,
+        generator,
+        evidence,
+        &sources,
+        &speakers,
+        segments,
+        speaker_names,
+        session_id,
+        checkpoint,
     )
 }
 
@@ -7055,9 +7068,15 @@ fn generate_ledger_with_sources(
         .iter()
         .map(|segment| (segment.segment_id, segment.speaker_id))
         .collect();
-    let mut ledger =
-        complete_reading::ledger(generator, evidence, sources, turn_speakers, &haystack, checkpoint)
-            .map_err(reading_error_cause)?;
+    let mut ledger = complete_reading::ledger(
+        generator,
+        evidence,
+        sources,
+        turn_speakers,
+        &haystack,
+        checkpoint,
+    )
+    .map_err(reading_error_cause)?;
     let lines = segments
         .iter()
         .map(|segment| {
@@ -7207,7 +7226,8 @@ fn validate_ledger_sources(
     output: &RawLedgerOutput,
     sources: &ReadingSources<'_>,
 ) -> Result<MeetingLedger, Rejection> {
-    let index = sources.citations()
+    let index = sources
+        .citations()
         .map_err(|()| ReplyRule::UnknownCitation.on("transcript"))?;
     let mut threads = output
         .threads
@@ -7416,7 +7436,9 @@ fn commits_in_first_person(
     owner: &str,
 ) -> bool {
     let owner = normalized_words(owner);
-    sources.evidence.iter()
+    sources
+        .evidence
+        .iter()
         .zip(sources.words())
         .filter(|(line, _)| citations.contains(&line.citation.entity_id))
         .filter(|(line, _)| {
@@ -8614,8 +8636,8 @@ pub(crate) mod tests {
             },
         ];
 
-        let (summary, trace) =
-            validate_summary_lines(&lines, &ReadingSources::new(&evidence)).expect("traced summary");
+        let (summary, trace) = validate_summary_lines(&lines, &ReadingSources::new(&evidence))
+            .expect("traced summary");
 
         assert_eq!(
             summary.text,
@@ -8647,8 +8669,8 @@ pub(crate) mod tests {
             },
         ];
 
-        let (summary, trace) =
-            validate_summary_lines(&lines, &ReadingSources::new(&evidence)).expect("traced summary");
+        let (summary, trace) = validate_summary_lines(&lines, &ReadingSources::new(&evidence))
+            .expect("traced summary");
 
         let text_lines: Vec<&str> = summary.text.lines().collect();
         assert_eq!(
@@ -8710,7 +8732,10 @@ pub(crate) mod tests {
             pasted(),
             spilled(),
             cited(said[2], &[2]),
-            cited("The revised timeline goes to the city council by Friday.", &[1]),
+            cited(
+                "The revised timeline goes to the city council by Friday.",
+                &[1],
+            ),
         ];
 
         let sources = ReadingSources::new(&evidence);
@@ -8718,7 +8743,10 @@ pub(crate) mod tests {
 
         assert_eq!(
             summary.text,
-            format!("{}\nThe revised timeline goes to the city council by Friday.", said[2])
+            format!(
+                "{}\nThe revised timeline goes to the city council by Friday.",
+                said[2]
+            )
         );
         let anchors: Vec<(u32, TranscriptSegmentId)> = trace
             .iter()
@@ -9060,7 +9088,8 @@ pub(crate) mod tests {
     fn summary_trace_uses_the_cited_source_for_the_final_date() {
         let (ids, mut evidence) = summary_evidence(2);
         evidence[0].text = "The launch moves to March 14 instead of March 1.".to_string();
-        evidence[1].text = "The launch moves again to March 21 because the council meets late.".to_string();
+        evidence[1].text =
+            "The launch moves again to March 21 because the council meets late.".to_string();
         let lines = vec![RawCitedText {
             text: "The launch was moved to March 21 because of the council meeting.".to_string(),
             citations: ids.iter().map(|id| id.uuid().to_string()).collect(),
@@ -9071,7 +9100,10 @@ pub(crate) mod tests {
 
         assert_eq!(trace[0].anchor.segment_id, ids[1]);
         assert_eq!(summary.citations.len(), 2);
-        assert_eq!(evidence[0].text, "The launch moves to March 14 instead of March 1.");
+        assert_eq!(
+            evidence[0].text,
+            "The launch moves to March 14 instead of March 1."
+        );
     }
 
     #[test]
@@ -9099,10 +9131,12 @@ pub(crate) mod tests {
             } else {
                 "The lighting budget is over $40,000, exceeding the 30,000 cap."
             };
-            let cited = |text: &str, indexes: &[usize]| serde_json::json!({
-                "text": text,
-                "citations": indexes.iter().map(|&index| ids[index].uuid().to_string()).collect::<Vec<_>>()
-            });
+            let cited = |text: &str, indexes: &[usize]| {
+                serde_json::json!({
+                    "text": text,
+                    "citations": indexes.iter().map(|&index| ids[index].uuid().to_string()).collect::<Vec<_>>()
+                })
+            };
             let answer = serde_json::json!({
                 "summary": [
                     cited(line, &[0, 1]),
@@ -9116,9 +9150,14 @@ pub(crate) mod tests {
             generator.answer = Ok(answer.to_string());
 
             let notes = complete_reading::notes(
-                &generator, &evidence, &ReadingSources::new(&evidence.transcript),
-                &HashMap::new(), "notes", || Ok(())
-            ).expect("notes");
+                &generator,
+                &evidence,
+                &ReadingSources::new(&evidence.transcript),
+                &HashMap::new(),
+                "notes",
+                || Ok(()),
+            )
+            .expect("notes");
 
             let lines: Vec<_> = notes.summary.text.lines().collect();
             if supported {
@@ -9131,7 +9170,10 @@ pub(crate) mod tests {
                 assert_eq!(notes.summary_trace[1].anchor.segment_id, ids[1]);
                 assert!(!notes.summary.text.contains("over $40,000"));
             }
-            assert!(notes.summary.text.contains("originally scheduled for March 14"));
+            assert!(notes
+                .summary
+                .text
+                .contains("originally scheduled for March 14"));
             assert!(notes.summary.text.contains("ferry timetable"));
             assert_eq!(notes.summary.citations.len(), 4);
         }
@@ -11757,8 +11799,7 @@ pub(crate) mod tests {
         })
         .collect();
         value["commitments"] = serde_json::Value::Array(rows);
-        let raw: RawLedgerOutput =
-            first_json_value(&value.to_string()).expect("model commitments");
+        let raw: RawLedgerOutput = first_json_value(&value.to_string()).expect("model commitments");
         let ledger = validate_ledger_output(&raw, &evidence).expect("valid ledger");
         let names: Vec<_> = ledger
             .commitments

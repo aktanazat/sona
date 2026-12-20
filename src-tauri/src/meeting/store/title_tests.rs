@@ -320,3 +320,23 @@ fn a_calendar_event_named_like_a_holder_keeps_its_title() {
     assert!(outcome.is_none());
     assert_eq!(title_of(&store, session_id), "Zoom meeting");
 }
+
+#[test]
+fn derived_title_never_ends_on_dangling_glue_or_leaks_speaker_labels() {
+    let trellis = super::derived_title(
+        "The Trellis recruiter ran a first call with Acton for the applied AI engineer role, and the hiring manager Shahir will review before the next step.",
+    )
+    .expect("title");
+    assert!(!trellis.ends_with("for the"), "got {trellis:?}");
+    assert!(!trellis.ends_with(" the"), "got {trellis:?}");
+    assert!(trellis.chars().count() <= 64, "got {trellis:?}");
+
+    let demo = super::derived_title(
+        "The demo thread carries the main news: Speaker 5 says the side demos are real runs rather than simulations and that instrument support now matches the earlier claim.",
+    )
+    .expect("title");
+    assert!(!demo.contains("Speaker 5"), "got {demo:?}");
+    assert!(!demo.to_lowercase().contains("main news"), "got {demo:?}");
+    assert!(!demo.ends_with(" the"), "got {demo:?}");
+    assert!(demo.chars().count() <= 64, "got {demo:?}");
+}

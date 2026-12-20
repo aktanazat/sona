@@ -5,6 +5,7 @@ use crate::planning::work::sort::{self, SortCall, SortReport};
 use crate::planning::work::triage_auto::{
     self, TriageAutoField, TriageRule, TriageRuleInput, TriageRuleMatch, WorkAutoApplied,
 };
+use crate::planning::work::triage_clean::{self, TriageCleanAction, TriageCleanReport};
 use crate::planning::work::types::{WorkActor, WorkOwner};
 use crate::query::external::{ExternalError, ExternalErrorCode};
 use crate::query::QUERY_SCHEMA_VERSION;
@@ -92,11 +93,28 @@ pub struct SortArgs {
     pub dry_run: bool,
 }
 
+#[derive(Args, Clone, Debug, Eq, PartialEq)]
+pub struct TriageCleanArgs {
+    /// Judge the triage items and print what would change; write nothing.
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Re-judge triage items that were already cleaned earlier.
+    #[arg(long)]
+    pub force: bool,
+}
+
 #[derive(Clone, Debug, Serialize)]
 pub struct ExternalSort {
     pub schema_version: u32,
     #[serde(flatten)]
     pub report: SortReport,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ExternalTriageClean {
+    pub schema_version: u32,
+    #[serde(flatten)]
+    pub report: TriageCleanReport,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
@@ -171,6 +189,7 @@ pub enum AutomationsAnswer {
     TriageUndo(ExternalTriageUndo),
     HousekeepingUndo(ExternalHousekeepingUndo),
     Sort(ExternalSort),
+    TriageClean(ExternalTriageClean),
 }
 
 fn answered(answer: AutomationsAnswer) -> WorkAnswer {
@@ -363,6 +382,21 @@ impl Tracker<'_> {
         })))
     }
 
+    pub(super) async fn triage_clean(
+        &self,
+        args: &TriageCleanArgs,
+    ) -> Result<WorkAnswer, ExternalError> {
+        let report = triage_clean::run(self.app, args.dry_run, args.force)
+            .await
+            .map_err(|message| ExternalError::new(ExternalErrorCode::Failed, message))?;
+        Ok(answered(AutomationsAnswer::TriageClean(
+            ExternalTriageClean {
+                schema_version: QUERY_SCHEMA_VERSION,
+                report,
+            },
+        )))
+    }
+
     pub(super) async fn housekeeping_undo(
         &self,
         args: &HousekeepingUndoArgs,
@@ -523,6 +557,42 @@ pub(super) fn text(answer: &WorkAnswer, text: &mut String) {
             );
         }
         AutomationsAnswer::Sort(sorted) => sort_text(&sorted.report, text),
+        AutomationsAnswer::TriageClean(cleaned) => triage_clean_text(&cleaned.report, text),
+    }
+}
+
+fn triage_clean_text(report: &TriageCleanReport, text: &mut String) {
+    if report.dry_run {
+        text.push_str("Dry run. ");
+    }
+    let _ = writeln!(
+        text,
+        "Examined {} triage items (reconciled {}): kept {}, dropped {}, duplicated {}, renamed {}, owned {}.",
+        report.examined,
+        report.reconciled,
+        report.kept,
+        report.dropped,
+        report.duplicated,
+        report.renamed,
+        report.owned,
+    );
+    for row in &report.rows {
+        let verb = match row.action {
+            TriageCleanAction::Keep => "keep".to_owned(),
+            TriageCleanAction::Drop => "drop".to_owned(),
+            TriageCleanAction::Duplicate => format!(
+                "duplicate of {}",
+                row.duplicate_of.as_deref().unwrap_or("?")
+            ),
+        };
+        let title = match &row.after_title {
+            Some(after) => format!("{} -> {after}", row.before_title),
+            None => row.before_title.clone(),
+        };
+        let _ = writeln!(text, "{} {}: {verb}. {}", row.handle, title, row.reason);
+    }
+    for line in &report.skipped {
+        let _ = writeln!(text, "Skipped: {line}");
     }
 }
 

@@ -415,6 +415,189 @@ fn link_meeting(
     Ok(())
 }
 
+/// Whether the user has ever created or edited `task_id`.
+pub(super) fn user_touched(history: &Connection, task_id: &str) -> Result<bool> {
+    Ok(history.query_row(
+        "SELECT EXISTS(SELECT 1 FROM planning_task_activity WHERE task_id = ?1 AND actor = 'me')",
+        [task_id],
+        |row| row.get(0),
+    )?)
+}
+
+/// Whether the LLM triage pass already cleaned `task_id` (so ledger refresh
+/// should not overwrite its refined title).
+fn cleaned_by_triage(history: &Connection, task_id: &str) -> Result<bool> {
+    let table_exists: bool = history.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'planning_triage_clean')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !table_exists {
+        return Ok(false);
+    }
+    Ok(history.query_row(
+        "SELECT EXISTS(SELECT 1 FROM planning_triage_clean WHERE task_id = ?1)",
+        [task_id],
+        |row| row.get(0),
+    )?)
+}
+
+const DELIVERABLE_WORDS: &[&str] = &[
+    "send",
+    "share",
+    "email",
+    "deck",
+    "doc",
+    "document",
+    "contract",
+    "nda",
+    "quote",
+    "proposal",
+    "report",
+    "draft",
+    "pr",
+    "pull request",
+    "review",
+    "schedule",
+    "invite",
+    "calendar",
+    "budget",
+    "invoice",
+    "payment",
+    "specs",
+    "dimensions",
+    "prototype",
+    "cryostat",
+    "benchmark",
+    "script",
+    "fix",
+    "ship",
+    "deploy",
+    "merge",
+    "access",
+    "credentials",
+    "intro",
+    "introduction",
+    "referral",
+];
+
+const PLEASANTRY_PHRASES: &[&str] = &[
+    "get back with next steps",
+    "get back to you with next steps",
+    "get back to the candidate with next steps",
+    "get back to you soon",
+    "get back to you about working together",
+    "get back to you",
+    "get back to us",
+    "take a look and get back",
+    "be in touch",
+    "stay in touch",
+    "keep in touch",
+    "circle back",
+    "touch base",
+    "let you know",
+    "follow up soon",
+    "follow up with next steps",
+];
+
+const INCALL_HANDOFF_PHRASES: &[&str] = &[
+    "pass the demo over",
+    "pass it over to",
+    "share my screen",
+    "share the screen",
+    "pull that up",
+    "pull it up",
+    "put it in the chat",
+    "drop it in the chat",
+];
+
+const VAGUE_ONLY_TITLES: &[&str] = &[
+    "restart that process",
+    "start the ball rolling",
+    "get them to start the ball rolling",
+    "do the stuff",
+    "work on that stuff",
+    "take a look",
+    "look into it",
+    "check on that",
+    "handle that",
+];
+
+/// Filters out low-signal non-tasks before they clutter Triage: soft hedged
+/// remarks from other people, conversational sign-offs/pleasantries with no
+/// concrete deliverable, in-call screen/demo handoffs, and vague pronoun-only
+/// scraps.
+pub(crate) fn is_low_signal_commitment(row: &MeetingLoopRow) -> bool {
+    if row.firmness == Some(crate::meeting::ledger::LedgerFirmness::Soft)
+        && row.direction != MeetingLoopDirection::Mine
+    {
+        return true;
+    }
+    let text = same_words(&row.text);
+    if text.is_empty() {
+        return true;
+    }
+    if INCALL_HANDOFF_PHRASES.iter().any(|p| text.contains(p)) {
+        return true;
+    }
+    if VAGUE_ONLY_TITLES.contains(&text.as_str()) {
+        return true;
+    }
+    let has_deliverable = DELIVERABLE_WORDS.iter().any(|w| text.contains(w));
+    if !has_deliverable && PLEASANTRY_PHRASES.iter().any(|p| text.contains(p)) {
+        return true;
+    }
+    false
+}
+
+/// Checks if the same meeting already has an open/triage task from the same
+/// speaker/owner covering essentially the same words (≥ 50% word overlap).
+fn same_meeting_duplicate(
+    history: &Connection,
+    meetings: &Connection,
+    user_name: Option<&str>,
+    row: &MeetingLoopRow,
+) -> Result<bool> {
+    let meeting_id = row.session_id.uuid().to_string();
+    let prefix = format!("{meeting_id}:{}:", MeetingLoopKind::Commitment.as_str());
+    let mut statement = history.prepare_cached(
+        "SELECT title, source_loop_id FROM planning_tasks
+         WHERE archived_at_ms IS NULL AND trashed_at_ms IS NULL
+           AND status NOT IN ('done', 'canceled', 'duplicate')
+           AND substr(source_loop_id, 1, length(?1)) = ?1",
+    )?;
+    let existing = statement
+        .query_map([&prefix], |found| {
+            Ok((found.get::<_, String>(0)?, found.get::<_, String>(1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if existing.is_empty() {
+        return Ok(false);
+    }
+    let mut reader = MeetingReader::new(Some(meetings), user_name);
+    let my_owner = row
+        .owner_text
+        .as_deref()
+        .or(row.speaker.as_deref())
+        .map(same_words);
+    for (title, existing_loop_id) in existing {
+        if hygiene::shared_percent(&title, &row.text) < 50 {
+            continue;
+        }
+        let other_owner = reader.source(&existing_loop_id)?.and_then(|src| {
+            src.row
+                .owner_text
+                .as_deref()
+                .or(src.row.speaker.as_deref())
+                .map(same_words)
+        });
+        if my_owner.is_some() && my_owner == other_owner {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// Brings one open commitment into the tracker, unless it is already
 /// there, set aside as not work, or tracked by other planner work. A
 /// commitment carried forward from an earlier meeting, or reworded when its
@@ -434,9 +617,26 @@ pub(crate) fn take_in_row(
         return Ok(None);
     }
     let loop_id = row.loop_id.as_str();
-    if items::by_source_loop(history, loop_id)?.is_some()
-        || sources::loop_words(history, meetings, loop_id)?.is_none()
-    {
+    if sources::loop_words(history, meetings, loop_id)?.is_none() {
+        return Ok(None);
+    }
+    if let Some(existing) = items::by_source_loop(history, loop_id)? {
+        // Upgrade stale untouched live-card titles when the finished ledger has
+        // cleaner wording (unless the user or triage cleaner already edited it).
+        let clean_title = row.text.trim();
+        if existing.status == WorkStatus::Triage
+            && !clean_title.is_empty()
+            && existing.title.trim() != clean_title
+            && !user_touched(history, &existing.id)?
+            && !cleaned_by_triage(history, &existing.id)?
+        {
+            history.execute(
+                "UPDATE planning_tasks SET title = ?2, revision = revision + 1, updated_at_ms = ?3
+                 WHERE id = ?1",
+                params![existing.id, clean_title, now_ms],
+            )?;
+            return Ok(Some(items::item(history, &existing.id)?));
+        }
         return Ok(None);
     }
     let meeting_id = meeting.session_id.uuid().to_string();
@@ -457,16 +657,46 @@ pub(crate) fn take_in_row(
         },
     };
     if let Some(item) = earlier {
-        history.execute(
-            "UPDATE planning_tasks SET source_loop_id = ?2, revision = revision + 1, updated_at_ms = ?3
-             WHERE id = ?1",
-            params![item.id, loop_id, now_ms],
-        )?;
+        let untouched_triage =
+            item.status == WorkStatus::Triage && !user_touched(history, &item.id)?;
+        let upgrade_title = untouched_triage
+            && !row.text.trim().is_empty()
+            && !cleaned_by_triage(history, &item.id)?;
+        if upgrade_title {
+            history.execute(
+                "UPDATE planning_tasks
+                 SET source_loop_id = ?2, title = ?3, revision = revision + 1, updated_at_ms = ?4
+                 WHERE id = ?1",
+                params![item.id, loop_id, row.text.trim(), now_ms],
+            )?;
+        } else {
+            history.execute(
+                "UPDATE planning_tasks SET source_loop_id = ?2, revision = revision + 1, updated_at_ms = ?3
+                 WHERE id = ?1",
+                params![item.id, loop_id, now_ms],
+            )?;
+        }
         link_meeting(history, &item.id, &meeting_id, at_ms, now_ms)?;
+        let updated = items::item(history, &item.id)?;
+        if untouched_triage && is_low_signal_commitment(row) {
+            let (declined, _) = decline(
+                history,
+                Some(meetings),
+                &updated,
+                Some("Filtered as low-signal meeting follow-up"),
+                WorkActor::Sona,
+                now_ms,
+            )?;
+            return Ok(Some(declined));
+        }
         settle(history, Some(meetings), &item.id, WorkActor::Sona, now_ms)?;
-        return Ok(Some(items::item(history, &item.id)?));
+        return Ok(Some(updated));
     }
-    if any(history, TRACKED, &lineage)? || any(history, DISMISSED, &lineage)? {
+    if any(history, TRACKED, &lineage)?
+        || any(history, DISMISSED, &lineage)?
+        || is_low_signal_commitment(row)
+        || same_meeting_duplicate(history, meetings, user_name, row)?
+    {
         return Ok(None);
     }
     let item = items::insert(
@@ -497,8 +727,9 @@ pub(crate) fn take_in_row(
 }
 
 /// Brings every open commitment of one meeting into the tracker; see
-/// [`take_in_row`]. Returns the items made or moved; a meeting gone or
-/// never processed brings nothing.
+/// [`take_in_row`]. Also retires uncorroborated live-card promises that the
+/// finished notes did not keep. Returns the items made or moved; a meeting
+/// gone or never processed brings nothing.
 pub(crate) fn take_in_meeting(
     history: &Connection,
     meetings: &Connection,
@@ -515,6 +746,12 @@ pub(crate) fn take_in_meeting(
             history, meetings, user_name, &meeting, row, now_ms,
         )?);
     }
+    let meeting_id = session_id.uuid().to_string();
+    taken.extend(super::live::drop_uncorroborated(
+        history,
+        &meeting_id,
+        now_ms,
+    )?);
     Ok(taken)
 }
 

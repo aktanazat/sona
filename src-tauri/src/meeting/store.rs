@@ -3773,12 +3773,19 @@ impl MeetingStore {
         owner: Uuid,
         files: crate::shared_pages::MomentPreviewFiles,
     ) -> Result<(), StoreError> {
-        self.moment_previews.lock().map_err(|_| StoreError::Unavailable)?.insert(owner, files);
+        self.moment_previews
+            .lock()
+            .map_err(|_| StoreError::Unavailable)?
+            .insert(owner, files);
         Ok(())
     }
 
     pub(crate) fn release_moment_preview(&self, owner: Uuid) -> Result<(), StoreError> {
-        let files = self.moment_previews.lock().map_err(|_| StoreError::Unavailable)?.remove(&owner);
+        let files = self
+            .moment_previews
+            .lock()
+            .map_err(|_| StoreError::Unavailable)?
+            .remove(&owner);
         drop(files);
         Ok(())
     }
@@ -9046,15 +9053,54 @@ fn last_derived_title(
 /// `text` cut to at most `limit` characters, on a word boundary when there is
 /// one to cut on. No ellipsis: a shortened title is still a title, not a
 /// truncated sentence.
+const DANGLING_TITLE_ENDINGS: &[&str] = &[
+    "the", "a", "an", "for", "to", "of", "with", "and", "or", "but", "in", "on", "at", "by",
+    "from", "as", "into", "over", "about", "that", "which", "who", "says", "said", "is", "are",
+    "was", "were", "will", "be", "their", "his", "her", "its", "our", "your", "this", "these",
+];
+
 fn shortened_to_words(text: &str, limit: usize) -> &str {
     let Some((end, _)) = text.char_indices().nth(limit) else {
         return text;
     };
     let head = &text[..end];
-    match head.rfind(char::is_whitespace) {
-        Some(space) => head[..space].trim_end_matches([',', ';', ':', '-']).trim(),
-        None => head,
+    // Prefer a natural clause boundary inside the budget before cutting mid-clause.
+    let min_clause_bytes = 20;
+    let clause_cut = [
+        ", and ", ", with ", ", while ", ", but ", "; ", ": ", " — ", " – ",
+    ]
+    .iter()
+    .filter_map(|mark| head.rfind(mark))
+    .filter(|&index| index >= min_clause_bytes)
+    .max();
+    let mut cut = match clause_cut {
+        Some(index) => head[..index]
+            .trim_end_matches([',', ';', ':', '-', '—', '–'])
+            .trim(),
+        None => match head.rfind(char::is_whitespace) {
+            Some(space) => head[..space]
+                .trim_end_matches([',', ';', ':', '-', '—', '–'])
+                .trim(),
+            None => head,
+        },
+    };
+    // Never end a truncated title on a dangling article/preposition/conjunction.
+    while let Some(space) = cut.rfind(char::is_whitespace) {
+        let last = cut[space + 1..]
+            .trim_matches(|ch: char| !ch.is_alphanumeric())
+            .to_ascii_lowercase();
+        if !DANGLING_TITLE_ENDINGS.contains(&last.as_str()) {
+            break;
+        }
+        let shorter = cut[..space]
+            .trim_end_matches([',', ';', ':', '-', '—', '–'])
+            .trim();
+        if shorter.is_empty() {
+            break;
+        }
+        cut = shorter;
     }
+    cut
 }
 
 /// Words in the current transcript, whitespace-delimited, with editor
@@ -13465,8 +13511,7 @@ mod tests {
             (80, 80, 0.25),
             (150, 20, 0.5),
             (190, 20, 0.5),
-        ])
-        {
+        ]) {
             let mut packet = captured_packet(track_id, sequence, Some(start_ms * 1_000_000));
             packet.frame_count = duration_ms * 48;
             let samples = vec![value; packet.frame_count as usize];

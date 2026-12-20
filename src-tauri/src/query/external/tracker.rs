@@ -281,6 +281,11 @@ pub enum WorkVerb {
     /// the person you wait on, an agent, done or moot, as one undoable
     /// batch. --dry-run judges and prints what would move.
     Sort(automations::SortArgs),
+    /// Clean and sort untouched items waiting in Triage: upgrades stale
+    /// live-card titles, drops conversational noise and uncorroborated
+    /// ghosts, collapses same-meeting duplicates, and sets direction/owner.
+    #[command(name = "triage-clean")]
+    TriageClean(automations::TriageCleanArgs),
     /// Set when Sona reminds you of a task, project (--project), initiative
     /// (--initiative) or note (--note), or none to clear it.
     Remind(routines::RemindArgs),
@@ -2071,6 +2076,7 @@ impl WorkVerb {
             | Self::TriageUndo(automations::TriageIdArgs { dry_run: true, .. })
             | Self::HousekeepingUndo(automations::HousekeepingUndoArgs { dry_run: true, .. })
             | Self::Sort(automations::SortArgs { dry_run: true })
+            | Self::TriageClean(automations::TriageCleanArgs { dry_run: true, .. })
             | Self::Reminders(_)
             | Self::LabelGroup(routines::LabelGroupArgs { dry_run: true, .. })
             | Self::LabelMerge(routines::LabelMergeArgs { dry_run: true, .. })
@@ -2310,6 +2316,7 @@ impl WorkVerb {
             | Self::TriageUndo(_)
             | Self::HousekeepingUndo(_)
             | Self::Sort(_)
+            | Self::TriageClean(_)
             | Self::Remind(_)
             | Self::ProjectSave(_)
             | Self::ProjectArchive(_)
@@ -3473,6 +3480,7 @@ pub(super) async fn answer(
         WorkVerb::TriageUndo(args) => tracker.triage_undo(args).await,
         WorkVerb::HousekeepingUndo(args) => tracker.housekeeping_undo(args).await,
         WorkVerb::Sort(args) => tracker.sort(args).await,
+        WorkVerb::TriageClean(args) => tracker.triage_clean(args).await,
         WorkVerb::Remind(args) => tracker.remind(args).await,
         WorkVerb::Reminders(args) => tracker.reminders(args).await,
         WorkVerb::Projects(args) => tracker.projects(args).await,
@@ -6447,6 +6455,9 @@ impl Board {
             source_meeting_title: before.and_then(|row| row.source_meeting_title.clone()),
             source_quote: before.and_then(|row| row.source_quote.clone()),
             source_speaker: before.and_then(|row| row.source_speaker.clone()),
+            source_direction: before.and_then(|row| row.source_direction),
+            source_owner_name: before.and_then(|row| row.source_owner_name.clone()),
+            source_firmness: before.and_then(|row| row.source_firmness.clone()),
             source_at_ms: before.and_then(|row| row.source_at_ms),
             blocked_by_open_count: before.map_or(0, |row| row.blocked_by_open_count),
             doer: before.and_then(|row| row.doer.clone()),

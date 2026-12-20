@@ -138,7 +138,7 @@ impl LedgerThreadState {
         matches!(self, Self::Unanswered | Self::Dropped | Self::Ambiguous)
     }
 
-    const fn wire(self) -> &'static str {
+    pub(crate) const fn wire(self) -> &'static str {
         match self {
             Self::Decided => "decided",
             Self::Agreed => "agreed",
@@ -163,7 +163,7 @@ pub enum LedgerFirmness {
 }
 
 impl LedgerFirmness {
-    const fn wire(self) -> &'static str {
+    pub(crate) const fn wire(self) -> &'static str {
         match self {
             Self::Firm => "Firm",
             Self::Soft => "Soft",
@@ -1156,7 +1156,8 @@ mod tests {
         let revision = TranscriptSegmentId::from_uuid(
             uuid::Uuid::parse_str("e2ec30c1-fcbc-4b32-b82c-4696404c7109").unwrap(),
         );
-        let first = "Then the public launch of the harbour map moves to March 14 instead of March 1.";
+        let first =
+            "Then the public launch of the harbour map moves to March 14 instead of March 1.";
         let last = "I will call the supplier tomorrow and ask for a quote on the smaller fixture.";
         let later = "One more change, the public launch of the harbour map moves again, to March 21, because the council meets late.";
         let old_citation = citation(old, 25_876_116_667, 30_766_116_667);
@@ -1243,11 +1244,27 @@ mod tests {
         let first = TranscriptSegmentId::new();
         let second = TranscriptSegmentId::new();
         let returning = TranscriptSegmentId::new();
-        let supplier = "I will call the supplier tomorrow and ask for a quote on the smaller fixture.";
+        let supplier =
+            "I will call the supplier tomorrow and ask for a quote on the smaller fixture.";
         for (earlier, current, returned, other_topic) in [
-            ("Casey, please send the quarterly report by Friday.", "I’ll deliver it Monday.", "The quarterly report is now due Monday.", "quarterly report"),
-            ("I will contact the vendor before Friday.", supplier, "The vendor is ready.", "contact the vendor"),
-            ("Will you call the supplier for a quote?", supplier, "The supplier is ready.", "supplier quote"),
+            (
+                "Casey, please send the quarterly report by Friday.",
+                "I’ll deliver it Monday.",
+                "The quarterly report is now due Monday.",
+                "quarterly report",
+            ),
+            (
+                "I will contact the vendor before Friday.",
+                supplier,
+                "The vendor is ready.",
+                "contact the vendor",
+            ),
+            (
+                "Will you call the supplier for a quote?",
+                supplier,
+                "The supplier is ready.",
+                "supplier quote",
+            ),
         ] {
             let earlier_citation = citation(first, 25_000_000_000, 30_000_000_000);
             let current_citation = citation(second, 56_000_000_000, 60_000_000_000);
@@ -1307,12 +1324,12 @@ mod tests {
             attribute_receipts(
                 &mut subject,
                 &lines,
-                &HashMap::from([
-                    (jordan, "Jordan".to_owned()),
-                    (casey, "Casey".to_owned()),
-                ]),
+                &HashMap::from([(jordan, "Jordan".to_owned()), (casey, "Casey".to_owned())]),
             );
-            assert_eq!(subject.commitments[0].receipt.quote, source.quote, "{earlier}");
+            assert_eq!(
+                subject.commitments[0].receipt.quote, source.quote,
+                "{earlier}"
+            );
             let mut expected = source;
             expected.t_ms = 56_000;
             expected.citations.swap(0, 1);
