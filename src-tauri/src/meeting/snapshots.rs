@@ -973,12 +973,20 @@ impl MeetingSnapshotService {
                 return true;
             }
         };
+        let source_url = Self::frontmost_browser_url(
+            self.sessions()
+                .get(&session_id)
+                .and_then(|watch| watch.capture_bundle_id.as_deref()),
+        );
         {
             let _reader = self.text_reader();
             if !self.reads_text() {
                 return false;
             }
-            if store.insert_snapshot_text(snapshot_id, &reading).is_err() {
+            if store
+                .insert_snapshot_text_with_url(snapshot_id, &reading, source_url.as_deref())
+                .is_err()
+            {
                 skipped.insert(snapshot_id);
                 return true;
             }
@@ -987,7 +995,38 @@ impl MeetingSnapshotService {
         true
     }
 
-    /// Turns reading pictures' words on or off. Off forgets every word read
+    /// Reads the active tab's URL when the captured meeting window is a known
+/// macOS browser. Never blocks for long and silently returns `None` when
+/// automation permission is absent or the app is not a browser.
+#[cfg(target_os = "macos")]
+fn frontmost_browser_url(bundle_id: Option<&str>) -> Option<String> {
+    let app_script = match bundle_id? {
+        "com.apple.Safari" => r#"tell application "Safari" to if (count of windows) > 0 then return URL of current tab of front window"#,
+        "com.google.Chrome" => r#"tell application "Google Chrome" to if (count of windows) > 0 then return URL of active tab of front window"#,
+        "company.thebrowser.Browser" => r#"tell application "Arc" to if (count of windows) > 0 then return URL of active tab of front window"#,
+        "com.brave.Browser" => r#"tell application "Brave Browser" to if (count of windows) > 0 then return URL of active tab of front window"#,
+        "imput.helium" | "net.imput.helium" => r#"tell application "Helium" to if (count of windows) > 0 then return URL of active tab of front window"#,
+        _ => return None,
+    };
+    let output = std::process::Command::new("osascript")
+        .args(["-e", app_script])
+        .stdin(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let url = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    (url.starts_with("http://") || url.starts_with("https://")).then_some(url)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn frontmost_browser_url(_bundle_id: Option<&str>) -> Option<String> {
+    None
+}
+
+/// Turns reading pictures' words on or off. Off forgets every word read
     /// so far; on reads every picture kept so far.
     pub async fn set_text_reading(
         self: &Arc<Self>,

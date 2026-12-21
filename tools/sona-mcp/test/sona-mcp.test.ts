@@ -961,6 +961,7 @@ async function published(selection?: string) {
 
 /** The verbs and flags with which `sona` changes something. */
 const SONA_WRITES = {
+  "book-reflow": true,
   "guidance-save": true,
   "meeting-restore": true,
   "inbox-settings-save": true,

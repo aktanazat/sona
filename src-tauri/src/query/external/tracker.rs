@@ -286,6 +286,30 @@ pub enum WorkVerb {
     /// ghosts, collapses same-meeting duplicates, and sets direction/owner.
     #[command(name = "triage-clean")]
     TriageClean(automations::TriageCleanArgs),
+    /// Compile the living Daily Agent Brief (~/.sona/agent-brief.md) and
+    /// spoken commute script; pass --correct to save a persistent directive.
+    #[command(name = "agent-brief")]
+    AgentBrief(nextgen::AgentBriefArgs),
+    /// Scan git repos, GitHub PRs, Gmail, and iMessage for automatic loop closure.
+    Reconcile(nextgen::ReconcileArgs),
+    /// Run a Meeting-Grounded PR & Diff Review verifying code changes against
+    /// the exact meeting quotes and commitments linked to a task.
+    Review(nextgen::ReviewArgs),
+    /// Cluster recurring cross-meeting themes, objections, and requests.
+    Signals(nextgen::SignalsArgs),
+    /// Set or read today's Daily Theme and its matched task shortlist.
+    Theme(nextgen::ThemeArgs),
+    /// Check booked Sona calendar blocks for meeting overlaps and reflow them.
+    #[command(name = "book-reflow")]
+    BookReflow(nextgen::BookReflowArgs),
+    /// Dry-run backtest a saved Automation against the last N real meetings.
+    #[command(name = "automation-test")]
+    AutomationTest(nextgen::AutomationTestArgs),
+    /// List Living Typed Object schemas (Investor, Customer Pilot, Vendor, etc.).
+    Schemas,
+    /// List records in one Living Typed Object table.
+    #[command(name = "schema-records")]
+    SchemaRecords(nextgen::SchemaRecordsArgs),
     /// Set when Sona reminds you of a task, project (--project), initiative
     /// (--initiative) or note (--note), or none to clear it.
     Remind(routines::RemindArgs),
@@ -2077,6 +2101,18 @@ impl WorkVerb {
             | Self::HousekeepingUndo(automations::HousekeepingUndoArgs { dry_run: true, .. })
             | Self::Sort(automations::SortArgs { dry_run: true })
             | Self::TriageClean(automations::TriageCleanArgs { dry_run: true, .. })
+            | Self::AgentBrief(nextgen::AgentBriefArgs { correct: None, .. })
+            | Self::Reconcile(nextgen::ReconcileArgs { apply: false, .. })
+            | Self::Review(nextgen::ReviewArgs {
+                post_comment: false,
+                ..
+            })
+            | Self::Signals(_)
+            | Self::Theme(nextgen::ThemeArgs { theme: None, .. })
+            | Self::BookReflow(nextgen::BookReflowArgs { dry_run: true })
+            | Self::AutomationTest(_)
+            | Self::Schemas
+            | Self::SchemaRecords(_)
             | Self::Reminders(_)
             | Self::LabelGroup(routines::LabelGroupArgs { dry_run: true, .. })
             | Self::LabelMerge(routines::LabelMergeArgs { dry_run: true, .. })
@@ -2317,6 +2353,11 @@ impl WorkVerb {
             | Self::HousekeepingUndo(_)
             | Self::Sort(_)
             | Self::TriageClean(_)
+            | Self::AgentBrief(_)
+            | Self::Reconcile(_)
+            | Self::Review(_)
+            | Self::Theme(_)
+            | Self::BookReflow(_)
             | Self::Remind(_)
             | Self::ProjectSave(_)
             | Self::ProjectArchive(_)
@@ -2665,6 +2706,7 @@ pub enum WorkAnswer {
     Planner(Box<planner::PlannerAnswer>),
     TriageHints(Box<triage_hints::TriageHintsAnswer>),
     Automations(Box<automations::AutomationsAnswer>),
+    Nextgen(Box<nextgen::NextgenAnswer>),
     ProjectAdmin(Box<catalog::ProjectAdminAnswer>),
     Settings(Box<preferences::ExternalSettings>),
     Changes(save::ExternalWorkChanges),
@@ -3481,6 +3523,15 @@ pub(super) async fn answer(
         WorkVerb::HousekeepingUndo(args) => tracker.housekeeping_undo(args).await,
         WorkVerb::Sort(args) => tracker.sort(args).await,
         WorkVerb::TriageClean(args) => tracker.triage_clean(args).await,
+        WorkVerb::AgentBrief(args) => tracker.agent_brief(args).await,
+        WorkVerb::Reconcile(args) => tracker.reconcile(args).await,
+        WorkVerb::Review(args) => tracker.review(args).await,
+        WorkVerb::Signals(args) => tracker.signals(args).await,
+        WorkVerb::Theme(args) => tracker.theme(args).await,
+        WorkVerb::BookReflow(args) => tracker.book_reflow(args).await,
+        WorkVerb::AutomationTest(args) => tracker.automation_test(args).await,
+        WorkVerb::Schemas => tracker.schemas().await,
+        WorkVerb::SchemaRecords(args) => tracker.schema_records(args).await,
         WorkVerb::Remind(args) => tracker.remind(args).await,
         WorkVerb::Reminders(args) => tracker.reminders(args).await,
         WorkVerb::Projects(args) => tracker.projects(args).await,
@@ -4696,7 +4747,18 @@ impl Tracker<'_> {
     fn applies(&self, what: &str) -> Result<(), ExternalError> {
         match agents::autonomy(self.app) {
             WorkAutonomy::Apply => Ok(()),
-            WorkAutonomy::Suggest => Err(ExternalError::invalid(format!(
+            WorkAutonomy::Tiered if matches!(
+                what,
+                "keeping a task"
+                    | "setting today's focus"
+                    | "adding a talking point"
+                    | "marking a talking point"
+                    | "delegating a task"
+                    | "booking a time block"
+                    | "setting today's theme"
+                    | "saving a brief note"
+            ) => Ok(()),
+            WorkAutonomy::Suggest | WorkAutonomy::Tiered => Err(ExternalError::invalid(format!(
                 "While agents' changes wait for the user, {what} is theirs to do in Sona. Propose a field change with: sona work update. The user can let agents' changes apply in Sona's Settings > Agents."
             ))),
         }
@@ -7467,6 +7529,7 @@ impl WorkAnswer {
             Self::Planner(_) => planner::text(self, &mut text),
             Self::TriageHints(_) => triage_hints::text(self, &mut text),
             Self::Automations(_) => automations::text(self, &mut text),
+            Self::Nextgen(answer) => nextgen::text(answer, &mut text),
             Self::ProjectAdmin(answer) => catalog::admin_text(answer, &mut text),
             Self::Changes(_) => save::text(self, &mut text),
             Self::Sessions(_) | Self::Session(_) => sessions::text(self, &mut text),
@@ -7760,7 +7823,8 @@ impl WorkAnswer {
             | Self::Subscriptions(_)
             | Self::Inbox(_)
             | Self::Updates(_)
-            | Self::ProjectAdmin(_) => true,
+            | Self::ProjectAdmin(_)
+            | Self::Nextgen(_) => true,
         }
     }
 }
@@ -8325,6 +8389,7 @@ mod save;
 pub(crate) use save::MeetingFence;
 mod agent_loops;
 mod automations;
+mod nextgen;
 mod dependencies;
 mod dictations;
 mod digest;

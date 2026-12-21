@@ -648,6 +648,7 @@ final class FloatingPanel {
             defer: true)
         panel.isFloatingPanel = true
         panel.level = .floating
+        panel.sharingType = .none
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
         panel.isOpaque = false
         panel.backgroundColor = .clear
@@ -664,6 +665,11 @@ final class FloatingPanel {
             guard let self, self.keyed, self.shown else { return }
             self.onResignKey?()
         }
+    }
+
+    /// Toggle whether screen capture / screen-sharing excludes this floating panel.
+    func setScreenshareHidden(_ hidden: Bool) {
+        panel.sharingType = hidden ? .none : .readOnly
     }
 
     /// Floats the panel at `placement` on the screen the pointer is on. A

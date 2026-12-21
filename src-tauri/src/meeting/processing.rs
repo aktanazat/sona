@@ -11,6 +11,7 @@ pub(crate) mod live_changes;
 pub(crate) mod live_doc;
 pub(crate) mod live_share;
 mod progress;
+pub(crate) mod wrap_check;
 
 use progress::{RunProgress, TrackSpan};
 
@@ -1904,6 +1905,15 @@ impl MeetingProcessingService {
             }
         }
         self.finish_progress(&store, session_id, progress, run_completed);
+        if run_completed {
+            if let Some(app) = self.app.clone() {
+                tauri::async_runtime::spawn(async move {
+                    let _ =
+                        crate::planning::work::brief_export::work_agent_brief(app, Some(true))
+                            .await;
+                });
+            }
+        }
     }
 
     fn finish_review(
@@ -3174,6 +3184,17 @@ impl MeetingProcessingService {
             .map_err(RunFailure::from)?;
         if let Some(settings) = &settings {
             drop_vocabulary_echoes(&mut evidence, &settings.custom_words);
+            if settings.meeting_screen_text_enabled && settings.meeting_screen_text_in_notes {
+                if let Ok(slide_lines) = store.snapshot_evidence_lines(session_id, 6_000) {
+                    if !slide_lines.is_empty() {
+                        let block = format!(
+                            "\n\nOn-screen slides & links captured during this meeting:\n{}",
+                            slide_lines.join("\n")
+                        );
+                        evidence.user_notes.push_str(&block);
+                    }
+                }
+            }
         }
         if evidence.transcript.is_empty() {
             return Ok(ArtifactGenerationOutcome::NoSpeech);

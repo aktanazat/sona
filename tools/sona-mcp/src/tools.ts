@@ -9343,6 +9343,268 @@ export const TOOLS: readonly ToolDefinition[] = [
     "Delete an automation for good, with its versions and runs.",
     { mutates: "destroys", optIn: true },
   ),
+  {
+    name: "sona_agent_brief",
+    title: "Read Sona's living Daily Agent Brief",
+    description:
+      "Return today's curated ~2 KB Markdown snapshot of active projects, focus tasks, daily theme, open loops by person, recent meetings, running agents, and pinned corrections, plus a spoken commute script. Call this first at session start. Pass write:true to refresh ~/.sona/agent-brief.md; pass correct to save a persistent correction.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        write: {
+          type: "boolean",
+          description: "Write the refreshed Markdown brief to ~/.sona/agent-brief.md.",
+        },
+        correct: {
+          type: "string",
+          description: "Optional persistent correction or directive remembered on every future brief refresh.",
+        },
+        kind: {
+          type: "string",
+          enum: ["correction", "priority", "style"],
+          description: "Kind of pinned note when passing correct.",
+        },
+      },
+      additionalProperties: false,
+    },
+    argv: (input) => [
+      "work",
+      "agent-brief",
+      "--json",
+      ...(flag(input, "write") ? ["--write"] : []),
+      ...optional("--correct", text(input, "correct")),
+      ...optional("--kind", text(input, "kind")),
+    ],
+  },
+  {
+    name: "sona_work_reconcile",
+    title: "Scan git, PRs, Gmail, and iMessage for loop closure",
+    description:
+      "Check open tasks and waiting-on loops against project git repos/GitHub PRs (S-N handles), recent Gmail threads, and local iMessage replies. Defaults to dry-run preview; pass apply:true to apply detected transitions and attach evidence comments.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        apply: {
+          type: "boolean",
+          description: "Apply detected transitions instead of previewing only.",
+        },
+        repo: {
+          type: "string",
+          description: "Optional local git repository path to scan in addition to project-bound repos.",
+        },
+        channels: {
+          type: "array",
+          items: { type: "string" },
+          description: "Subset of channels to scan: git, gmail, imessage.",
+        },
+      },
+      additionalProperties: false,
+    },
+    argv: (input) => {
+      const ch = input.channels !== undefined ? strings(input, "channels") : [];
+      return [
+        "work",
+        "reconcile",
+        "--json",
+        ...(flag(input, "apply") ? ["--apply"] : []),
+        ...optional("--repo", text(input, "repo")),
+        ...(ch.length > 0 ? ["--channels", ch.join(",")] : []),
+      ];
+    },
+  },
+  {
+    name: "sona_work_review",
+    title: "Meeting-grounded PR & diff review",
+    description:
+      "Inspect a local git diff or GitHub PR against a task's exact linked meeting quotes, decisions, and sub-tasks. Separates core logic files from boilerplate/tests (Guided Review) and flags satisfied, partial, or missed promises.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        task: {
+          type: "string",
+          description: "Task handle (e.g. S-12) or UUID.",
+        },
+        repo: {
+          type: "string",
+          description: "Optional git repo path (falls back to the task project's bound repo).",
+        },
+        base: {
+          type: "string",
+          description: "Optional base git ref (e.g. main) to diff against HEAD.",
+        },
+        pr: {
+          type: "string",
+          description: "Optional GitHub PR number or URL for gh pr diff.",
+        },
+        post_comment: {
+          type: "boolean",
+          description: "Post the review summary as a comment on the task.",
+        },
+      },
+      required: ["task"],
+      additionalProperties: false,
+    },
+    argv: (input) => [
+      "work",
+      "review",
+      "--json",
+      ...optional("--repo", text(input, "repo")),
+      ...optional("--base", text(input, "base")),
+      ...optional("--pr", text(input, "pr")),
+      ...(flag(input, "post_comment") ? ["--post-comment"] : []),
+      "--",
+      text(input, "task", true),
+    ],
+  },
+  {
+    name: "sona_work_signals",
+    title: "Cluster recurring cross-meeting signals",
+    description:
+      "Aggregate recurring themes, objections, open questions, and commitments across retained meetings (excluding kept-local series) with occurrence counts and verbatim meeting links.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        days: {
+          type: "integer",
+          minimum: 1,
+          maximum: 365,
+          description: "Lookback window in days (default 30).",
+        },
+        folder: {
+          type: "string",
+          description: "Optional meeting folder name or id to scope clustering.",
+        },
+      },
+      additionalProperties: false,
+    },
+    argv: (input) => [
+      "work",
+      "signals",
+      "--json",
+      ...optional("--days", count(input, "days")),
+      ...optional("--folder", text(input, "folder")),
+    ],
+  },
+  {
+    name: "sona_work_theme",
+    title: "Read or set today's Daily Theme shortlist",
+    description:
+      "Read or set today's Daily Theme ('what matters today') and return the highest-matching open tasks ranked across titles, projects, people, and details.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        theme: {
+          type: "string",
+          description: "Optional theme text to save for the day; omit to read current theme.",
+        },
+        day: {
+          type: "string",
+          description: "Optional YYYY-MM-DD day; defaults to today.",
+        },
+      },
+      additionalProperties: false,
+    },
+    argv: (input) => {
+      const th = text(input, "theme");
+      return [
+        "work",
+        "theme",
+        "--json",
+        ...optional("--day", text(input, "day")),
+        ...(th !== null ? ["--", th] : []),
+      ];
+    },
+  },
+  {
+    name: "sona_work_book_reflow",
+    title: "Auto-reflow conflicted Sona calendar blocks",
+    description:
+      "Check future Sona-booked time blocks against the calendar and move any block now overlapped by a new meeting to the next free slot matching task estimate and work hours.",
+    mutates: "changes",
+    inputSchema: {
+      type: "object",
+      properties: {
+        dry_run: {
+          type: "boolean",
+          description: "Return what would move and write nothing.",
+        },
+      },
+      additionalProperties: false,
+    },
+    argv: (input) => [
+      "work",
+      "book-reflow",
+      ...(flag(input, "dry_run") ? ["--dry-run"] : []),
+      "--json",
+    ],
+  },
+  {
+    name: "sona_work_automation_test",
+    title: "Dry-run backtest a Sona automation",
+    description:
+      "Evaluate a saved automation read-only against the last N recent meetings to preview which meetings trigger it before turning it on.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        automation: {
+          type: "string",
+          description: "Automation name or id.",
+        },
+        last: {
+          type: "integer",
+          minimum: 1,
+          maximum: 20,
+          description: "Number of recent meetings to backtest (default 5).",
+        },
+      },
+      required: ["automation"],
+      additionalProperties: false,
+    },
+    argv: (input) => [
+      "work",
+      "automation-test",
+      "--json",
+      ...optional("--last", count(input, "last")),
+      "--",
+      text(input, "automation", true),
+    ],
+  },
+  {
+    name: "sona_work_schemas",
+    title: "List Living Typed Object schemas",
+    description:
+      "List structured object tables (such as Investor, Customer Pilot, Vendor) with field definitions and record counts.",
+    inputSchema: {
+      type: "object",
+      properties: {},
+      additionalProperties: false,
+    },
+    argv: () => ["work", "schemas", "--json"],
+  },
+  {
+    name: "sona_work_schema_records",
+    title: "List records in a Living Typed Object table",
+    description:
+      "Return all rows and per-cell meeting quote provenance for a Living Typed Object schema by name or id.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        object_type: {
+          type: "string",
+          description: "Object type name or id from sona_work_schemas.",
+        },
+      },
+      required: ["object_type"],
+      additionalProperties: false,
+    },
+    argv: (input) => [
+      "work",
+      "schema-records",
+      "--json",
+      "--",
+      text(input, "object_type", true),
+    ],
+  },
 ];
 
 /** The tools a server publishes for one `SONA_MCP_TOOLS` value: unset or

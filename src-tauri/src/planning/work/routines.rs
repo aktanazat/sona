@@ -1137,7 +1137,7 @@ pub(crate) async fn agent_template_use_as(
 ) -> Result<Vec<WorkItem>, String> {
     let using = match agents::autonomy(app) {
         WorkAutonomy::Apply => using.clone(),
-        WorkAutonomy::Suggest => WorkTemplateUse {
+        WorkAutonomy::Suggest | WorkAutonomy::Tiered => WorkTemplateUse {
             status: Some(WorkStatus::Triage),
             ..using.clone()
         },

@@ -641,6 +641,20 @@ final class SettingsStore {
         await send("show_hud_pill_now", key: "hud_pill_hidden_until_ms")
     }
 
+    func setHideFloatingInScreenshare(_ enabled: Bool) async {
+        await write(
+            \.hideFloatingInScreenshare, enabled, "change_hide_floating_in_screenshare_setting",
+            ["enabled": .bool(enabled)], key: "hide_floating_in_screenshare"
+        )
+    }
+
+    func setMeetingNotchPillEnabled(_ enabled: Bool) async {
+        await write(
+            \.meetingNotchPillEnabled, enabled, "change_meeting_notch_pill_enabled_setting",
+            ["enabled": .bool(enabled)], key: "meeting_notch_pill_enabled"
+        )
+    }
+
     func setPlaybackWhileRecording(_ behavior: PlaybackWhileRecording) async {
         await write(
             \.playbackWhileRecording, behavior, "change_playback_while_recording_setting",

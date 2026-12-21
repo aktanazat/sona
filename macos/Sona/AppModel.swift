@@ -464,6 +464,7 @@ final class AppModel {
     let routines: RoutinesStore
     let updatesFeed: UpdatesStore
     let loops: LoopsStore
+    let nextGen: NextGenStore
     let workFocus = WorkFocus()
     let rituals: RitualStore
     let heard: LiveCardStore
@@ -472,6 +473,7 @@ final class AppModel {
     @ObservationIgnored let core = Core()
     @ObservationIgnored let workKeys = WorkKeys()
     @ObservationIgnored private lazy var pill = FloatingPanel(AnyView(HUDPill().environment(self)))
+    @ObservationIgnored private lazy var notchPill = FloatingPanel(AnyView(NotchMeetingPill().environment(self)))
     @ObservationIgnored private var cancelPromptPanel: FloatingPanel?
     @ObservationIgnored private lazy var consent = FloatingPanel(AnyView(consentPanel()), arrival: .slide)
     @ObservationIgnored private let windowAttached: WindowAttachedCard
@@ -554,6 +556,7 @@ final class AppModel {
         routines = RoutinesStore(core: core)
         updatesFeed = UpdatesStore(core: core)
         loops = LoopsStore(core: core)
+        nextGen = NextGenStore(core: core)
         rituals = RitualStore(core: core)
         heard = LiveCardStore(core: core)
         liveDoc = LiveDocStore(core: core)
@@ -1293,6 +1296,7 @@ final class AppModel {
         }
         track { [weak self] in self?.syncPill() }
         track { [weak self] in self?.syncConsent() }
+        track { [weak self] in self?.syncNotchPill() }
         track { [weak self] in self?.syncNavigation() }
         track { [weak self] in self?.quietReviewScheduler.update() }
         track { [weak self] in self?.holdPlaybackWhileCapturing() }
@@ -1547,10 +1551,23 @@ final class AppModel {
     /// this only places it on the screen the pointer is on: a card at the top
     /// right, a recording flush against the right edge.
     private func syncConsent() {
+        consent.setScreenshareHidden(settings.settings.hideFloatingInScreenshare)
         if let card = live.card {
             consent.show(at: card.docksAtEdge ? .flushRight : .topTrailing)
         } else {
             consent.hide()
+        }
+    }
+
+    private func syncNotchPill() {
+        let hiddenInShare = settings.settings.hideFloatingInScreenshare
+        pill.setScreenshareHidden(hiddenInShare)
+        cancelPromptPanel?.setScreenshareHidden(hiddenInShare)
+        notchPill.setScreenshareHidden(hiddenInShare)
+        if !coreStopped, settings.settings.meetingNotchPillEnabled, live.live != nil {
+            notchPill.show(at: .edge(.top))
+        } else {
+            notchPill.hide()
         }
     }
 

@@ -155,6 +155,9 @@ private struct TasksListing: View {
             if let draft {
                 TaskFilterBar(draft: draft)
             }
+            if !groups.isEmpty {
+                ViewActionBar(taskIds: groups.flatMap(\.rows).map(\.id))
+            }
             if let error = store.listError, store.items != nil {
                 HStack(spacing: 10) {
                     Text(error).metaText(Theme.live).lineLimit(1)

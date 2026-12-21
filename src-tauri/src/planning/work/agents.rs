@@ -170,7 +170,9 @@ pub(super) fn doers(
         "AND task_id IN (SELECT value FROM json_each(?1))",
     )?;
     let doers = statement
-        .query_map(keys.params(), |row| Ok((row.get::<_, String>(2)?, read_doer(row)?)))?
+        .query_map(keys.params(), |row| {
+            Ok((row.get::<_, String>(2)?, read_doer(row)?))
+        })?
         .collect::<rusqlite::Result<_>>()?;
     Ok(doers)
 }
@@ -584,10 +586,46 @@ const fn working(status: WorkStatus) -> bool {
     )
 }
 
+/// Returns true when a description change is a small low-blast-radius edit
+/// (typo fix or brief append ≤120 chars and ≤20% size change) rather than a
+/// full rewrite or deletion.
+fn small_details_edit(before: Option<&str>, after: Option<&str>) -> bool {
+    let (Some(old), Some(new)) = (before, after) else {
+        return false;
+    };
+    if old.is_empty() || new.is_empty() {
+        return false;
+    }
+    let delta = old.len().abs_diff(new.len());
+    delta <= 120 && delta * 5 <= old.len().max(1)
+}
+
+/// Applies one low-blast-radius field patch onto `direct`.
+fn merge_direct_field(direct: &mut WorkPatch, field: &FieldChange) {
+    match field.field {
+        WorkProposalField::Status => direct.status = field.patch.status,
+        WorkProposalField::Labels => direct.label_ids = field.patch.label_ids.clone(),
+        WorkProposalField::Project => {
+            direct.project_id = field.patch.project_id.clone();
+            if field.patch.milestone_id.is_some() {
+                direct.milestone_id = field.patch.milestone_id.clone();
+            }
+        }
+        WorkProposalField::Milestone => direct.milestone_id = field.patch.milestone_id.clone(),
+        WorkProposalField::Estimate => direct.estimate = field.patch.estimate,
+        WorkProposalField::Cycle => direct.cycle = field.patch.cycle,
+        WorkProposalField::ForPerson => direct.for_person_id = field.patch.for_person_id.clone(),
+        WorkProposalField::Snoozed => direct.snoozed_until_ms = field.patch.snoozed_until_ms,
+        WorkProposalField::Details => direct.details = field.patch.details.clone(),
+        _ => {}
+    }
+}
+
 /// One agent's patch to one item. With agents' changes set to apply, all of
-/// it applies; set to suggest, every field waits for the user except the
-/// status of an item the agent works, moving between Backlog, Todo and In
-/// progress.
+/// it applies; set to tiered, low-blast-radius metadata & minor description
+/// edits apply immediately while structural/status/owner/due changes propose;
+/// set to suggest, every field waits except the status of an item the agent
+/// works moving between Backlog, Todo and In progress.
 fn agent_edit(
     tx: &Connection,
     meetings: Option<&Connection>,
@@ -600,6 +638,42 @@ fn agent_edit(
     let before = items::item(tx, id)?;
     let (direct, waiting) = match agent.autonomy {
         WorkAutonomy::Apply => (patch.clone(), Vec::new()),
+        WorkAutonomy::Tiered => {
+            let works_it = doer(tx, id)?.is_some_and(|doer| same(&doer.agent, agent.name));
+            let mut direct = WorkPatch::default();
+            let mut waiting = Vec::new();
+            let repeat = items::repeat_change(tx, id, patch, change.at_ms)?;
+            for field in field_changes(&before, repeat, patch) {
+                let low_blast = match field.field {
+                    WorkProposalField::Status => field.patch.status.is_some_and(|status| {
+                        works_it && working(before.status) && working(status)
+                    }),
+                    WorkProposalField::Labels
+                    | WorkProposalField::Project
+                    | WorkProposalField::Milestone
+                    | WorkProposalField::Estimate
+                    | WorkProposalField::Cycle
+                    | WorkProposalField::ForPerson
+                    | WorkProposalField::Snoozed => true,
+                    WorkProposalField::Details => small_details_edit(
+                        before.details.as_deref(),
+                        field.patch.details.as_ref().and_then(|d| d.as_deref()),
+                    ),
+                    WorkProposalField::Title
+                    | WorkProposalField::Priority
+                    | WorkProposalField::Owner
+                    | WorkProposalField::Due
+                    | WorkProposalField::Recurrence
+                    | WorkProposalField::Parent => false,
+                };
+                if low_blast {
+                    merge_direct_field(&mut direct, &field);
+                } else {
+                    waiting.push(field);
+                }
+            }
+            (direct, waiting)
+        }
         WorkAutonomy::Suggest => {
             let works_it = doer(tx, id)?.is_some_and(|doer| same(&doer.agent, agent.name));
             let mut direct = WorkPatch::default();
@@ -791,7 +865,7 @@ pub(crate) async fn create_as(
 ) -> Result<WorkItem, String> {
     let item = match autonomy(app) {
         WorkAutonomy::Apply => super::create_as(app, WorkActor::Agent, operation_id, input).await,
-        WorkAutonomy::Suggest => {
+        WorkAutonomy::Suggest | WorkAutonomy::Tiered => {
             let input = WorkItemInput {
                 status: Some(WorkStatus::Triage),
                 ..input.clone()
@@ -819,7 +893,7 @@ pub(crate) async fn subtask_create_as(
 ) -> Result<Vec<WorkItem>, String> {
     let inputs: Vec<WorkItemInput> = match autonomy(app) {
         WorkAutonomy::Apply => inputs.to_vec(),
-        WorkAutonomy::Suggest => inputs
+        WorkAutonomy::Suggest | WorkAutonomy::Tiered => inputs
             .iter()
             .map(|input| WorkItemInput {
                 status: Some(WorkStatus::Triage),
@@ -846,7 +920,14 @@ pub(crate) fn copy_as(
     with_subtasks: bool,
     hidden: &HashSet<String>,
 ) -> Result<Vec<WorkItem>, String> {
-    let items = super::copy_as(app, WorkActor::Agent, operation_id, id, with_subtasks, hidden)?;
+    let items = super::copy_as(
+        app,
+        WorkActor::Agent,
+        operation_id,
+        id,
+        with_subtasks,
+        hidden,
+    )?;
     let ids: Vec<String> = items.iter().map(|item| item.id.clone()).collect();
     if let Some(since) = items.iter().map(|item| item.created_at_ms).min() {
         credit_since(app, &ids, since, agent)?;
@@ -1138,11 +1219,10 @@ pub(crate) fn guidance_save_as(
 /// The guidance as a section of a prompt, or none while nothing is saved.
 /// A failed read leaves it out: missing guidance must not stop an answer.
 pub(crate) fn guidance_block(app: &AppHandle) -> Option<String> {
-    let current = crate::planning::history(&app.state::<Arc<HistoryManager>>(), |conn| {
-        guidance(conn)
-    })
-    .inspect_err(|error| log::warn!("Standing guidance could not be read: {error}"))
-    .ok()?;
+    let current =
+        crate::planning::history(&app.state::<Arc<HistoryManager>>(), |conn| guidance(conn))
+            .inspect_err(|error| log::warn!("Standing guidance could not be read: {error}"))
+            .ok()?;
     (!current.text.is_empty()).then(|| {
         format!(
             "\nStanding guidance from the user, for every answer and change. \
@@ -1202,6 +1282,10 @@ fn prompt(
     }
     let (reviews, confirms) = match autonomy {
         WorkAutonomy::Suggest => (" (the user reviews the change)", " (the user confirms it)"),
+        WorkAutonomy::Tiered => (
+            " (metadata applies; status/owner/due wait for review)",
+            " (the user confirms it)",
+        ),
         WorkAutonomy::Apply => ("", ""),
     };
     let _ = write!(
@@ -1263,8 +1347,8 @@ pub async fn work_delegate(
         Arc::clone(history.inner()),
         &meetings,
         move |history, meeting_conn| {
-        super::detail(history, meeting_conn, user_name.as_deref(), &root, &id)
-    },
+            super::detail(history, meeting_conn, user_name.as_deref(), &root, &id)
+        },
     )
     .await?;
     Ok(WorkDelegation {
@@ -1874,7 +1958,10 @@ mod tests {
         let history = history();
         assert_eq!(guidance(&history).unwrap().version, 0);
         let first = save_guidance(&history, " Title tasks as verbs. ", "Aktan", AT).unwrap();
-        assert_eq!((first.version, first.text.as_str()), (1, "Title tasks as verbs."));
+        assert_eq!(
+            (first.version, first.text.as_str()),
+            (1, "Title tasks as verbs.")
+        );
         let same = save_guidance(&history, "Title tasks as verbs.", "Aktan", AT + 1).unwrap();
         assert_eq!((same.version, same.saved_at_ms), (1, AT));
         save_guidance(&history, "", "Aktan", AT + 2).unwrap();

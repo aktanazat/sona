@@ -415,7 +415,10 @@ impl Tracker<'_> {
                 super::handle(row.item.number)
             )));
         }
-        let set_doer = matches!(agents::autonomy(self.app), WorkAutonomy::Apply);
+        let set_doer = matches!(
+            agents::autonomy(self.app),
+            WorkAutonomy::Apply | WorkAutonomy::Tiered
+        );
         let operation_id = args.write.fresh_operation_id();
         // The command line runs in the agent's own folder, the one its changes are in.
         let folder = std::env::current_dir()

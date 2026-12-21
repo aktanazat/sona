@@ -118,20 +118,109 @@ impl MeetingStore {
         Ok(None)
     }
 
-    /// Keeps the words one picture shows. A picture deleted while it was read
-    /// keeps nothing, and one read already keeps its first reading.
+    /// Keeps the words one picture shows, plus any captured browser URL.
     pub(crate) fn insert_snapshot_text(
         &self,
         snapshot_id: MeetingSnapshotId,
         reading: &ScreenText,
     ) -> Result<(), StoreError> {
+        self.insert_snapshot_text_with_url(snapshot_id, reading, None)
+    }
+
+    pub(crate) fn insert_snapshot_text_with_url(
+        &self,
+        snapshot_id: MeetingSnapshotId,
+        reading: &ScreenText,
+        source_url: Option<&str>,
+    ) -> Result<(), StoreError> {
+        let url = source_url
+            .map(str::trim)
+            .filter(|u| u.starts_with("http://") || u.starts_with("https://"))
+            .map(|u| u.chars().take(500).collect::<String>());
         self.connection()?.execute(
-            "INSERT INTO meeting_snapshot_texts (snapshot_id, title, text)
-             SELECT snapshot_id, ?2, ?3 FROM meeting_snapshots WHERE snapshot_id = ?1
-             ON CONFLICT (snapshot_id) DO NOTHING",
-            params![snapshot_id.uuid().to_string(), reading.title, reading.text],
+            "INSERT INTO meeting_snapshot_texts (snapshot_id, title, text, source_url)
+             SELECT snapshot_id, ?2, ?3, ?4 FROM meeting_snapshots WHERE snapshot_id = ?1
+             ON CONFLICT (snapshot_id) DO UPDATE SET
+               source_url = COALESCE(meeting_snapshot_texts.source_url, excluded.source_url)",
+            params![
+                snapshot_id.uuid().to_string(),
+                reading.title,
+                reading.text,
+                url
+            ],
         )?;
         Ok(())
+    }
+
+    /// Timestamp-aligned, deduplicated slide/screen OCR excerpts for feeding
+    /// into meeting notes, ledger, and chat evidence when enabled in Settings.
+    pub(crate) fn snapshot_evidence_lines(
+        &self,
+        session_id: MeetingSessionId,
+        max_bytes: usize,
+    ) -> Result<Vec<String>, StoreError> {
+        if max_bytes == 0 {
+            return Ok(Vec::new());
+        }
+        let connection = self.connection()?;
+        let mut stmt = connection.prepare(
+            "SELECT s.offset_ns, COALESCE(t.title, ''), COALESCE(t.text, ''), t.source_url
+               FROM meeting_snapshots s
+               JOIN meeting_snapshot_texts t ON t.snapshot_id = s.snapshot_id
+              WHERE s.session_id = ?1
+                AND (length(trim(COALESCE(t.title, ''))) > 0
+                  OR length(trim(COALESCE(t.text, ''))) > 0)
+              ORDER BY s.offset_ns, s.captured_at_utc_ms, s.snapshot_id",
+        )?;
+        let mut rows = stmt.query(params![id(session_id)])?;
+        let mut lines = Vec::new();
+        let mut prev_key = String::new();
+        let mut used = 0usize;
+        while let Some(row) = rows.next()? {
+            let offset_ns = from_i64(row.get(0)?)?;
+            let title: String = row.get(1)?;
+            let text: String = row.get(2)?;
+            let source_url: Option<String> = row.get(3)?;
+            let clean_title = title.trim();
+            let clean_text: String = text
+                .split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .chars()
+                .take(280)
+                .collect();
+            let dedup_key = format!(
+                "{}|{}",
+                clean_title.to_ascii_lowercase(),
+                clean_text.chars().take(60).collect::<String>().to_ascii_lowercase()
+            );
+            if dedup_key == prev_key || (clean_title.is_empty() && clean_text.is_empty()) {
+                continue;
+            }
+            prev_key = dedup_key;
+            let total_secs = offset_ns / 1_000_000_000;
+            let mins = total_secs / 60;
+            let secs = total_secs % 60;
+            let url_part = source_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|u| !u.is_empty())
+                .map(|u| format!(" ({u})"))
+                .unwrap_or_default();
+            let line = if clean_title.is_empty() {
+                format!("[On screen @ {mins:02}:{secs:02}{url_part}] {clean_text}")
+            } else if clean_text.is_empty() || clean_text.eq_ignore_ascii_case(clean_title) {
+                format!("[On screen @ {mins:02}:{secs:02} — {clean_title}{url_part}]")
+            } else {
+                format!("[On screen @ {mins:02}:{secs:02} — {clean_title}{url_part}] {clean_text}")
+            };
+            if used.saturating_add(line.len()) > max_bytes {
+                break;
+            }
+            used = used.saturating_add(line.len() + 1);
+            lines.push(line);
+        }
+        Ok(lines)
     }
 
     /// Forgets the words of every picture in every meeting.

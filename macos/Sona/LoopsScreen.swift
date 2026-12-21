@@ -101,6 +101,7 @@ private struct WorkLoopPage: View {
                 }
                 WorkLoopEditor(store: store, loop: detail.loop)
                     .id(detail.loop.id)
+                AutomationBacktestSection(loopId: detail.loop.id)
                 runs(detail)
                 versions(detail)
             } else if store.error == nil {

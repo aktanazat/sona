@@ -1017,6 +1017,10 @@ pub(crate) fn apply_all(conn: &rusqlite::Connection) -> rusqlite::Result<()> {
         crate::planning::work::sort::SORT_MIGRATION,
         crate::planning::work::triage_clean::TRIAGE_CLEAN_MIGRATION,
         crate::planning::work::triage_clean::TRIAGE_MUTE_MIGRATION,
+        crate::planning::work::brief_export::BRIEF_NOTES_MIGRATION,
+        crate::planning::work::reconcile::PROJECT_REPOS_MIGRATION,
+        crate::planning::work::signals::OBJECT_SCHEMAS_MIGRATION,
+        crate::planning::work::day_theme::DAY_THEME_MIGRATION,
     ] {
         conn.execute_batch(migration)?;
     }

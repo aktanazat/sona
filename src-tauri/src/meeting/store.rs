@@ -1754,6 +1754,7 @@ static MIGRATIONS: &[M] = &[
             actions_count INTEGER NOT NULL
         );",
     ),
+    M::up("ALTER TABLE meeting_snapshot_texts ADD COLUMN source_url TEXT;"),
 ];
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum StoreError {
@@ -7721,7 +7722,7 @@ impl MeetingStore {
         Ok(receipt)
     }
 
-    fn connection(&self) -> Result<MutexGuard<'_, Connection>, StoreError> {
+    pub(crate) fn connection(&self) -> Result<MutexGuard<'_, Connection>, StoreError> {
         self.connection.lock().map_err(|_| StoreError::Unavailable)
     }
 

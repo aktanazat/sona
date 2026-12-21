@@ -275,8 +275,9 @@ private struct ScratchNoteEditorPage: View {
             ScratchNoteEditor(
                 text: bodyText, focused: $editorFocused, mentions: mentions, mention: mention, noteId: store.openId,
                 document: store.session)
-            .padding(.bottom, 24)
+            .padding(.bottom, 16)
             .zIndex(1)
+            InlineAgentBar(store: store)
             connections
             if let note = store.saved {
                 PlanningCommentsView(threads: model.comments, subject: PlanningCommentSubject(kind: .note, id: note.id))

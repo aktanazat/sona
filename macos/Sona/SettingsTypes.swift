@@ -366,6 +366,10 @@ struct AppSettings: SettingsProjection, Equatable {
     /// second unload on the timeout menu.
     var debugMode = false
     var meetingOpenWindowsEnabled = true
+    var hideFloatingInScreenshare = true
+    var meetingNotchPillEnabled = true
+    var workHoursStart: Int = 9
+    var workHoursEnd: Int = 18
 
     private enum Key: String, CodingKey, CaseIterable {
         case bindings, pushToTalk, audioFeedback, audioFeedbackVolume, soundTheme
@@ -385,6 +389,10 @@ struct AppSettings: SettingsProjection, Equatable {
         case countWordsPerApp
         case commandAnswersInChat
         case meetingOpenWindowsEnabled
+        case hideFloatingInScreenshare
+        case meetingNotchPillEnabled
+        case workHoursStart
+        case workHoursEnd
     }
 
     init() {}
@@ -447,6 +455,10 @@ struct AppSettings: SettingsProjection, Equatable {
         hudPillHiddenUntilMs = try? box.decodeIfPresent(Int64.self, forKey: .hudPillHiddenUntilMs)
         debugMode = value(.debugMode, debugMode)
         meetingOpenWindowsEnabled = value(.meetingOpenWindowsEnabled, meetingOpenWindowsEnabled)
+        hideFloatingInScreenshare = value(.hideFloatingInScreenshare, hideFloatingInScreenshare)
+        meetingNotchPillEnabled = value(.meetingNotchPillEnabled, meetingNotchPillEnabled)
+        workHoursStart = value(.workHoursStart, workHoursStart)
+        workHoursEnd = value(.workHoursEnd, workHoursEnd)
     }
 
     /// The binding rows in a stable order: the ones the settings pages name

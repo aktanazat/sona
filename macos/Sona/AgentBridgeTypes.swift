@@ -311,11 +311,12 @@ struct AgentBridgeUpdate: Decodable, Sendable {
 /// Whether changes to tasks land at once or wait for the user: one setting
 /// for agents, one for Sona's own suggestions.
 enum WorkAutonomy: String, Codable, CaseIterable, Hashable, Sendable {
-    case suggest, apply
+    case suggest, tiered, apply
 
     var label: String {
         switch self {
         case .suggest: "Suggest"
+        case .tiered: "Tiered"
         case .apply: "Apply"
         }
     }

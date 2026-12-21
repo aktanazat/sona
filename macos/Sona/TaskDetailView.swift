@@ -226,6 +226,7 @@ private struct DetailMain: View {
             ReactionStrip(subject: .task, id: row.id, reactions: detail?.reactions ?? [])
                 .padding(.top, 12)
             DetailEvidence(row: row, links: detail?.evidence ?? [])
+            TaskDiffReviewCard(taskId: row.id)
             DetailActivity(row: row, activity: detail?.activity)
                 .padding(.top, 32)
             DetailComments(row: row, comments: detail?.comments,

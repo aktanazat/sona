@@ -1,0 +1,599 @@
+//! Living Daily Agent Brief (`~/.sona/agent-brief.md` + `sona://brief`) and
+//! Commute Audio Brief narration script.
+//!
+//! Compiles a compact (~1.5–2 KB) situational snapshot of active initiatives,
+//! projects, today's focus & theme, open commitments by person (excluding
+//! kept-on-Mac meetings), recent decisions, active agent sessions, and user
+//! corrections that persist across every refresh.
+
+use super::now_ms;
+use crate::managers::history::HistoryManager;
+use crate::meeting::session::MeetingSessionManager;
+use crate::meeting::store::MeetingStore;
+use anyhow::Result;
+use chrono::Local;
+use rusqlite::{params, Connection};
+use serde::Serialize;
+use specta::Type;
+use std::collections::{BTreeMap, HashSet};
+use std::path::PathBuf;
+use std::sync::Arc;
+use tauri::{AppHandle, Manager};
+use uuid::Uuid;
+
+pub(crate) const BRIEF_NOTES_MIGRATION: &str = "CREATE TABLE IF NOT EXISTS planning_brief_notes (
+    id TEXT PRIMARY KEY NOT NULL,
+    kind TEXT NOT NULL CHECK(kind IN ('correction', 'priority', 'style')),
+    text TEXT NOT NULL CHECK(length(trim(text)) > 0),
+    updated_at_ms INTEGER NOT NULL
+);";
+
+#[derive(Clone, Debug, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentBriefNote {
+    pub id: String,
+    pub kind: String,
+    pub text: String,
+    pub updated_at_ms: i64,
+}
+
+#[derive(Clone, Debug, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentBrief {
+    pub generated_at_ms: i64,
+    pub day: String,
+    pub theme: Option<String>,
+    pub markdown: String,
+    pub spoken_script: String,
+    pub file_path: Option<String>,
+    pub notes: Vec<AgentBriefNote>,
+    pub stats: AgentBriefStats,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Type)]
+#[serde(rename_all = "camelCase")]
+pub struct AgentBriefStats {
+    pub focus_count: u32,
+    pub overdue_count: u32,
+    pub due_today_count: u32,
+    pub waiting_on_count: u32,
+    pub active_projects: u32,
+    pub active_agents: u32,
+    pub recent_meetings: u32,
+}
+
+pub(crate) fn brief_file_path() -> Option<PathBuf> {
+    std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".sona").join("agent-brief.md"))
+}
+
+pub(crate) fn list_notes(conn: &Connection) -> Result<Vec<AgentBriefNote>> {
+    let mut stmt = conn.prepare(
+        "SELECT id, kind, text, updated_at_ms
+         FROM planning_brief_notes
+         ORDER BY updated_at_ms DESC",
+    )?;
+    let rows = stmt
+        .query_map([], |row| {
+            Ok(AgentBriefNote {
+                id: row.get(0)?,
+                kind: row.get(1)?,
+                text: row.get(2)?,
+                updated_at_ms: row.get(3)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
+pub(crate) fn save_note(
+    conn: &Connection,
+    id: Option<&str>,
+    kind: &str,
+    text: &str,
+    at_ms: i64,
+) -> Result<AgentBriefNote, String> {
+    let clean = text.trim();
+    if clean.is_empty() {
+        return Err("Brief note text cannot be empty.".into());
+    }
+    let kind = match kind.trim().to_ascii_lowercase().as_str() {
+        "correction" | "priority" | "style" => kind.trim().to_ascii_lowercase(),
+        _ => "correction".to_string(),
+    };
+    let note_id = id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| Uuid::new_v4().to_string());
+    conn.execute(
+        "INSERT INTO planning_brief_notes (id, kind, text, updated_at_ms)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(id) DO UPDATE SET
+           kind = excluded.kind,
+           text = excluded.text,
+           updated_at_ms = excluded.updated_at_ms",
+        params![note_id, kind, clean, at_ms],
+    )
+    .map_err(|e| e.to_string())?;
+    Ok(AgentBriefNote {
+        id: note_id,
+        kind,
+        text: clean.to_string(),
+        updated_at_ms: at_ms,
+    })
+}
+
+pub(crate) fn delete_note(conn: &Connection, id: &str) -> Result<bool, String> {
+    let n = conn
+        .execute("DELETE FROM planning_brief_notes WHERE id = ?1", [id])
+        .map_err(|e| e.to_string())?;
+    Ok(n > 0)
+}
+
+fn kept_local_meeting_ids(store: &MeetingStore) -> HashSet<String> {
+    let Ok(conn) = store.connection() else {
+        return HashSet::new();
+    };
+    let Ok(mut stmt) = conn.prepare(
+        "SELECT m.id
+         FROM meeting_sessions m
+         JOIN meeting_series_preferences s ON s.series_key = m.calendar_series_key
+         WHERE s.keep_local = 1",
+    ) else {
+        return HashSet::new();
+    };
+    stmt.query_map([], |r| r.get::<_, String>(0))
+        .ok()
+        .map(|rows| rows.flatten().collect())
+        .unwrap_or_default()
+}
+
+pub(crate) fn build_in(
+    hconn: &Connection,
+    store: Option<&MeetingStore>,
+    now: i64,
+    write_disk: bool,
+) -> Result<AgentBrief, String> {
+    let today = Local::now().format("%Y-%m-%d").to_string();
+    let kept_local = store.map(kept_local_meeting_ids).unwrap_or_default();
+
+    let theme: Option<String> = hconn
+        .query_row(
+            "SELECT theme FROM planning_day_themes WHERE day = ?1",
+            [&today],
+            |r| r.get(0),
+        )
+        .ok();
+
+    let notes = list_notes(hconn).unwrap_or_default();
+
+    // Standing guidance text (if set).
+    let guidance: Option<String> = hconn
+        .query_row(
+            "SELECT text FROM planning_agent_guidance WHERE id = 1",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+
+    // Today's Focus tasks.
+    let mut focus_tasks: Vec<(i64, String, String)> = Vec::new();
+    if let Ok(mut stmt) = hconn.prepare(
+        "SELECT t.number, t.title, t.status
+         FROM planning_days d
+         JOIN planning_tasks t ON t.id = d.task_id
+         WHERE d.day = ?1 AND t.archived_at_ms IS NULL
+         ORDER BY d.position ASC",
+    ) {
+        if let Ok(rows) = stmt.query_map([&today], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        }) {
+            focus_tasks.extend(rows.flatten());
+        }
+    }
+
+    // Active projects.
+    let mut projects: Vec<(String, String, i64, i64)> = Vec::new();
+    if let Ok(mut stmt) = hconn.prepare(
+        "SELECT p.name, p.status,
+                (SELECT COUNT(*) FROM planning_tasks t WHERE t.project_id = p.id AND t.archived_at_ms IS NULL AND t.status IN ('backlog','not_started','in_progress')),
+                (SELECT COUNT(*) FROM planning_tasks t WHERE t.project_id = p.id AND t.archived_at_ms IS NULL AND t.status = 'done')
+         FROM planning_projects p
+         WHERE p.archived_at_ms IS NULL AND p.status IN ('active', 'planned')
+         ORDER BY CASE p.status WHEN 'active' THEN 0 ELSE 1 END, p.updated_at_ms DESC
+         LIMIT 10",
+    ) {
+        if let Ok(rows) = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, i64>(3)?,
+            ))
+        }) {
+            projects.extend(rows.flatten());
+        }
+    }
+
+    // Open tasks (mine vs waiting_on, overdue vs due today).
+    let day_end = now + 24 * 60 * 60 * 1000;
+    let mut overdue: Vec<(i64, String)> = Vec::new();
+    let mut due_today: Vec<(i64, String)> = Vec::new();
+    let mut waiting_by_person: BTreeMap<String, Vec<(i64, String)>> = BTreeMap::new();
+    let mut waiting_total = 0u32;
+
+    if let Ok(mut stmt) = hconn.prepare(
+        "SELECT number, title, owner_is_self, COALESCE(source_owner_name, ''), due_at_ms, source_meeting_id
+         FROM planning_tasks
+         WHERE archived_at_ms IS NULL
+           AND status IN ('backlog', 'not_started', 'in_progress')
+         ORDER BY priority DESC, due_at_ms ASC NULLS LAST
+         LIMIT 80",
+    ) {
+        if let Ok(rows) = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)? != 0,
+                r.get::<_, String>(3)?,
+                r.get::<_, Option<i64>>(4)?,
+                r.get::<_, Option<String>>(5)?,
+            ))
+        }) {
+            for (num, title, is_self, owner_name, due_ms, src_meeting) in rows.flatten() {
+                if src_meeting
+                    .as_deref()
+                    .is_some_and(|m| kept_local.contains(m))
+                {
+                    continue;
+                }
+                if is_self {
+                    if let Some(d) = due_ms {
+                        if d < now {
+                            overdue.push((num, title));
+                        } else if d <= day_end {
+                            due_today.push((num, title));
+                        }
+                    }
+                } else {
+                    waiting_total += 1;
+                    let who = if owner_name.trim().is_empty() {
+                        "Other".to_string()
+                    } else {
+                        owner_name.trim().to_string()
+                    };
+                    let list = waiting_by_person.entry(who).or_default();
+                    if list.len() < 4 {
+                        list.push((num, title));
+                    }
+                }
+            }
+        }
+    }
+
+    // Active agent sessions.
+    let mut active_agents: Vec<(String, String, i64, String)> = Vec::new();
+    if let Ok(mut stmt) = hconn.prepare(
+        "SELECT s.agent, s.state, t.number, t.title
+         FROM planning_agent_sessions s
+         JOIN planning_tasks t ON t.id = s.task_id
+         WHERE s.state IN ('pending', 'active', 'awaiting_input')
+         ORDER BY s.updated_at_ms DESC
+         LIMIT 8",
+    ) {
+        if let Ok(rows) = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        }) {
+            active_agents.extend(rows.flatten());
+        }
+    }
+
+    // Recent meetings (last 7 days, excluding kept-local).
+    let mut recent_meetings: Vec<(String, String)> = Vec::new();
+    if let Some(store) = store {
+        if let Ok(mconn) = store.connection() {
+            let since = now - 7 * 24 * 60 * 60 * 1000;
+            if let Ok(mut stmt) = mconn.prepare(
+                "SELECT m.id, COALESCE(NULLIF(trim(m.title), ''), 'Untitled meeting'),
+                        COALESCE((SELECT a.headline FROM meeting_artifact_revisions a
+                                  WHERE a.session_id = m.id ORDER BY a.created_at_utc_ms DESC LIMIT 1), '')
+                 FROM meeting_sessions m
+                 WHERE m.phase = 'review_ready' AND m.started_at_utc_ms >= ?1
+                 ORDER BY m.started_at_utc_ms DESC
+                 LIMIT 8",
+            ) {
+                if let Ok(rows) = stmt.query_map([since], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                    ))
+                }) {
+                    for (mid, title, headline) in rows.flatten() {
+                        if kept_local.contains(&mid) {
+                            continue;
+                        }
+                        recent_meetings.push((title, headline));
+                    }
+                }
+            }
+        }
+    }
+
+    // Compose crisp Markdown (~1.5–2 KB).
+    let mut md = String::with_capacity(2048);
+    md.push_str(&format!("# Sona Agent Brief ({today})\n\n"));
+    if let Some(t) = theme.as_deref().filter(|s| !s.trim().is_empty()) {
+        md.push_str(&format!("## Today's Theme\n{}\n\n", t.trim()));
+    }
+    if !focus_tasks.is_empty() {
+        md.push_str("## Today's Focus\n");
+        for (num, title, status) in &focus_tasks {
+            md.push_str(&format!("- S-{num} [{status}] {title}\n"));
+        }
+        md.push('\n');
+    }
+    if !overdue.is_empty() || !due_today.is_empty() {
+        md.push_str("## Due & Overdue\n");
+        for (num, title) in overdue.iter().take(6) {
+            md.push_str(&format!("- OVERDUE S-{num}: {title}\n"));
+        }
+        for (num, title) in due_today.iter().take(6) {
+            md.push_str(&format!("- TODAY S-{num}: {title}\n"));
+        }
+        md.push('\n');
+    }
+    if !active_agents.is_empty() {
+        md.push_str("## Active Agent Sessions\n");
+        for (agent, state, num, title) in &active_agents {
+            md.push_str(&format!("- {agent} ({state}) on S-{num}: {title}\n"));
+        }
+        md.push('\n');
+    }
+    if !projects.is_empty() {
+        md.push_str("## Active Projects\n");
+        for (name, status, open, done) in &projects {
+            md.push_str(&format!("- {name} ({status}) — {open} open, {done} done\n"));
+        }
+        md.push('\n');
+    }
+    if !waiting_by_person.is_empty() {
+        md.push_str("## Waiting On Others\n");
+        for (who, items) in waiting_by_person.iter().take(6) {
+            let joined = items
+                .iter()
+                .map(|(n, t)| format!("S-{n} {t}"))
+                .collect::<Vec<_>>()
+                .join("; ");
+            md.push_str(&format!("- {who}: {joined}\n"));
+        }
+        md.push('\n');
+    }
+    if !recent_meetings.is_empty() {
+        md.push_str("## Recent Meetings (7d)\n");
+        for (title, headline) in recent_meetings.iter().take(6) {
+            if headline.trim().is_empty() {
+                md.push_str(&format!("- {title}\n"));
+            } else {
+                md.push_str(&format!("- {title}: {}\n", headline.trim()));
+            }
+        }
+        md.push('\n');
+    }
+    if !notes.is_empty() {
+        md.push_str("## Pinned Corrections & Directives\n");
+        for note in notes.iter().take(10) {
+            md.push_str(&format!("- [{}] {}\n", note.kind, note.text));
+        }
+        md.push('\n');
+    }
+    if let Some(g) = guidance {
+        md.push_str("## Standing Guidance\n");
+        md.push_str(g.trim());
+        md.push('\n');
+    }
+
+    // Compose natural spoken Commute Audio Brief script (zero markdown symbols).
+    let mut spoken = Vec::new();
+    spoken.push(format!(
+        "Good morning. Here is your Sona brief for {today}."
+    ));
+    if let Some(t) = theme.as_deref().filter(|s| !s.trim().is_empty()) {
+        spoken.push(format!("Today's theme is: {}.", t.trim()));
+    }
+    if !focus_tasks.is_empty() {
+        let list = focus_tasks
+            .iter()
+            .map(|(_, t, _)| t.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        spoken.push(format!(
+            "You have {} focus item{} today: {}.",
+            focus_tasks.len(),
+            if focus_tasks.len() == 1 { "" } else { "s" },
+            list
+        ));
+    }
+    if !overdue.is_empty() {
+        spoken.push(format!(
+            "{} task{} overdue, starting with {}.",
+            overdue.len(),
+            if overdue.len() == 1 { " is" } else { "s are" },
+            overdue[0].1
+        ));
+    }
+    if !active_agents.is_empty() {
+        let waiting_agents: Vec<_> = active_agents
+            .iter()
+            .filter(|(_, s, _, _)| s == "awaiting_input")
+            .collect();
+        if !waiting_agents.is_empty() {
+            spoken.push(format!(
+                "{} agent session{} waiting on your answer, including {} on {}.",
+                waiting_agents.len(),
+                if waiting_agents.len() == 1 {
+                    " is"
+                } else {
+                    "s are"
+                },
+                waiting_agents[0].0,
+                waiting_agents[0].3
+            ));
+        } else {
+            spoken.push(format!(
+                "{} background agent session{} currently running.",
+                active_agents.len(),
+                if active_agents.len() == 1 {
+                    " is"
+                } else {
+                    "s are"
+                }
+            ));
+        }
+    }
+    if waiting_total > 0 {
+        let top_people: Vec<_> = waiting_by_person.keys().take(3).cloned().collect();
+        spoken.push(format!(
+            "You are waiting on {} item{} from {}.",
+            waiting_total,
+            if waiting_total == 1 { "" } else { "s" },
+            top_people.join(", ")
+        ));
+    }
+    if !recent_meetings.is_empty() {
+        let (title, headline) = &recent_meetings[0];
+        if headline.trim().is_empty() {
+            spoken.push(format!("Your most recent meeting was {title}."));
+        } else {
+            spoken.push(format!(
+                "Most recent meeting, {title}: {}.",
+                headline.trim()
+            ));
+        }
+    }
+    let spoken_script = spoken.join(" ");
+
+    let mut written_path = None;
+    if write_disk {
+        if let Some(path) = brief_file_path() {
+            if let Some(parent) = path.parent() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+            let tmp = path.with_extension("md.tmp");
+            if std::fs::write(&tmp, &md).is_ok() && std::fs::rename(&tmp, &path).is_ok() {
+                written_path = Some(path.display().to_string());
+            }
+        }
+    }
+
+    Ok(AgentBrief {
+        generated_at_ms: now,
+        day: today,
+        theme,
+        markdown: md,
+        spoken_script,
+        file_path: written_path,
+        notes,
+        stats: AgentBriefStats {
+            focus_count: u32::try_from(focus_tasks.len()).unwrap_or(u32::MAX),
+            overdue_count: u32::try_from(overdue.len()).unwrap_or(u32::MAX),
+            due_today_count: u32::try_from(due_today.len()).unwrap_or(u32::MAX),
+            waiting_on_count: waiting_total,
+            active_projects: u32::try_from(projects.len()).unwrap_or(u32::MAX),
+            active_agents: u32::try_from(active_agents.len()).unwrap_or(u32::MAX),
+            recent_meetings: u32::try_from(recent_meetings.len()).unwrap_or(u32::MAX),
+        },
+    })
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn work_agent_brief(
+    app: AppHandle,
+    write_disk: Option<bool>,
+) -> Result<AgentBrief, String> {
+    let history = Arc::clone(&app.state::<Arc<HistoryManager>>());
+    let store = app.state::<Arc<MeetingSessionManager>>().store().await.ok();
+    let write = write_disk.unwrap_or(true);
+    let now = now_ms();
+    tauri::async_runtime::spawn_blocking(move || {
+        history
+            .with_connection(|hconn| {
+                build_in(hconn, store.as_deref(), now, write).map_err(anyhow::Error::msg)
+            })
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|_| "Agent brief build interrupted.".to_string())?
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn work_agent_brief_note_save(
+    app: AppHandle,
+    id: Option<String>,
+    kind: String,
+    text: String,
+) -> Result<AgentBriefNote, String> {
+    let history = Arc::clone(&app.state::<Arc<HistoryManager>>());
+    let now = now_ms();
+    tauri::async_runtime::spawn_blocking(move || {
+        history
+            .with_connection(|hconn| {
+                save_note(hconn, id.as_deref(), &kind, &text, now).map_err(anyhow::Error::msg)
+            })
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|_| "Could not save brief note.".to_string())?
+}
+
+#[tauri::command]
+#[specta::specta]
+pub async fn work_agent_brief_note_delete(app: AppHandle, id: String) -> Result<bool, String> {
+    let history = Arc::clone(&app.state::<Arc<HistoryManager>>());
+    tauri::async_runtime::spawn_blocking(move || {
+        history
+            .with_connection(|hconn| delete_note(hconn, &id).map_err(anyhow::Error::msg))
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|_| "Could not delete brief note.".to_string())?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn brief_notes_roundtrip_and_markdown_render() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE planning_day_themes (day TEXT PRIMARY KEY, theme TEXT NOT NULL, updated_at_ms INTEGER NOT NULL);
+             CREATE TABLE planning_days (day TEXT NOT NULL, task_id TEXT NOT NULL, position INTEGER NOT NULL);
+             CREATE TABLE planning_tasks (id TEXT PRIMARY KEY, number INTEGER NOT NULL, title TEXT NOT NULL, status TEXT NOT NULL, priority INTEGER NOT NULL DEFAULT 0, owner_is_self INTEGER NOT NULL DEFAULT 1, source_owner_name TEXT, due_at_ms INTEGER, project_id TEXT, source_meeting_id TEXT, archived_at_ms INTEGER);
+             CREATE TABLE planning_projects (id TEXT PRIMARY KEY, name TEXT NOT NULL, status TEXT NOT NULL, updated_at_ms INTEGER NOT NULL, archived_at_ms INTEGER);
+             CREATE TABLE planning_agent_sessions (id TEXT PRIMARY KEY, task_id TEXT NOT NULL, agent TEXT NOT NULL, state TEXT NOT NULL, updated_at_ms INTEGER NOT NULL);
+             CREATE TABLE planning_agent_guidance (id INTEGER PRIMARY KEY, text TEXT NOT NULL);",
+        )
+        .unwrap();
+        conn.execute_batch(BRIEF_NOTES_MIGRATION).unwrap();
+        let saved =
+            save_note(&conn, None, "correction", "Ali is at MagLab, not MIT.", 100).unwrap();
+        assert_eq!(saved.kind, "correction");
+        let brief = build_in(&conn, None, 200, false).unwrap();
+        assert!(brief.markdown.contains("Ali is at MagLab, not MIT."));
+        assert!(brief.spoken_script.contains("Good morning"));
+        assert!(delete_note(&conn, &saved.id).unwrap());
+    }
+}

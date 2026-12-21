@@ -1454,6 +1454,11 @@ pub enum EnglishSpelling {
 pub enum WorkAutonomy {
     #[default]
     Suggest,
+    /// Low-blast-radius edits (labels, project, milestone, estimate, cycle,
+    /// small description tweaks) apply immediately; high-blast-radius changes
+    /// (status outside agent's working lane, priority, owner, due, title,
+    /// major rewrites, new tasks) wait for review.
+    Tiered,
     Apply,
 }
 
@@ -1869,6 +1874,23 @@ pub struct AppSettings {
     /// transcript's "On screen" marks. Turning it off forgets every word read.
     #[serde(default = "default_meeting_screen_text_enabled")]
     pub meeting_screen_text_enabled: bool,
+    /// Feed timestamp-aligned Vision OCR slide text (and captured browser URLs)
+    /// into meeting notes, ledger, and chat evidence when screen text is on.
+    #[serde(default = "default_meeting_screen_text_in_notes")]
+    pub meeting_screen_text_in_notes: bool,
+    /// Keep floating HUDs, LiveCard, QuickEntry, and the Notch Pill invisible
+    /// during screen shares (`NSWindow.SharingType.none`).
+    #[serde(default = "default_hide_floating_in_screenshare")]
+    pub hide_floating_in_screenshare: bool,
+    /// Show the compact top-center Notch Pill during active meetings.
+    #[serde(default = "default_meeting_notch_pill_enabled")]
+    pub meeting_notch_pill_enabled: bool,
+    /// Preferred working-day start hour (0-23) for smart time-blocking.
+    #[serde(default = "default_work_hours_start")]
+    pub work_hours_start: u32,
+    /// Preferred working-day end hour (1-24) for smart time-blocking.
+    #[serde(default = "default_work_hours_end")]
+    pub work_hours_end: u32,
     /// Minutes past local midnight the digest is due. 1080 is 18:00, which is
     /// evening for the working day this summarizes. Stored as a number rather
     /// than "18:00" so there is no clock format to parse, and no invalid state
@@ -1985,6 +2007,26 @@ fn default_meeting_vocabulary_enabled() -> bool {
 
 fn default_meeting_screen_text_enabled() -> bool {
     true
+}
+
+fn default_meeting_screen_text_in_notes() -> bool {
+    true
+}
+
+fn default_hide_floating_in_screenshare() -> bool {
+    true
+}
+
+fn default_meeting_notch_pill_enabled() -> bool {
+    true
+}
+
+fn default_work_hours_start() -> u32 {
+    9
+}
+
+fn default_work_hours_end() -> u32 {
+    18
 }
 
 fn default_meeting_local_engine() -> MeetingLocalEngine {
@@ -2685,6 +2727,11 @@ pub fn get_default_settings() -> AppSettings {
         meeting_digest_enabled: false,
         meeting_screen_snapshots_enabled: false,
         meeting_screen_text_enabled: default_meeting_screen_text_enabled(),
+        meeting_screen_text_in_notes: default_meeting_screen_text_in_notes(),
+        hide_floating_in_screenshare: default_hide_floating_in_screenshare(),
+        meeting_notch_pill_enabled: default_meeting_notch_pill_enabled(),
+        work_hours_start: default_work_hours_start(),
+        work_hours_end: default_work_hours_end(),
         meeting_digest_minute_of_day: default_meeting_digest_minute_of_day(),
         meeting_transcription_language: default_selected_language(),
         meeting_local_engine: default_meeting_local_engine(),
@@ -3842,6 +3889,59 @@ pub fn change_work_sona_changes_setting(
 ) -> Result<(), String> {
     update_settings(&app, |settings| {
         settings.work_sona_changes = autonomy;
+    })?;
+    Ok(())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn change_meeting_screen_text_in_notes_setting(
+    app: AppHandle,
+    enabled: bool,
+) -> Result<(), String> {
+    update_settings(&app, |settings| {
+        settings.meeting_screen_text_in_notes = enabled;
+    })?;
+    Ok(())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn change_hide_floating_in_screenshare_setting(
+    app: AppHandle,
+    enabled: bool,
+) -> Result<(), String> {
+    update_settings(&app, |settings| {
+        settings.hide_floating_in_screenshare = enabled;
+    })?;
+    Ok(())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn change_meeting_notch_pill_enabled_setting(
+    app: AppHandle,
+    enabled: bool,
+) -> Result<(), String> {
+    update_settings(&app, |settings| {
+        settings.meeting_notch_pill_enabled = enabled;
+    })?;
+    Ok(())
+}
+
+#[tauri::command]
+#[specta::specta]
+pub fn change_work_hours_setting(
+    app: AppHandle,
+    start_hour: u32,
+    end_hour: u32,
+) -> Result<(), String> {
+    if start_hour >= 24 || end_hour == 0 || end_hour > 24 || start_hour >= end_hour {
+        return Err("Work hours must have start_hour < end_hour within 0..24.".into());
+    }
+    update_settings(&app, |settings| {
+        settings.work_hours_start = start_hour;
+        settings.work_hours_end = end_hour;
     })?;
     Ok(())
 }

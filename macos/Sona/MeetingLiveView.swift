@@ -54,6 +54,7 @@ struct MeetingLiveView: View {
                                 Hairline(axis: .vertical)
                                 ScrollView {
                                     VStack(alignment: .leading, spacing: 0) {
+                                        LiveWrapCheckBar(session: session)
                                         LiveCardSection(sessionId: session.sessionId).id(Self.boardAnchor)
                                         LiveDocSection(sessionId: session.sessionId)
                                         ownNotes
@@ -73,6 +74,7 @@ struct MeetingLiveView: View {
                     } else {
                         Page {
                             captureHeader(session, proxy)
+                            LiveWrapCheckBar(session: session)
                             LiveCardSection(sessionId: session.sessionId).id(Self.boardAnchor)
                             LiveDocSection(sessionId: session.sessionId)
                             ownNotes

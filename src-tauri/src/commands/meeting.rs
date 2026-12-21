@@ -440,6 +440,91 @@ pub async fn meeting_stop(
     result
 }
 
+/// Seals the active live recording (handing it to post-meeting processing) and
+/// immediately starts a fresh recording session with the same capture sources
+/// and destination — ideal for back-to-back calls or staying in the same room.
+#[tauri::command]
+#[specta::specta]
+pub async fn meeting_split_recording(
+    manager: State<'_, Arc<MeetingSessionManager>>,
+    detection: State<'_, Arc<DetectionRuntime>>,
+    request: MeetingMutationRequest,
+    new_title: Option<String>,
+) -> Result<MeetingMutationResult, MeetingCommandError> {
+    let old_session_id = request.session_id;
+    let store = manager.store().await?;
+    let prev = store
+        .session_snapshot(old_session_id)
+        .map_err(|_| MeetingCommandError::StorageUnavailable)?;
+
+    let stopped = manager
+        .stop(
+            request,
+            MeetingStopCause::Operator(MeetingStopSurface::MeetingLive),
+        )
+        .await?;
+    if stopped.receipt.result != OperationResult::Committed {
+        return Ok(stopped);
+    }
+    detection.track_ended(old_session_id);
+
+    let has_sys = prev
+        .sources
+        .iter()
+        .any(|s| s.source_kind == SourceKind::SystemAudio);
+    let mut requested = vec![SourceKind::Microphone];
+    if has_sys {
+        requested.push(SourceKind::SystemAudio);
+    }
+    let next_title = new_title
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| {
+            let base = prev.title.trim();
+            if base.is_empty() {
+                "Meeting (part 2)".to_string()
+            } else {
+                format!("{base} (cont.)")
+            }
+        });
+    let preflight_req = MeetingPreflightCreateRequest {
+        operation_id: MeetingOperationId::new(),
+        expected_revision: 0,
+        title: next_title,
+        origin: MeetingOrigin::Manual,
+        suggestion_id: None,
+        calendar_event_key: None,
+        requested_sources: requested,
+        required_sources: vec![SourceKind::Microphone],
+        accepted_known_missing_sources: Vec::new(),
+        degraded_start_policy: DegradedStartPolicy::ContinueAndMarkPartial,
+        destination: ProcessingDestination::Local,
+        remote_acknowledgement: None,
+        microphone_device_uid: None,
+        frozen_system_audio_application_bundle_ids: Vec::new(),
+    };
+    let created = manager
+        .create_manual_preflight(preflight_req, Default::default())
+        .await?;
+    let consent = crate::meeting::session::MeetingConsentInput {
+        policy_version: 1,
+        microphone_acknowledged: true,
+        system_audio_acknowledged: has_sys,
+        known_missing_sources_acknowledged: Vec::new(),
+        degraded_start_policy: DegradedStartPolicy::ContinueAndMarkPartial,
+        destination: ProcessingDestination::Local,
+        remote_acknowledgement: None,
+    };
+    let start_req = MeetingStartRequest {
+        operation_id: MeetingOperationId::new(),
+        session_id: created.snapshot.session_id,
+        expected_revision: created.snapshot.revision,
+        consent,
+    };
+    let composer_app = crate::meeting::session::frontmost_composer_app();
+    manager.start(start_req, composer_app).await
+}
+
 #[tauri::command]
 #[specta::specta]
 pub async fn meeting_discard(

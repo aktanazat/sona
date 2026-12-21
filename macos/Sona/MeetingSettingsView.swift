@@ -46,6 +46,8 @@ struct MeetingSettingsView: View {
 
             MeetingOpenWindowsSettingsSection()
 
+            MeetingFloatingOverlaySettingsSection()
+
             PageSection("Retention") {
                 Card {
                     MeetingRetentionRows(store: store)

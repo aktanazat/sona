@@ -48,10 +48,15 @@ private struct SnapshotSettingParams: Encodable {
 }
 
 private struct SnapshotSettings: SettingsProjection {
-    static let settingsKeys: Set<String> = ["meeting_screen_snapshots_enabled", "meeting_screen_text_enabled"]
+    static let settingsKeys: Set<String> = [
+        "meeting_screen_snapshots_enabled",
+        "meeting_screen_text_enabled",
+        "meeting_screen_text_in_notes",
+    ]
 
     let meetingScreenSnapshotsEnabled: Bool?
     let meetingScreenTextEnabled: Bool?
+    let meetingScreenTextInNotes: Bool?
 }
 
 private enum SnapshotProblem: String, Decodable {
@@ -115,6 +120,7 @@ private final class MeetingSnapshotStore {
     var marks: [MeetingSessionId: [ScreenTextMark]] = [:]
     var enabled = false
     var textEnabled = true
+    var textInNotes = true
     var settingsLoaded = false
     var settingsSaving = false
     var settingsError: String?
@@ -234,6 +240,7 @@ private final class MeetingSnapshotStore {
             let settings: SnapshotSettings = try core.settings()
             enabled = settings.meetingScreenSnapshotsEnabled ?? false
             textEnabled = settings.meetingScreenTextEnabled ?? true
+            textInNotes = settings.meetingScreenTextInNotes ?? true
             if !textEnabled { marks = marks.mapValues { _ in [] } }
             settingsLoaded = true
             settingsError = nil
@@ -264,6 +271,17 @@ private final class MeetingSnapshotStore {
             // Loaded meetings stay listed, so their marks fill in again as
             // the words are read once more.
             if !value { marks = marks.mapValues { _ in [] } }
+            settingsError = nil
+        } catch { settingsError = snapshotError(error) }
+    }
+
+    func setTextInNotes(_ value: Bool) async {
+        guard !settingsSaving else { return }
+        settingsSaving = true
+        defer { settingsSaving = false }
+        do {
+            try await core.request("change_meeting_screen_text_in_notes_setting", SnapshotSettingParams(enabled: value))
+            textInNotes = value
             settingsError = nil
         } catch { settingsError = snapshotError(error) }
     }
@@ -508,10 +526,18 @@ struct MeetingSnapshotSettingsSection: View {
                 .disabled(!store.settingsLoaded || store.settingsSaving)
                 ToggleRow(
                     title: "Read text in snapshots",
-                    detail: "Sona reads each snapshot's text on this Mac for search and the transcript. Notes and chat never use it. Turning this off deletes the text.",
+                    detail: "Reads each snapshot's text on this Mac for search and the transcript. Turning this off deletes the text.",
                     isOn: Binding(get: { store.textEnabled }, set: { value in Task { await store.setTextEnabled(value) } })
                 )
                 .disabled(!store.settingsLoaded || store.settingsSaving)
+                if store.textEnabled {
+                    ToggleRow(
+                        title: "Include slides & URLs in notes",
+                        detail: "Adds captured slide text and active browser URLs to meeting notes and action extraction.",
+                        isOn: Binding(get: { store.textInNotes }, set: { value in Task { await store.setTextInNotes(value) } })
+                    )
+                    .disabled(!store.settingsLoaded || store.settingsSaving)
+                }
             }
             if !store.settingsLoaded && store.settingsError == nil {
                 ProgressView("Loading snapshot settings…").controlSize(.small)

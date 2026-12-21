@@ -410,6 +410,10 @@ pub(crate) static MIGRATIONS: &[M] = &[
         CREATE TRIGGER sorter_deletion_delete AFTER DELETE ON scratch_phone_thought_deletions BEGIN UPDATE history_phone_snapshot_revisions SET sorter=sorter+1; END;"),
     M::up(crate::planning::work::triage_clean::TRIAGE_CLEAN_MIGRATION),
     M::up(crate::planning::work::triage_clean::TRIAGE_MUTE_MIGRATION),
+    M::up(crate::planning::work::brief_export::BRIEF_NOTES_MIGRATION),
+    M::up(crate::planning::work::reconcile::PROJECT_REPOS_MIGRATION),
+    M::up(crate::planning::work::signals::OBJECT_SCHEMAS_MIGRATION),
+    M::up(crate::planning::work::day_theme::DAY_THEME_MIGRATION),
 ];
 
 const MAX_HISTORY_PAGE_SIZE: usize = 100;
