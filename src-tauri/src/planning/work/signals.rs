@@ -133,16 +133,17 @@ pub(crate) fn compute_signals_in(
     folder_filter: Option<&str>,
     now: i64,
 ) -> Result<SignalsReport, String> {
-    let conn = store
-        .connection()
-        .map_err(|_| "Meeting store unavailable.".to_string())?;
     let days = days.clamp(1, 365);
     let since = now - i64::from(days) * 24 * 60 * 60 * 1000;
 
-    // Exclude kept-local series.
+    // Exclude kept-local series (must run before locking store.connection()).
     let kept: HashSet<String> = crate::query::KeptLocal::read(store)
         .map(|k| k.sessions().iter().map(|id| id.uuid().to_string()).collect())
         .unwrap_or_default();
+
+    let conn = store
+        .connection()
+        .map_err(|_| "Meeting store unavailable.".to_string())?;
 
     let mut folder_meetings: Option<HashSet<String>> = None;
     if let Some(f) = folder_filter.map(str::trim).filter(|s| !s.is_empty()) {

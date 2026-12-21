@@ -377,12 +377,13 @@ pub async fn work_automation_test(
 
     let prompt_words = words(&auto_prompt);
     let rows = tauri::async_runtime::spawn_blocking(move || {
-        let conn = store
-            .connection()
-            .map_err(|_| "Meeting store unavailable.".to_string())?;
+        // Must read kept-local before locking store.connection().
         let kept: HashSet<String> = crate::query::KeptLocal::read(&store)
             .map(|k| k.sessions().iter().map(|id| id.uuid().to_string()).collect())
             .unwrap_or_default();
+        let conn = store
+            .connection()
+            .map_err(|_| "Meeting store unavailable.".to_string())?;
 
         let mut stmt = conn
             .prepare(
