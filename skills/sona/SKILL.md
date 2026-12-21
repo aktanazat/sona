@@ -48,31 +48,31 @@ terminal. For a person reading a result, append `--format text`. Text output has
 no ANSI colors and escapes terminal control characters. `--format json` is
 explicit JSON. Existing `--json` uses remain supported.
 
-| Flag                                                                 | Answer                                                                            |
-| -------------------------------------------------------------------- | --------------------------------------------------------------------------------- |
+| Flag                                                                 | Answer                                                                                                                                              |
+| -------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `--query <TEXT> [--scope S] [--limit N]`                             | Search `all`, `meetings`, `dictations`, `people`, `loops`, `notes` or `tasks`; a task matches its title, details or comments and is titled `S-12 …` |
-| `--meetings [--last N \| --from D --to D]`                           | Retained meetings, newest first; dates are local `YYYY-MM-DD`                     |
-| `--meeting <ID>`                                                     | Summary, processing state, typed notes and loops                                  |
-| `--transcript <ID>`                                                  | Speaker-labeled effective transcript, raw/corrected words and source revisions     |
-| `--loops [--status open\|done] [--mine\|--waiting] [--after CURSOR]` | Loops and commitments                                                             |
-| `--people <NAME>`                                                    | A person by name, alias or calendar address                                       |
-| `--person-catch-up <PERSON_ID> [--since-utc-ms N]`                    | Shared person-memory snapshot and sourced catch-up selections                      |
-| `--person-changes <PERSON_ID> --since-utc-ms N`                       | Same snapshot with paired earlier/later evidence and source links                  |
-| `--person-stats <PERSON_ID>`                                         | The numbers the person page leads with: meetings, time together, last met, loops   |
-| `--events [--after CURSOR]`                                          | Receipts and workflow runs, newest first                                          |
-| `--upcoming [--limit N]`                                             | Today and the next seven local days of calendar                                   |
-| `--plans [--limit N]`                                                | Plans to meet heard in meetings, newest first, each with its quote and status     |
-| `--bookmarks [--limit N]`                                            | Bookmarks pressed while recording, newest meeting first, each with a moment link  |
-| `--roster <ID>`                                                      | The names a meeting's call app listed, as the call showed them                     |
-| `--place <ID> [--limit N]`                                           | Where a meeting was recorded and the other recordings within 100 m                 |
-| `--notes [--limit N]`                                                | Notes, most recently updated first; pin state does not change this ordering       |
-| `--note <NOTE_ID>`                                                   | A note with source links and related notes                                        |
-| `--note-context <TEXT> [--limit N]`                                  | Current matching note bodies, matching text and resolved source references         |
-| `--note-versions <NOTE_ID>`                                          | Saved version ids, kinds, times and sizes, newest first                           |
-| `--note-diff <NOTE_ID> --from-version N [--to-version N]`            | Exact saved-body changes; destination defaults to newest saved version            |
-| `--stats`                                                            | Content-free statistics over retained records, with availability for each dataset |
-| `--export-meetings <DIR> [--export-meeting <ID>]...`                 | Readable copies on disk: lane audio WAVs, `meeting.json`, `speakers.json`; exits `1` if any meeting failed |
-| `--loop-resolve <LOOP_ID>`                                           | **Writes.** Mark one loop done and return its receipt                             |
+| `--meetings [--last N \| --from D --to D]`                           | Retained meetings, newest first; dates are local `YYYY-MM-DD`                                                                                       |
+| `--meeting <ID>`                                                     | Summary, processing state, typed notes and loops                                                                                                    |
+| `--transcript <ID>`                                                  | Speaker-labeled effective transcript, raw/corrected words and source revisions                                                                      |
+| `--loops [--status open\|done] [--mine\|--waiting] [--after CURSOR]` | Loops and commitments                                                                                                                               |
+| `--people <NAME>`                                                    | A person by name, alias or calendar address                                                                                                         |
+| `--person-catch-up <PERSON_ID> [--since-utc-ms N]`                   | Shared person-memory snapshot and sourced catch-up selections                                                                                       |
+| `--person-changes <PERSON_ID> --since-utc-ms N`                      | Same snapshot with paired earlier/later evidence and source links                                                                                   |
+| `--person-stats <PERSON_ID>`                                         | The numbers the person page leads with: meetings, time together, last met, loops                                                                    |
+| `--events [--after CURSOR]`                                          | Receipts and workflow runs, newest first                                                                                                            |
+| `--upcoming [--limit N]`                                             | Today and the next seven local days of calendar                                                                                                     |
+| `--plans [--limit N]`                                                | Plans to meet heard in meetings, newest first, each with its quote and status                                                                       |
+| `--bookmarks [--limit N]`                                            | Bookmarks pressed while recording, newest meeting first, each with a moment link                                                                    |
+| `--roster <ID>`                                                      | The names a meeting's call app listed, as the call showed them                                                                                      |
+| `--place <ID> [--limit N]`                                           | Where a meeting was recorded and the other recordings within 100 m                                                                                  |
+| `--notes [--limit N]`                                                | Notes, most recently updated first; pin state does not change this ordering                                                                         |
+| `--note <NOTE_ID>`                                                   | A note with source links and related notes                                                                                                          |
+| `--note-context <TEXT> [--limit N]`                                  | Current matching note bodies, matching text and resolved source references                                                                          |
+| `--note-versions <NOTE_ID>`                                          | Saved version ids, kinds, times and sizes, newest first                                                                                             |
+| `--note-diff <NOTE_ID> --from-version N [--to-version N]`            | Exact saved-body changes; destination defaults to newest saved version                                                                              |
+| `--stats`                                                            | Content-free statistics over retained records, with availability for each dataset                                                                   |
+| `--export-meetings <DIR> [--export-meeting <ID>]...`                 | Readable copies on disk: lane audio WAVs, `meeting.json`, `speakers.json`; exits `1` if any meeting failed                                          |
+| `--loop-resolve <LOOP_ID>`                                           | **Writes.** Mark one loop done and return its receipt                                                                                               |
 
 Paged reads default to 25 rows and cap at 100. `--meetings` also accepts `--last`
 instead of `--limit`. `--from` and `--to` must appear together. A modifier that
@@ -166,17 +166,17 @@ always apply.
 Read the file for the job before using its commands. Verbs and flags: `sona work --help`,
 `sona work <verb> --help`.
 
-| Job | File |
-| --- | --- |
-| About to talk to someone, what changed with them | [people.md](references/people.md) |
-| Exact transcript wording, notes, note versions and diffs | [notes.md](references/notes.md) |
-| Task patches, templates, delete and restore, inbox, the day, hand-offs, speakers, note and document writes, the planner | [tasks.md](references/tasks.md) |
-| Projects, milestones, initiatives, person pages, the meetings feed | [projects-and-people.md](references/projects-and-people.md) |
-| Rename, file, export or delete meetings; share a meeting page | [meetings.md](references/meetings.md) |
-| Settings, modes, vocabulary, snippets, saved prompts, series | [settings.md](references/settings.md) |
-| Saved agent workflows | [automations.md](references/automations.md) |
-| Statistics, paging, empty results, `reason` codes | [results.md](references/results.md) |
-| The MCP server's tools | [mcp.md](references/mcp.md) |
+| Job                                                                                                                     | File                                                        |
+| ----------------------------------------------------------------------------------------------------------------------- | ----------------------------------------------------------- |
+| About to talk to someone, what changed with them                                                                        | [people.md](references/people.md)                           |
+| Exact transcript wording, notes, note versions and diffs                                                                | [notes.md](references/notes.md)                             |
+| Task patches, templates, delete and restore, inbox, the day, hand-offs, speakers, note and document writes, the planner | [tasks.md](references/tasks.md)                             |
+| Projects, milestones, initiatives, person pages, the meetings feed                                                      | [projects-and-people.md](references/projects-and-people.md) |
+| Rename, file, export or delete meetings; share a meeting page                                                           | [meetings.md](references/meetings.md)                       |
+| Settings, modes, vocabulary, snippets, saved prompts, series                                                            | [settings.md](references/settings.md)                       |
+| Saved agent workflows                                                                                                   | [automations.md](references/automations.md)                 |
+| Statistics, paging, empty results, `reason` codes                                                                       | [results.md](references/results.md)                         |
+| The MCP server's tools                                                                                                  | [mcp.md](references/mcp.md)                                 |
 
 ## Evidence rules
 
