@@ -109,34 +109,53 @@ pub(crate) fn compute_wrap_check(
     let conn = store
         .connection()
         .map_err(|_| "Meeting store unavailable.".to_string())?;
-    // Gather live transcript lines for this meeting.
-    let mut stmt = conn
-        .prepare(
-            "SELECT s.text
-               FROM meeting_sessions m
-               JOIN meeting_transcript_segments s
-                 ON s.transcript_revision_id = m.current_transcript_revision_id
-              WHERE m.id = ?1
-              ORDER BY s.start_offset_ns, s.ordinal",
+    let sid_str = session_id.uuid().to_string();
+    // Gather live transcript lines from the latest transcript revision.
+    let latest_rev: Option<String> = conn
+        .query_row(
+            "SELECT transcript_revision_id FROM meeting_transcript_revisions
+              WHERE session_id = ?1
+              ORDER BY created_at_utc_ms DESC LIMIT 1",
+            [&sid_str],
+            |r| r.get(0),
         )
-        .map_err(|e| e.to_string())?;
-    let lines: Vec<String> = stmt
-        .query_map([session_id.uuid().to_string()], |r| r.get::<_, String>(0))
-        .map_err(|e| e.to_string())?
-        .filter_map(Result::ok)
-        .collect();
+        .ok();
+    let lines: Vec<String> = if let Some(ref rev_id) = latest_rev {
+        let mut stmt = conn
+            .prepare(
+                "SELECT COALESCE(
+                            (SELECT e.replacement_text FROM meeting_segment_edits e
+                              WHERE e.segment_id = s.segment_id
+                              ORDER BY e.edit_sequence DESC LIMIT 1),
+                            s.base_text
+                        )
+                   FROM meeting_transcript_segments s
+                  WHERE s.transcript_revision_id = ?1
+                  ORDER BY s.start_offset_ns, s.ordinal",
+            )
+            .map_err(|e| e.to_string())?;
+        let collected = stmt
+            .query_map([rev_id], |r| r.get::<_, String>(0))
+            .map_err(|e| e.to_string())?
+            .filter_map(Result::ok)
+            .collect();
+        collected
+    } else {
+        Vec::new()
+    };
     let transcript_tokens: HashSet<String> = lines.iter().flat_map(|l| content_tokens(l)).collect();
     let closing_cue_heard = has_closing_cue(&lines);
 
-    // Calendar end time if linked to a calendar event.
+    // Calendar end time if linked to a calendar event in meeting_calendar_facts.
     let end_ms: Option<i64> = conn
         .query_row(
-            "SELECT calendar_end_utc_ms FROM meeting_sessions WHERE id = ?1",
-            [session_id.uuid().to_string()],
-            |r| r.get::<_, Option<i64>>(0),
+            "SELECT event_json FROM meeting_calendar_facts WHERE session_id = ?1",
+            [&sid_str],
+            |r| r.get::<_, String>(0),
         )
         .ok()
-        .flatten();
+        .and_then(|j| serde_json::from_str::<serde_json::Value>(&j).ok())
+        .and_then(|v| v.get("end_utc_ms").and_then(serde_json::Value::as_i64));
     let minutes_remaining = end_ms.map(|end| (end - now_ms) / 60_000);
 
     // Gather people linked to this meeting (confirmed or suggested speakers/attendees).
@@ -145,11 +164,11 @@ pub(crate) fn compute_wrap_check(
             "SELECT DISTINCT p.id, p.display_name
                FROM persons p
                JOIN meeting_person_links l ON l.person_id = p.id
-              WHERE l.session_id = ?1",
+              WHERE l.meeting_id = ?1",
         )
         .map_err(|e| e.to_string())?;
     let people: Vec<(String, String)> = people_stmt
-        .query_map([session_id.uuid().to_string()], |r| {
+        .query_map([&sid_str], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
         })
         .map_err(|e| e.to_string())?
@@ -213,38 +232,48 @@ pub(crate) fn compute_wrap_check(
         Ok(())
     });
 
-    // 2. Unresolved loops from earlier meetings with the same people.
+    // 2. Unresolved items from earlier meetings with the same people.
     for (person_id, person_name) in &people {
         if let Ok(mut lp) = conn.prepare(
-            "SELECT l.loop_id, l.text
-               FROM meeting_open_loops l
-               JOIN meeting_person_links p ON p.session_id = l.session_id
+            "SELECT p.meeting_id,
+                    (SELECT a.content_json FROM meeting_artifact_revisions a
+                      WHERE a.session_id = p.meeting_id AND a.state = 'current'
+                      ORDER BY a.generated_at_utc_ms DESC LIMIT 1)
+               FROM meeting_person_links p
               WHERE p.person_id = ?1
-                AND l.session_id != ?2
-                AND l.status IN ('open', 'carried')
-              ORDER BY l.created_at_utc_ms DESC
-              LIMIT 6",
+                AND p.meeting_id != ?2
+              ORDER BY p.created_at_utc_ms DESC
+              LIMIT 3",
         ) {
-            let sid = session_id.uuid().to_string();
-            if let Ok(rows) = lp.query_map(rusqlite::params![person_id, sid], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            if let Ok(rows) = lp.query_map(rusqlite::params![person_id, &sid_str], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
             }) {
-                for (id, text) in rows.flatten() {
-                    if candidates
-                        .iter()
-                        .any(|c| c.text.eq_ignore_ascii_case(&text))
-                    {
+                for (mid, content_json) in rows.flatten() {
+                    let Some(json) = content_json else { continue };
+                    let Ok(artifacts) = serde_json::from_str::<
+                        crate::meeting::types::GeneratedMeetingArtifacts,
+                    >(&json) else {
                         continue;
+                    };
+                    for (idx, item) in artifacts.action_items.iter().take(4).enumerate() {
+                        let text = item.text.text.trim().to_string();
+                        if text.is_empty()
+                            || candidates
+                                .iter()
+                                .any(|c| c.text.eq_ignore_ascii_case(&text))
+                        {
+                            continue;
+                        }
+                        let discussed = item_discussed(&text, &transcript_tokens);
+                        candidates.push(WrapCheckItem {
+                            id: format!("{mid}-ai-{idx}"),
+                            kind: "prior_loop".into(),
+                            person_name: Some(person_name.clone()),
+                            text,
+                            handle: None,
+                            discussed,
+                        });
                     }
-                    let discussed = item_discussed(&text, &transcript_tokens);
-                    candidates.push(WrapCheckItem {
-                        id,
-                        kind: "prior_loop".into(),
-                        person_name: Some(person_name.clone()),
-                        text,
-                        handle: None,
-                        discussed,
-                    });
                 }
             }
         }
@@ -296,34 +325,54 @@ pub(crate) fn compute_late_catchup(
         .connection()
         .map_err(|_| "Meeting store unavailable.".to_string())?;
     let window_ns = i64::from(minutes_window.clamp(1, 60)) * 60 * 1_000_000_000;
+    let sid_str = session_id.uuid().to_string();
+    let latest_rev: Option<String> = conn
+        .query_row(
+            "SELECT transcript_revision_id FROM meeting_transcript_revisions
+              WHERE session_id = ?1
+              ORDER BY created_at_utc_ms DESC LIMIT 1",
+            [&sid_str],
+            |r| r.get(0),
+        )
+        .ok();
+    let Some(rev_id) = latest_rev else {
+        return Ok(MeetingLateCatchup {
+            session_id,
+            minutes_covered: minutes_window,
+            line_count: 0,
+            bullets: Vec::new(),
+            speakers: Vec::new(),
+        });
+    };
     let max_offset_ns: i64 = conn
         .query_row(
             "SELECT COALESCE(MAX(s.end_offset_ns), 0)
-               FROM meeting_sessions m
-               JOIN meeting_transcript_segments s
-                 ON s.transcript_revision_id = m.current_transcript_revision_id
-              WHERE m.id = ?1",
-            [session_id.uuid().to_string()],
+               FROM meeting_transcript_segments s
+              WHERE s.transcript_revision_id = ?1",
+            [&rev_id],
             |r| r.get(0),
         )
         .unwrap_or(0);
     let cutoff_ns = (max_offset_ns - window_ns).max(0);
     let mut stmt = conn
         .prepare(
-            "SELECT COALESCE(sp.display_name, ''), s.text
-               FROM meeting_sessions m
-               JOIN meeting_transcript_segments s
-                 ON s.transcript_revision_id = m.current_transcript_revision_id
+            "SELECT COALESCE(sp.display_name, ''),
+                    COALESCE(
+                        (SELECT e.replacement_text FROM meeting_segment_edits e
+                          WHERE e.segment_id = s.segment_id
+                          ORDER BY e.edit_sequence DESC LIMIT 1),
+                        s.base_text
+                    )
+               FROM meeting_transcript_segments s
                LEFT JOIN meeting_speakers sp ON sp.speaker_id = s.speaker_id
-              WHERE m.id = ?1 AND s.start_offset_ns >= ?2
+              WHERE s.transcript_revision_id = ?1 AND s.start_offset_ns >= ?2
               ORDER BY s.start_offset_ns, s.ordinal",
         )
         .map_err(|e| e.to_string())?;
     let rows: Vec<(String, String)> = stmt
-        .query_map(
-            rusqlite::params![session_id.uuid().to_string(), cutoff_ns],
-            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
-        )
+        .query_map(rusqlite::params![&rev_id, cutoff_ns], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })
         .map_err(|e| e.to_string())?
         .filter_map(Result::ok)
         .collect();

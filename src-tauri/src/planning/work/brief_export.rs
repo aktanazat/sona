@@ -131,20 +131,51 @@ pub(crate) fn delete_note(conn: &Connection, id: &str) -> Result<bool, String> {
 }
 
 fn kept_local_meeting_ids(store: &MeetingStore) -> HashSet<String> {
+    crate::query::KeptLocal::read(store)
+        .map(|k| k.sessions().iter().map(|id| id.uuid().to_string()).collect())
+        .unwrap_or_default()
+}
+
+fn person_names(store: Option<&MeetingStore>) -> std::collections::HashMap<String, String> {
+    let mut out = std::collections::HashMap::new();
+    let Some(store) = store else {
+        return out;
+    };
     let Ok(conn) = store.connection() else {
-        return HashSet::new();
+        return out;
     };
-    let Ok(mut stmt) = conn.prepare(
-        "SELECT m.id
-         FROM meeting_sessions m
-         JOIN meeting_series_preferences s ON s.series_key = m.calendar_series_key
-         WHERE s.keep_local = 1",
+    if let Ok(mut stmt) = conn.prepare("SELECT id, display_name FROM persons") {
+        if let Ok(rows) = stmt.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        }) {
+            for (id, name) in rows.flatten() {
+                out.insert(id, name);
+            }
+        }
+    }
+    out
+}
+
+fn artifact_headline(content_json: &str) -> String {
+    let Ok(artifacts) = serde_json::from_str::<crate::meeting::types::GeneratedMeetingArtifacts>(
+        content_json,
     ) else {
-        return HashSet::new();
+        return String::new();
     };
-    stmt.query_map([], |r| r.get::<_, String>(0))
-        .ok()
-        .map(|rows| rows.flatten().collect())
+    let summary_line = artifacts
+        .summary
+        .text
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
+    if !summary_line.is_empty() {
+        return summary_line.chars().take(160).collect();
+    }
+    artifacts
+        .decisions
+        .first()
+        .map(|d| d.text.trim().chars().take(160).collect())
         .unwrap_or_default()
 }
 
@@ -156,6 +187,7 @@ pub(crate) fn build_in(
 ) -> Result<AgentBrief, String> {
     let today = Local::now().format("%Y-%m-%d").to_string();
     let kept_local = store.map(kept_local_meeting_ids).unwrap_or_default();
+    let people = person_names(store);
 
     let theme: Option<String> = hconn
         .query_row(
@@ -168,39 +200,42 @@ pub(crate) fn build_in(
     let notes = list_notes(hconn).unwrap_or_default();
 
     // Standing guidance text (if set).
-    let guidance: Option<String> = hconn
-        .query_row(
-            "SELECT text FROM planning_agent_guidance WHERE id = 1",
-            [],
-            |r| r.get::<_, String>(0),
-        )
+    let guidance: Option<String> = crate::planning::work::agents::guidance(hconn)
         .ok()
+        .map(|g| g.text)
         .filter(|s| !s.trim().is_empty());
 
-    // Today's Focus tasks.
+    // Today's Focus tasks (stored as JSON array of task IDs in planning_days.focus_json).
     let mut focus_tasks: Vec<(i64, String, String)> = Vec::new();
-    if let Ok(mut stmt) = hconn.prepare(
-        "SELECT t.number, t.title, t.status
-         FROM planning_days d
-         JOIN planning_tasks t ON t.id = d.task_id
-         WHERE d.day = ?1 AND t.archived_at_ms IS NULL
-         ORDER BY d.position ASC",
+    if let Ok(focus_json) = hconn.query_row(
+        "SELECT focus_json FROM planning_days WHERE day = ?1",
+        [&today],
+        |r| r.get::<_, String>(0),
     ) {
-        if let Ok(rows) = stmt.query_map([&today], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-            ))
-        }) {
-            focus_tasks.extend(rows.flatten());
+        if let Ok(ids) = serde_json::from_str::<Vec<String>>(&focus_json) {
+            for tid in ids {
+                if let Ok(row) = hconn.query_row(
+                    "SELECT number, title, status FROM planning_tasks
+                     WHERE id = ?1 AND archived_at_ms IS NULL",
+                    [&tid],
+                    |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                        ))
+                    },
+                ) {
+                    focus_tasks.push(row);
+                }
+            }
         }
     }
 
     // Active projects.
     let mut projects: Vec<(String, String, i64, i64)> = Vec::new();
     if let Ok(mut stmt) = hconn.prepare(
-        "SELECT p.name, p.status,
+        "SELECT p.title, p.status,
                 (SELECT COUNT(*) FROM planning_tasks t WHERE t.project_id = p.id AND t.archived_at_ms IS NULL AND t.status IN ('backlog','not_started','in_progress')),
                 (SELECT COUNT(*) FROM planning_tasks t WHERE t.project_id = p.id AND t.archived_at_ms IS NULL AND t.status = 'done')
          FROM planning_projects p
@@ -220,6 +255,25 @@ pub(crate) fn build_in(
         }
     }
 
+    // Tasks linked to kept-local meetings must never leak into the brief.
+    let mut kept_task_ids: HashSet<String> = HashSet::new();
+    if !kept_local.is_empty() {
+        if let Ok(mut stmt) = hconn.prepare(
+            "SELECT target_id, source_id FROM planning_evidence_links
+             WHERE target_kind = 'task' AND source_kind = 'meeting'",
+        ) {
+            if let Ok(rows) = stmt.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            }) {
+                for (tid, mid) in rows.flatten() {
+                    if kept_local.contains(&mid) {
+                        kept_task_ids.insert(tid);
+                    }
+                }
+            }
+        }
+    }
+
     // Open tasks (mine vs waiting_on, overdue vs due today).
     let day_end = now + 24 * 60 * 60 * 1000;
     let mut overdue: Vec<(i64, String)> = Vec::new();
@@ -228,7 +282,7 @@ pub(crate) fn build_in(
     let mut waiting_total = 0u32;
 
     if let Ok(mut stmt) = hconn.prepare(
-        "SELECT number, title, owner_is_self, COALESCE(source_owner_name, ''), due_at_ms, source_meeting_id
+        "SELECT id, number, title, owner_is_self, owner_person_id, due_at_ms
          FROM planning_tasks
          WHERE archived_at_ms IS NULL
            AND status IN ('backlog', 'not_started', 'in_progress')
@@ -237,19 +291,16 @@ pub(crate) fn build_in(
     ) {
         if let Ok(rows) = stmt.query_map([], |r| {
             Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, i64>(2)? != 0,
-                r.get::<_, String>(3)?,
-                r.get::<_, Option<i64>>(4)?,
-                r.get::<_, Option<String>>(5)?,
+                r.get::<_, String>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)? != 0,
+                r.get::<_, Option<String>>(4)?,
+                r.get::<_, Option<i64>>(5)?,
             ))
         }) {
-            for (num, title, is_self, owner_name, due_ms, src_meeting) in rows.flatten() {
-                if src_meeting
-                    .as_deref()
-                    .is_some_and(|m| kept_local.contains(m))
-                {
+            for (tid, num, title, is_self, owner_pid, due_ms) in rows.flatten() {
+                if kept_task_ids.contains(&tid) {
                     continue;
                 }
                 if is_self {
@@ -262,11 +313,12 @@ pub(crate) fn build_in(
                     }
                 } else {
                     waiting_total += 1;
-                    let who = if owner_name.trim().is_empty() {
-                        "Other".to_string()
-                    } else {
-                        owner_name.trim().to_string()
-                    };
+                    let who = owner_pid
+                        .as_deref()
+                        .and_then(|pid| people.get(pid))
+                        .map(String::as_str)
+                        .unwrap_or("Other")
+                        .to_string();
                     let list = waiting_by_person.entry(who).or_default();
                     if list.len() < 4 {
                         list.push((num, title));
@@ -279,11 +331,13 @@ pub(crate) fn build_in(
     // Active agent sessions.
     let mut active_agents: Vec<(String, String, i64, String)> = Vec::new();
     if let Ok(mut stmt) = hconn.prepare(
-        "SELECT s.agent, s.state, t.number, t.title
+        "SELECT s.agent,
+                CASE WHEN s.stop_requested_at_ms IS NOT NULL THEN 'stopping' ELSE 'active' END,
+                t.number, t.title
          FROM planning_agent_sessions s
          JOIN planning_tasks t ON t.id = s.task_id
-         WHERE s.state IN ('pending', 'active', 'awaiting_input')
-         ORDER BY s.updated_at_ms DESC
+         WHERE s.ended_at_ms IS NULL
+         ORDER BY COALESCE(s.heartbeat_at_ms, s.created_at_ms) DESC
          LIMIT 8",
     ) {
         if let Ok(rows) = stmt.query_map([], |r| {
@@ -305,12 +359,14 @@ pub(crate) fn build_in(
             let since = now - 7 * 24 * 60 * 60 * 1000;
             if let Ok(mut stmt) = mconn.prepare(
                 "SELECT m.id, COALESCE(NULLIF(trim(m.title), ''), 'Untitled meeting'),
-                        COALESCE((SELECT a.headline FROM meeting_artifact_revisions a
-                                  WHERE a.session_id = m.id ORDER BY a.created_at_utc_ms DESC LIMIT 1), '')
+                        COALESCE((SELECT a.content_json FROM meeting_artifact_revisions a
+                                  WHERE a.session_id = m.id AND a.state = 'current'
+                                  ORDER BY a.generated_at_utc_ms DESC LIMIT 1), '')
                  FROM meeting_sessions m
-                 WHERE m.phase = 'review_ready' AND m.started_at_utc_ms >= ?1
-                 ORDER BY m.started_at_utc_ms DESC
-                 LIMIT 8",
+                 WHERE m.phase = 'review_ready'
+                   AND COALESCE(m.started_at_utc_ms, m.created_at_utc_ms) >= ?1
+                 ORDER BY COALESCE(m.started_at_utc_ms, m.created_at_utc_ms) DESC
+                 LIMIT 12",
             ) {
                 if let Ok(rows) = stmt.query_map([since], |r| {
                     Ok((
@@ -319,11 +375,14 @@ pub(crate) fn build_in(
                         r.get::<_, String>(2)?,
                     ))
                 }) {
-                    for (mid, title, headline) in rows.flatten() {
+                    for (mid, title, content_json) in rows.flatten() {
                         if kept_local.contains(&mid) {
                             continue;
                         }
-                        recent_meetings.push((title, headline));
+                        recent_meetings.push((title, artifact_headline(&content_json)));
+                        if recent_meetings.len() >= 8 {
+                            break;
+                        }
                     }
                 }
             }
@@ -580,18 +639,26 @@ mod tests {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(
             "CREATE TABLE planning_day_themes (day TEXT PRIMARY KEY, theme TEXT NOT NULL, updated_at_ms INTEGER NOT NULL);
-             CREATE TABLE planning_days (day TEXT NOT NULL, task_id TEXT NOT NULL, position INTEGER NOT NULL);
-             CREATE TABLE planning_tasks (id TEXT PRIMARY KEY, number INTEGER NOT NULL, title TEXT NOT NULL, status TEXT NOT NULL, priority INTEGER NOT NULL DEFAULT 0, owner_is_self INTEGER NOT NULL DEFAULT 1, source_owner_name TEXT, due_at_ms INTEGER, project_id TEXT, source_meeting_id TEXT, archived_at_ms INTEGER);
-             CREATE TABLE planning_projects (id TEXT PRIMARY KEY, name TEXT NOT NULL, status TEXT NOT NULL, updated_at_ms INTEGER NOT NULL, archived_at_ms INTEGER);
-             CREATE TABLE planning_agent_sessions (id TEXT PRIMARY KEY, task_id TEXT NOT NULL, agent TEXT NOT NULL, state TEXT NOT NULL, updated_at_ms INTEGER NOT NULL);
-             CREATE TABLE planning_agent_guidance (id INTEGER PRIMARY KEY, text TEXT NOT NULL);",
+             CREATE TABLE planning_days (day TEXT PRIMARY KEY, focus_json TEXT NOT NULL, planned_at_ms INTEGER NOT NULL);
+             CREATE TABLE planning_tasks (id TEXT PRIMARY KEY, number INTEGER NOT NULL, title TEXT NOT NULL, status TEXT NOT NULL, priority INTEGER NOT NULL DEFAULT 0, owner_is_self INTEGER NOT NULL DEFAULT 1, owner_person_id TEXT, due_at_ms INTEGER, project_id TEXT, archived_at_ms INTEGER);
+             CREATE TABLE planning_projects (id TEXT PRIMARY KEY, title TEXT NOT NULL, status TEXT NOT NULL, updated_at_ms INTEGER NOT NULL, archived_at_ms INTEGER);
+             CREATE TABLE planning_agent_sessions (id TEXT PRIMARY KEY, task_id TEXT NOT NULL, agent TEXT NOT NULL, created_at_ms INTEGER NOT NULL, heartbeat_at_ms INTEGER, stop_requested_at_ms INTEGER, ended_at_ms INTEGER);
+             CREATE TABLE planning_evidence_links (id TEXT PRIMARY KEY, target_kind TEXT NOT NULL, target_id TEXT NOT NULL, source_kind TEXT NOT NULL, source_id TEXT NOT NULL);
+             CREATE TABLE planning_guidance (version INTEGER PRIMARY KEY, text TEXT NOT NULL, saved_at_ms INTEGER NOT NULL, saved_by TEXT NOT NULL);",
         )
         .unwrap();
         conn.execute_batch(BRIEF_NOTES_MIGRATION).unwrap();
+        conn.execute(
+            "INSERT INTO planning_projects (id, title, status, updated_at_ms) VALUES ('p1', 'Sona', 'active', 100)",
+            [],
+        )
+        .unwrap();
         let saved =
             save_note(&conn, None, "correction", "Ali is at MagLab, not MIT.", 100).unwrap();
         assert_eq!(saved.kind, "correction");
         let brief = build_in(&conn, None, 200, false).unwrap();
+        assert_eq!(brief.stats.active_projects, 1);
+        assert!(brief.markdown.contains("Sona"));
         assert!(brief.markdown.contains("Ali is at MagLab, not MIT."));
         assert!(brief.spoken_script.contains("Good morning"));
         assert!(delete_note(&conn, &saved.id).unwrap());

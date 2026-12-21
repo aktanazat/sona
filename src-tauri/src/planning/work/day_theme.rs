@@ -107,7 +107,7 @@ pub(crate) fn set_theme_and_match(
     let mut stmt = conn
         .prepare(
             "SELECT t.id, t.number, t.title, t.status, t.priority,
-                    p.name, t.source_owner_name, COALESCE(t.details, '')
+                    p.title, CASE WHEN t.owner_is_self = 1 THEN 'Me' ELSE NULL END, COALESCE(t.details, '')
              FROM planning_tasks t
              LEFT JOIN planning_projects p ON p.id = t.project_id
              WHERE t.archived_at_ms IS NULL
@@ -255,8 +255,8 @@ pub async fn work_view_act(
                     for id in ids.iter().take(60) {
                         if let Ok(row) = conn.query_row(
                             "SELECT number, title, status, priority,
-                                    COALESCE(source_owner_name, CASE WHEN owner_is_self = 1 THEN 'Me' ELSE 'Unassigned' END),
-                                    source_quote
+                                    CASE WHEN owner_is_self = 1 THEN 'Me' ELSE 'Other' END,
+                                    details
                              FROM planning_tasks WHERE id = ?1",
                             [id],
                             |r| {
@@ -380,29 +380,19 @@ pub async fn work_automation_test(
         let conn = store
             .connection()
             .map_err(|_| "Meeting store unavailable.".to_string())?;
-        let kept: HashSet<String> = conn
-            .prepare(
-                "SELECT m.id FROM meeting_sessions m
-                 JOIN meeting_series_preferences s ON s.series_key = m.calendar_series_key
-                 WHERE s.keep_local = 1",
-            )
-            .ok()
-            .and_then(|mut s| {
-                s.query_map([], |r| r.get::<_, String>(0))
-                    .ok()
-                    .map(|r| r.flatten().collect())
-            })
+        let kept: HashSet<String> = crate::query::KeptLocal::read(&store)
+            .map(|k| k.sessions().iter().map(|id| id.uuid().to_string()).collect())
             .unwrap_or_default();
 
         let mut stmt = conn
             .prepare(
                 "SELECT m.id, COALESCE(NULLIF(trim(m.title), ''), 'Untitled meeting'),
-                        COALESCE((SELECT a.headline FROM meeting_artifact_revisions a
-                                  WHERE a.session_id = m.id ORDER BY a.created_at_utc_ms DESC LIMIT 1), ''),
-                        (SELECT COUNT(*) FROM meeting_open_loops l WHERE l.session_id = m.id)
+                        COALESCE((SELECT a.content_json FROM meeting_artifact_revisions a
+                                  WHERE a.session_id = m.id AND a.state = 'current'
+                                  ORDER BY a.generated_at_utc_ms DESC LIMIT 1), '')
                  FROM meeting_sessions m
                  WHERE m.phase = 'review_ready'
-                 ORDER BY m.started_at_utc_ms DESC
+                 ORDER BY COALESCE(m.started_at_utc_ms, m.created_at_utc_ms) DESC
                  LIMIT ?1",
             )
             .map_err(|e| e.to_string())?;
@@ -413,7 +403,6 @@ pub async fn work_automation_test(
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
                     r.get::<_, String>(2)?,
-                    r.get::<_, i64>(3)?,
                 ))
             })
             .map_err(|e| e.to_string())?
@@ -422,20 +411,37 @@ pub async fn work_automation_test(
             if kept.contains(&row.0) {
                 continue;
             }
-            let combined = format!("{} {}", row.1, row.2).to_ascii_lowercase();
+            let (headline, loop_count) = serde_json::from_str::<
+                crate::meeting::types::GeneratedMeetingArtifacts,
+            >(&row.2)
+            .map(|a| {
+                let first_line = a
+                    .summary
+                    .text
+                    .lines()
+                    .map(str::trim)
+                    .find(|l| !l.is_empty())
+                    .unwrap_or("")
+                    .chars()
+                    .take(140)
+                    .collect::<String>();
+                let count = a.action_items.len() + a.key_questions.len();
+                (first_line, count)
+            })
+            .unwrap_or_default();
+            let combined = format!("{} {}", row.1, headline).to_ascii_lowercase();
             let hits: Vec<&String> = prompt_words
                 .iter()
                 .filter(|w| combined.contains(w.as_str()))
                 .collect();
-            let matched = !hits.is_empty() || row.3 > 0;
+            let matched = !hits.is_empty() || loop_count > 0;
             let preview = if hits.is_empty() {
-                format!("{} open loop(s); headline: {}", row.3, row.2.trim())
+                format!("{loop_count} open item(s); summary: {}", headline.trim())
             } else {
                 format!(
-                    "Matched [{}]; {} open loop(s) — {}",
+                    "Matched [{}]; {loop_count} open item(s) — {}",
                     hits.iter().take(3).map(|s| s.as_str()).collect::<Vec<_>>().join(", "),
-                    row.3,
-                    row.2.trim()
+                    headline.trim()
                 )
             };
             out.push(AutomationBacktestRow {
@@ -547,20 +553,20 @@ mod tests {
     fn daily_theme_scores_matching_tasks_highest() {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(
-            "CREATE TABLE planning_projects (id TEXT PRIMARY KEY, name TEXT NOT NULL);
-             CREATE TABLE planning_tasks (id TEXT PRIMARY KEY, number INTEGER NOT NULL, title TEXT NOT NULL, status TEXT NOT NULL, priority INTEGER NOT NULL DEFAULT 0, project_id TEXT, source_owner_name TEXT, details TEXT, archived_at_ms INTEGER, updated_at_ms INTEGER NOT NULL DEFAULT 0);",
+            "CREATE TABLE planning_projects (id TEXT PRIMARY KEY, title TEXT NOT NULL);
+             CREATE TABLE planning_tasks (id TEXT PRIMARY KEY, number INTEGER NOT NULL, title TEXT NOT NULL, status TEXT NOT NULL, priority INTEGER NOT NULL DEFAULT 0, project_id TEXT, owner_is_self INTEGER NOT NULL DEFAULT 1, details TEXT, archived_at_ms INTEGER, updated_at_ms INTEGER NOT NULL DEFAULT 0);",
         )
         .unwrap();
         conn.execute_batch(DAY_THEME_MIGRATION).unwrap();
         conn.execute("INSERT INTO planning_projects VALUES ('p1', 'Verulam')", [])
             .unwrap();
         conn.execute(
-            "INSERT INTO planning_tasks VALUES ('t1', 1, 'Finalize investor deck', 'not_started', 3, 'p1', 'Aktan', 'Q1 fundraising', NULL, 10)",
+            "INSERT INTO planning_tasks VALUES ('t1', 1, 'Finalize investor deck', 'not_started', 3, 'p1', 1, 'Q1 fundraising', NULL, 10)",
             [],
         )
         .unwrap();
         conn.execute(
-            "INSERT INTO planning_tasks VALUES ('t2', 2, 'Buy groceries', 'not_started', 1, NULL, 'Aktan', '', NULL, 10)",
+            "INSERT INTO planning_tasks VALUES ('t2', 2, 'Buy groceries', 'not_started', 1, NULL, 1, '', NULL, 10)",
             [],
         )
         .unwrap();

@@ -140,27 +140,17 @@ pub(crate) fn compute_signals_in(
     let since = now - i64::from(days) * 24 * 60 * 60 * 1000;
 
     // Exclude kept-local series.
-    let kept: HashSet<String> = conn
-        .prepare(
-            "SELECT m.id FROM meeting_sessions m
-             JOIN meeting_series_preferences s ON s.series_key = m.calendar_series_key
-             WHERE s.keep_local = 1",
-        )
-        .ok()
-        .and_then(|mut s| {
-            s.query_map([], |r| r.get::<_, String>(0))
-                .ok()
-                .map(|rows| rows.flatten().collect())
-        })
+    let kept: HashSet<String> = crate::query::KeptLocal::read(store)
+        .map(|k| k.sessions().iter().map(|id| id.uuid().to_string()).collect())
         .unwrap_or_default();
 
     let mut folder_meetings: Option<HashSet<String>> = None;
     if let Some(f) = folder_filter.map(str::trim).filter(|s| !s.is_empty()) {
         if let Ok(mut st) = conn.prepare(
             "SELECT mf.session_id
-             FROM meeting_folder_memberships mf
-             JOIN meeting_folders f ON f.id = mf.folder_id
-             WHERE lower(f.name) = lower(?1) OR f.id = ?1",
+             FROM meeting_folder_members mf
+             JOIN meeting_folders f ON f.folder_id = mf.folder_id
+             WHERE lower(f.name) = lower(?1) OR f.folder_id = ?1",
         ) {
             if let Ok(rows) = st.query_map([f], |r| r.get::<_, String>(0)) {
                 folder_meetings = Some(rows.flatten().collect());
@@ -170,16 +160,17 @@ pub(crate) fn compute_signals_in(
 
     let mut stmt = conn
         .prepare(
-            "SELECT l.session_id,
+            "SELECT m.id,
                     COALESCE(NULLIF(trim(m.title), ''), 'Untitled meeting'),
-                    l.text,
-                    l.kind,
-                    l.created_at_utc_ms
-             FROM meeting_open_loops l
-             JOIN meeting_sessions m ON m.id = l.session_id
-             WHERE m.phase = 'review_ready' AND m.started_at_utc_ms >= ?1
-             ORDER BY l.created_at_utc_ms DESC
-             LIMIT 300",
+                    COALESCE(m.started_at_utc_ms, m.created_at_utc_ms),
+                    (SELECT a.content_json FROM meeting_artifact_revisions a
+                     WHERE a.session_id = m.id AND a.state = 'current'
+                     ORDER BY a.generated_at_utc_ms DESC LIMIT 1)
+             FROM meeting_sessions m
+             WHERE m.phase = 'review_ready'
+               AND COALESCE(m.started_at_utc_ms, m.created_at_utc_ms) >= ?1
+             ORDER BY COALESCE(m.started_at_utc_ms, m.created_at_utc_ms) DESC
+             LIMIT 120",
         )
         .map_err(|e| e.to_string())?;
 
@@ -187,29 +178,57 @@ pub(crate) fn compute_signals_in(
     let mut meetings_seen = HashSet::new();
     let rows = stmt
         .query_map([since], |r| {
-            let mid: String = r.get(0)?;
-            Ok(SignalQuote {
-                link: format!("sona://meeting/{mid}"),
-                meeting_id: mid,
-                meeting_title: r.get(1)?,
-                quote: r.get(2)?,
-                kind: r.get(3)?,
-                at_ms: r.get(4)?,
-            })
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+                r.get::<_, Option<String>>(3)?,
+            ))
         })
         .map_err(|e| e.to_string())?;
 
-    for item in rows.flatten() {
-        if kept.contains(&item.meeting_id) {
+    for (mid, title, at_ms, content_json) in rows.flatten() {
+        if kept.contains(&mid) {
             continue;
         }
         if let Some(ref allowed) = folder_meetings {
-            if !allowed.contains(&item.meeting_id) {
+            if !allowed.contains(&mid) {
                 continue;
             }
         }
-        meetings_seen.insert(item.meeting_id.clone());
-        entries.push(item);
+        meetings_seen.insert(mid.clone());
+        let Some(json) = content_json else {
+            continue;
+        };
+        let Ok(artifacts) = serde_json::from_str::<crate::meeting::types::GeneratedMeetingArtifacts>(&json) else {
+            continue;
+        };
+        let link = format!("sona://meeting/{mid}");
+        let mut push = |kind: &str, text: &str| {
+            let clean = text.trim();
+            if clean.len() >= 16 {
+                entries.push(SignalQuote {
+                    meeting_id: mid.clone(),
+                    meeting_title: title.clone(),
+                    quote: clean.chars().take(240).collect(),
+                    kind: kind.to_string(),
+                    at_ms,
+                    link: link.clone(),
+                });
+            }
+        };
+        for d in &artifacts.decisions {
+            push("decision", &d.text);
+        }
+        for r in &artifacts.risks {
+            push("risk", &r.text);
+        }
+        for q in &artifacts.key_questions {
+            push("question", &q.text);
+        }
+        for a in &artifacts.action_items {
+            push("action_item", &a.text.text);
+        }
     }
 
     // Build inverted index of tokens -> entry indices.

@@ -223,7 +223,7 @@ pub async fn work_task_review(
     let tid_arg = task_id.clone();
 
     let (task, subtasks, bound_repo, meeting_quotes) = tauri::async_runtime::spawn_blocking(move || {
-        let (task, subtasks, bound_repo, source_quote, source_meeting_id) = history
+        let (task, subtasks, bound_repo, linked_meetings) = history
             .with_connection(|conn| {
                 // Accept either UUID or `S-12` handle.
                 let resolved_id = if let Some(num) = tid_arg
@@ -241,13 +241,14 @@ pub async fn work_task_review(
                     tid_arg.clone()
                 };
                 let task = items::item(conn, &resolved_id)?;
-                let (source_quote, source_meeting_id): (Option<String>, Option<String>) = conn
-                    .query_row(
-                        "SELECT source_quote, source_meeting_id FROM planning_tasks WHERE id = ?1",
-                        [&task.id],
-                        |r| Ok((r.get(0)?, r.get(1)?)),
-                    )
-                    .unwrap_or((None, None));
+                let mut ev_stmt = conn.prepare(
+                    "SELECT source_id, caption FROM planning_evidence_links
+                     WHERE target_kind = 'task' AND target_id = ?1 AND source_kind = 'meeting'",
+                )?;
+                let linked_meetings: Vec<(String, Option<String>)> = ev_stmt
+                    .query_map([&task.id], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .flatten()
+                    .collect();
                 let mut st = conn.prepare(
                     "SELECT title, status FROM planning_tasks WHERE parent_id = ?1 AND archived_at_ms IS NULL",
                 )?;
@@ -263,35 +264,52 @@ pub async fn work_task_review(
                     )
                     .ok()
                 });
-                Ok((task, subtasks, repo, source_quote, source_meeting_id))
+                Ok((task, subtasks, repo, linked_meetings))
             })
             .map_err(|e| e.to_string())?;
 
-        // Pull meeting quotes from the source meeting if available & not kept-local.
+        // Pull meeting quotes from linked meetings if available & not kept-local.
         let mut quotes = Vec::new();
-        if let Some(q) = source_quote.as_deref().filter(|s| !s.trim().is_empty()) {
-            quotes.push(q.trim().to_string());
-        }
-        if let (Some(store), Some(mid)) = (store.as_deref(), source_meeting_id.as_deref()) {
-            if let Ok(mconn) = store.connection() {
-                let kept: bool = mconn
-                    .query_row(
-                        "SELECT COALESCE(s.keep_local, 0)
-                         FROM meeting_sessions m
-                         LEFT JOIN meeting_series_preferences s ON s.series_key = m.calendar_series_key
-                         WHERE m.id = ?1",
+        let kept: std::collections::HashSet<String> = store
+            .as_deref()
+            .and_then(|s| crate::query::KeptLocal::read(s).ok())
+            .map(|k| k.sessions().iter().map(|id| id.uuid().to_string()).collect())
+            .unwrap_or_default();
+        for (mid, caption) in &linked_meetings {
+            if kept.contains(mid) {
+                continue;
+            }
+            if let Some(cap) = caption.as_deref().filter(|s| !s.trim().is_empty()) {
+                let c = cap.trim().to_string();
+                if !quotes.contains(&c) {
+                    quotes.push(c);
+                }
+            }
+            if let Some(store) = store.as_deref() {
+                if let Ok(mconn) = store.connection() {
+                    if let Ok(json) = mconn.query_row(
+                        "SELECT content_json FROM meeting_artifact_revisions
+                         WHERE session_id = ?1 AND state = 'current'
+                         ORDER BY generated_at_utc_ms DESC LIMIT 1",
                         [mid],
-                        |r| r.get::<_, i64>(0).map(|v| v != 0),
-                    )
-                    .unwrap_or(false);
-                if !kept {
-                    if let Ok(mut stmt) = mconn.prepare(
-                        "SELECT text FROM meeting_open_loops WHERE session_id = ?1 LIMIT 10",
+                        |r| r.get::<_, Option<String>>(0),
                     ) {
-                        if let Ok(rows) = stmt.query_map([mid], |r| r.get::<_, String>(0)) {
-                            for line in rows.flatten() {
-                                if !quotes.contains(&line) {
-                                    quotes.push(line);
+                        if let Some(json) = json {
+                            if let Ok(artifacts) = serde_json::from_str::<
+                                crate::meeting::types::GeneratedMeetingArtifacts,
+                            >(&json)
+                            {
+                                for item in artifacts.action_items.iter().take(6) {
+                                    let t = item.text.text.trim().to_string();
+                                    if !t.is_empty() && !quotes.contains(&t) {
+                                        quotes.push(t);
+                                    }
+                                }
+                                for dec in artifacts.decisions.iter().take(4) {
+                                    let t = dec.text.trim().to_string();
+                                    if !t.is_empty() && !quotes.contains(&t) {
+                                        quotes.push(t);
+                                    }
                                 }
                             }
                         }

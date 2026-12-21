@@ -581,10 +581,10 @@ pub(crate) fn set_project_repo(
 pub(crate) fn list_project_repos(conn: &Connection) -> Result<Vec<ProjectRepoBinding>, String> {
     let mut stmt = conn
         .prepare(
-            "SELECT r.project_id, p.name, r.repo_path
+            "SELECT r.project_id, p.title, r.repo_path
              FROM planning_project_repos r
              JOIN planning_projects p ON p.id = r.project_id
-             ORDER BY p.name ASC",
+             ORDER BY p.title ASC",
         )
         .map_err(|e| e.to_string())?;
     let rows = stmt
@@ -651,12 +651,31 @@ pub async fn work_reconcile(
         .map(|s| s.to_ascii_lowercase())
         .collect();
     let history = Arc::clone(&app.state::<Arc<HistoryManager>>());
+    let mstore = app
+        .state::<Arc<crate::meeting::session::MeetingSessionManager>>()
+        .store()
+        .await
+        .ok();
     let (tasks, repos, already_seen) = tauri::async_runtime::spawn_blocking(move || {
+        let mut people: HashMap<String, String> = HashMap::new();
+        if let Some(store) = mstore.as_deref() {
+            if let Ok(mconn) = store.connection() {
+                if let Ok(mut st) = mconn.prepare("SELECT id, display_name FROM persons") {
+                    if let Ok(rows) =
+                        st.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                    {
+                        for (id, name) in rows.flatten() {
+                            people.insert(id, name);
+                        }
+                    }
+                }
+            }
+        }
         history
             .with_connection(|conn| {
                 let mut stmt = conn.prepare(
                     "SELECT id, number, title, status, owner_is_self,
-                            COALESCE(source_owner_name, ''), created_at_ms
+                            owner_person_id, created_at_ms
                      FROM planning_tasks
                      WHERE archived_at_ms IS NULL
                        AND status IN ('backlog', 'not_started', 'in_progress')
@@ -665,13 +684,19 @@ pub async fn work_reconcile(
                 )?;
                 let tasks = stmt
                     .query_map([], |r| {
+                        let owner_pid: Option<String> = r.get(5)?;
+                        let owner_name = owner_pid
+                            .as_deref()
+                            .and_then(|pid| people.get(pid))
+                            .cloned()
+                            .unwrap_or_default();
                         Ok(OpenTaskRow {
                             id: r.get(0)?,
                             number: r.get(1)?,
                             title: r.get(2)?,
                             status: r.get(3)?,
                             owner_is_self: r.get::<_, i64>(4)? != 0,
-                            owner_name: r.get(5)?,
+                            owner_name,
                             created_at_ms: r.get(6)?,
                         })
                     })?
