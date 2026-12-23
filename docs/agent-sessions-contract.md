@@ -102,7 +102,7 @@ steps, choices) travel as one JSON argument.
 
 ## Bridge commands for the UI
 
-Implemented in `native_bridge/dispatch.rs`; the shapes are camelCase.
+Implemented in `native_bridge/written.rs`; the shapes are camelCase.
 
 - `work_sessions {itemId?: string, open?: bool}` → `[WorkSession]`
 - `work_session {id}` → `WorkSession`

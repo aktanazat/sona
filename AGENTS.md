@@ -124,6 +124,9 @@ Sona is a native SwiftUI Mac app (`macos/Sona/`) and iPhone app (`mobile/Sona/`)
   After adding, removing or re-signing a command, run `bun run generate:native-dispatch`
   to regenerate `native_bridge/dispatch.rs`; without it the Mac app gets
   `unknown method`. Params keep the argument names the old webview bindings used.
+  A request with no command goes in `native_bridge/written.rs`, never in
+  `dispatch.rs`: a regeneration overwrites that file whole. `bun run test:scripts`
+  fails when the Mac app asks for something neither file answers.
 - `cli.rs` - CLI argument definitions (clap derive)
 - `shortcut/` - Global keyboard shortcut handling
 - `settings.rs` - Application settings management

@@ -16,6 +16,7 @@
 //! own when the process that spawned it is gone.
 
 mod dispatch;
+mod written;
 
 use std::collections::{BTreeMap, HashMap};
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
@@ -581,8 +582,8 @@ fn serve(app: AppHandle, connection: Arc<Connection>, stream: UnixStream, regist
     lock_recover(&registry).retain(|other| !Arc::ptr_eq(other, &connection));
 }
 
-/// The methods only the shell can send come first; everything else is a
-/// Tauri command, dispatched by the generated table.
+/// The methods only the shell can send come first; then the Tauri commands,
+/// dispatched by the generated table, and what that table cannot hold.
 async fn call(app: &AppHandle, method: &str, params: Option<&RawValue>) -> Result<String, Fault> {
     match method {
         "shutdown" => {

@@ -14,8 +14,12 @@ Run from the repository root:
 
     python3 scripts/gen_native_dispatch.py
 
-Rerun after adding, removing, or re-signing a command; the Rust build reads
-the generated file, so a stale one fails to compile rather than misroutes.
+Rerun after adding, removing, or re-signing a command. A request that has no
+command, or needs a call this script cannot write, goes in
+`src-tauri/src/native_bridge/written.rs`: the names there are left out here,
+and nothing written by hand into `dispatch.rs` survives a run.
+
+`--check` writes nothing and fails when `dispatch.rs` is stale or was edited.
 """
 
 from __future__ import annotations
@@ -29,8 +33,11 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 SRC = ROOT / "src-tauri" / "src"
 OUT = SRC / "native_bridge" / "dispatch.rs"
+WRITTEN = SRC / "native_bridge" / "written.rs"
 
 INJECTED_APP = {"AppHandle", "tauri::AppHandle"}
+# The one manager the app runs without when it could not start.
+OPTIONAL_STATE = "AgentBridgeManager"
 
 
 @dataclass
@@ -43,7 +50,7 @@ class Param:
         if self.ty in INJECTED_APP:
             return "app"
         if self.ty.startswith(("State<", "tauri::State<")):
-            return "state"
+            return "agent_bridge" if OPTIONAL_STATE in self.ty else "state"
         return None
 
     @property
@@ -139,11 +146,20 @@ def find_signature(source: str, name: str) -> tuple[bool, bool, list[Param], str
     return bool(match.group("asyncness")), forced, params, ret
 
 
+def written_by_hand() -> set[str]:
+    # An arm may answer several names: `"work_delete" | "work_undelete" => {`.
+    arms = re.findall(r'^        ("[a-z0-9_]+"(?:\s*\|\s*"[a-z0-9_]+")*)\s*=>', WRITTEN.read_text(), re.M)
+    return set(re.findall(r'"([a-z0-9_]+)"', " ".join(arms)))
+
+
 def load_commands() -> list[Command]:
     lib = (SRC / "lib.rs").read_text()
+    by_hand = written_by_hand()
     commands: dict[str, Command] = {}
     for path in macro_items(lib, "collect_commands"):
         name = path.rsplit("::", 1)[-1]
+        if name in by_hand:
+            continue
         if name in commands:
             # `is_laptop` is listed once per platform cfg; one arm serves both.
             continue
@@ -166,6 +182,8 @@ def call_expression(command: Command, app: str) -> str:
             arguments.append(f"{app}.clone()")
         elif injection == "state":
             arguments.append(f"{app}.state()")
+        elif injection == "agent_bridge":
+            arguments.append(f"agent_bridge({'app' if app == 'app' else '&' + app})?")
         else:
             arguments.append(param.name.removeprefix("r#"))
     joined = ", ".join(arguments)
@@ -218,6 +236,13 @@ use tauri_specta::Event as _;
 
 use super::{{encode_plain, off_main_thread, on_main_thread, reply, Args, Fault}};
 
+fn agent_bridge(
+    app: &AppHandle,
+) -> Result<tauri::State<'_, crate::agent_bridge::AgentBridgeManager>, Fault> {{
+    app.try_state()
+        .ok_or_else(|| Fault::Bridge("Agent bridge is unavailable.".into()))
+}}
+
 /// Every typed event the core emits, by the name the bindings export.
 pub(super) const TYPED_EVENTS: [&str; {len(events)}] = [
 {event_lines}
@@ -230,7 +255,7 @@ pub(super) async fn call(
 ) -> Result<String, Fault> {{
     match method {{
 {arms}
-        other => Err(Fault::unknown_method(other)),
+        other => super::written::call(app, other, params).await,
     }}
 }}
 """
@@ -239,10 +264,15 @@ pub(super) async fn call(
 def main() -> None:
     commands = load_commands()
     events = load_events()
-    OUT.parent.mkdir(exist_ok=True)
-    OUT.write_text(render(commands, events))
     # The crate's `cargo fmt -- --check` gate reads this file like any other.
-    subprocess.run(["rustfmt", "--edition", "2021", str(OUT)], check=True)
+    text = subprocess.run(
+        ["rustfmt", "--edition", "2021"], input=render(commands, events), capture_output=True, text=True, check=True
+    ).stdout
+    if sys.argv[1:] == ["--check"]:
+        if OUT.read_text() != text:
+            sys.exit(f"{OUT.relative_to(ROOT)} is not what this script writes: run bun run generate:native-dispatch")
+        return
+    OUT.write_text(text)
     sync = sum(not command.is_async for command in commands)
     print(f"{OUT.relative_to(ROOT)}: {len(commands)} commands ({sync} sync), {len(events)} events")
 

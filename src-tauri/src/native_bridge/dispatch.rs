@@ -10,6 +10,13 @@ use tauri_specta::Event as _;
 
 use super::{encode_plain, off_main_thread, on_main_thread, reply, Args, Fault};
 
+fn agent_bridge(
+    app: &AppHandle,
+) -> Result<tauri::State<'_, crate::agent_bridge::AgentBridgeManager>, Fault> {
+    app.try_state()
+        .ok_or_else(|| Fault::Bridge("Agent bridge is unavailable.".into()))
+}
+
 /// Every typed event the core emits, by the name the bindings export.
 pub(super) const TYPED_EVENTS: [&str; 55] = [
     crate::chat_voice::ChatVoiceEvent::NAME,
@@ -212,7 +219,9 @@ pub(super) async fn call(
         "get_agent_bridge_status" => {
             let handle = app.clone();
             on_main_thread(app, move || {
-                encode_plain(crate::agent_bridge::get_agent_bridge_status(handle.state()))
+                encode_plain(crate::agent_bridge::get_agent_bridge_status(agent_bridge(
+                    &handle,
+                )?))
             })
             .await?
         }
@@ -220,7 +229,7 @@ pub(super) async fn call(
             let handle = app.clone();
             on_main_thread(app, move || {
                 encode_plain(crate::agent_bridge::get_agent_bridge_sessions(
-                    handle.state(),
+                    agent_bridge(&handle)?,
                 ))
             })
             .await?
@@ -229,7 +238,7 @@ pub(super) async fn call(
             let handle = app.clone();
             on_main_thread(app, move || {
                 encode_plain(crate::agent_bridge::get_agent_bridge_requests(
-                    handle.state(),
+                    agent_bridge(&handle)?,
                 ))
             })
             .await?
@@ -238,7 +247,7 @@ pub(super) async fn call(
             let handle = app.clone();
             on_main_thread(app, move || {
                 encode_plain(crate::agent_bridge::get_agent_bridge_pending_messages(
-                    handle.state(),
+                    agent_bridge(&handle)?,
                 ))
             })
             .await?
@@ -250,7 +259,7 @@ pub(super) async fn call(
             on_main_thread(app, move || {
                 reply(crate::agent_bridge::set_agent_bridge_master(
                     handle.clone(),
-                    handle.state(),
+                    agent_bridge(&handle)?,
                     enabled,
                 ))
             })
@@ -264,7 +273,7 @@ pub(super) async fn call(
             on_main_thread(app, move || {
                 reply(crate::agent_bridge::set_agent_bridge_agent_enabled(
                     handle.clone(),
-                    handle.state(),
+                    agent_bridge(&handle)?,
                     agent,
                     enabled,
                 ))
@@ -278,7 +287,7 @@ pub(super) async fn call(
             let handle = app.clone();
             on_main_thread(app, move || {
                 reply(crate::agent_bridge::set_agent_bridge_session_voice(
-                    handle.state(),
+                    agent_bridge(&handle)?,
                     session_id,
                     enabled,
                 ))
@@ -292,7 +301,7 @@ pub(super) async fn call(
             on_main_thread(app, move || {
                 reply(crate::agent_bridge::authorize_agent_bridge_project(
                     handle.clone(),
-                    handle.state(),
+                    agent_bridge(&handle)?,
                     selected_path,
                 ))
             })
@@ -305,7 +314,7 @@ pub(super) async fn call(
             on_main_thread(app, move || {
                 reply(crate::agent_bridge::remove_agent_bridge_project(
                     handle.clone(),
-                    handle.state(),
+                    agent_bridge(&handle)?,
                     canonical_project_hash,
                 ))
             })
@@ -318,7 +327,7 @@ pub(super) async fn call(
             let handle = app.clone();
             on_main_thread(app, move || {
                 reply(crate::agent_bridge::create_agent_bridge_reply_preview(
-                    handle.state(),
+                    agent_bridge(&handle)?,
                     session_id,
                     text,
                 ))
@@ -333,7 +342,7 @@ pub(super) async fn call(
             let handle = app.clone();
             on_main_thread(app, move || {
                 reply(crate::agent_bridge::confirm_agent_bridge_reply(
-                    handle.state(),
+                    agent_bridge(&handle)?,
                     pending_id,
                     session_id,
                     text,
@@ -347,7 +356,7 @@ pub(super) async fn call(
             let handle = app.clone();
             on_main_thread(app, move || {
                 reply(crate::agent_bridge::cancel_agent_bridge_message(
-                    handle.state(),
+                    agent_bridge(&handle)?,
                     pending_id,
                 ))
             })
@@ -359,7 +368,7 @@ pub(super) async fn call(
             let handle = app.clone();
             on_main_thread(app, move || {
                 reply(crate::agent_bridge::dismiss_agent_bridge_request(
-                    handle.state(),
+                    agent_bridge(&handle)?,
                     request_id,
                 ))
             })
@@ -373,7 +382,7 @@ pub(super) async fn call(
             on_main_thread(app, move || {
                 reply(crate::agent_bridge::create_agent_bridge_permission_rule(
                     handle.clone(),
-                    handle.state(),
+                    agent_bridge(&handle)?,
                     request_id,
                     decision,
                 ))
@@ -387,7 +396,7 @@ pub(super) async fn call(
             on_main_thread(app, move || {
                 reply(crate::agent_bridge::delete_agent_bridge_permission_rule(
                     handle.clone(),
-                    handle.state(),
+                    agent_bridge(&handle)?,
                     rule_id,
                 ))
             })
@@ -402,7 +411,7 @@ pub(super) async fn call(
             on_main_thread(app, move || {
                 reply(crate::agent_bridge::respond_agent_bridge_permission(
                     handle.clone(),
-                    handle.state(),
+                    agent_bridge(&handle)?,
                     request_id,
                     rule_id,
                     decision,
@@ -418,7 +427,7 @@ pub(super) async fn call(
             on_main_thread(app, move || {
                 reply(crate::agent_bridge::respond_agent_bridge_questions(
                     handle.clone(),
-                    handle.state(),
+                    agent_bridge(&handle)?,
                     request_id,
                     response,
                 ))
@@ -3710,24 +3719,6 @@ pub(super) async fn call(
                 .await,
             )
         }
-        "meeting_live_card_edit" => {
-            let mut args = Args::parse(params)?;
-            let session_id = args.take("sessionId")?;
-            let promise_id = args.take("promiseId")?;
-            let what = args.take("what")?;
-            let due_at_ms = args.take("dueAtMs")?;
-            let handle = app.clone();
-            on_main_thread(app, move || {
-                reply(crate::commands::live_card::meeting_live_card_edit(
-                    handle.state(),
-                    session_id,
-                    promise_id,
-                    what,
-                    due_at_ms,
-                ))
-            })
-            .await?
-        }
         "meeting_live_doc" => {
             let mut args = Args::parse(params)?;
             let session_id = args.take("sessionId")?;
@@ -4788,11 +4779,6 @@ pub(super) async fn call(
                 .await,
             )
         }
-        "planning_projects" => {
-            let handle = app.clone();
-            off_main_thread(move || reply(crate::planning::planning_projects(handle.state())))
-                .await?
-        }
         "planning_projects_trashed" => {
             let handle = app.clone();
             off_main_thread(move || {
@@ -5560,6 +5546,82 @@ pub(super) async fn call(
             })
             .await?
         }
+        "change_work_close_parents_setting" => {
+            let mut args = Args::parse(params)?;
+            let enabled = args.take("enabled")?;
+            let handle = app.clone();
+            on_main_thread(app, move || {
+                reply(crate::settings::change_work_close_parents_setting(
+                    handle.clone(),
+                    enabled,
+                ))
+            })
+            .await?
+        }
+        "change_work_digest_setting" => {
+            let mut args = Args::parse(params)?;
+            let enabled = args.take("enabled")?;
+            let day = args.take("day")?;
+            let handle = app.clone();
+            on_main_thread(app, move || {
+                reply(crate::settings::change_work_digest_setting(
+                    handle.clone(),
+                    enabled,
+                    day,
+                ))
+            })
+            .await?
+        }
+        "change_work_close_subtasks_setting" => {
+            let mut args = Args::parse(params)?;
+            let enabled = args.take("enabled")?;
+            let handle = app.clone();
+            on_main_thread(app, move || {
+                reply(crate::settings::change_work_close_subtasks_setting(
+                    handle.clone(),
+                    enabled,
+                ))
+            })
+            .await?
+        }
+        "change_work_start_parent_setting" => {
+            let mut args = Args::parse(params)?;
+            let enabled = args.take("enabled")?;
+            let handle = app.clone();
+            on_main_thread(app, move || {
+                reply(crate::settings::change_work_start_parent_setting(
+                    handle.clone(),
+                    enabled,
+                ))
+            })
+            .await?
+        }
+        "change_work_housekeeping_setting" => {
+            let mut args = Args::parse(params)?;
+            let auto_close_stale_days = args.take("autoCloseStaleDays")?;
+            let auto_archive_days = args.take("autoArchiveDays")?;
+            let handle = app.clone();
+            on_main_thread(app, move || {
+                reply(crate::settings::change_work_housekeeping_setting(
+                    handle.clone(),
+                    auto_close_stale_days,
+                    auto_archive_days,
+                ))
+            })
+            .await?
+        }
+        "change_work_triage_auto_apply_setting" => {
+            let mut args = Args::parse(params)?;
+            let fields = args.take("fields")?;
+            let handle = app.clone();
+            on_main_thread(app, move || {
+                reply(crate::settings::change_work_triage_auto_apply_setting(
+                    handle.clone(),
+                    fields,
+                ))
+            })
+            .await?
+        }
         "work_mark_duplicate" => {
             let mut args = Args::parse(params)?;
             let operation_id = args.take("operationId")?;
@@ -5736,28 +5798,6 @@ pub(super) async fn call(
                     operation_id,
                     id,
                     resolved,
-                ))
-            })
-            .await?
-        }
-        "work_attachment_attach_file" => {
-            let mut args = Args::parse(params)?;
-            let operation_id = args.take("operationId")?;
-            let item_id = args.take("itemId")?;
-            let file = args.take("file")?;
-            let title = args.take("title")?;
-            let subtitle = args.take("subtitle")?;
-            let comment_id = args.take("commentId")?;
-            let handle = app.clone();
-            off_main_thread(move || {
-                reply(crate::planning::work::work_attachment_attach_file(
-                    handle.clone(),
-                    operation_id,
-                    item_id,
-                    file,
-                    title,
-                    subtitle,
-                    comment_id,
                 ))
             })
             .await?
@@ -6488,18 +6528,6 @@ pub(super) async fn call(
                     .await,
             )
         }
-        "work_triage_listen" => {
-            let mut args = Args::parse(params)?;
-            let listen = args.take("listen")?;
-            let handle = app.clone();
-            on_main_thread(app, move || {
-                reply(crate::planning::work::capture::work_triage_listen(
-                    handle.clone(),
-                    listen,
-                ))
-            })
-            .await?
-        }
         "work_ask" => {
             let mut args = Args::parse(params)?;
             let question = args.take("question")?;
@@ -6538,6 +6566,6 @@ pub(super) async fn call(
             let hit_id = args.take("hitId")?;
             reply(crate::planning::work::watch::work_watch_task(app.clone(), hit_id).await)
         }
-        other => Err(Fault::unknown_method(other)),
+        other => super::written::call(app, other, params).await,
     }
 }
