@@ -278,14 +278,16 @@ pub(crate) struct SpokenLine {
     pub(crate) folded: String,
 }
 
+/// The words that say what a line is about.
+pub(crate) fn subject_words(text: &str) -> HashSet<String> {
+    normalized_words(text)
+        .into_iter()
+        .filter(|word| STOPWORDS.binary_search(&word.as_str()).is_err())
+        .collect()
+}
+
 pub(crate) fn shared_subject(topic: &str, other: &str) -> bool {
-    let words = |text: &str| -> HashSet<String> {
-        normalized_words(text)
-            .into_iter()
-            .filter(|word| STOPWORDS.binary_search(&word.as_str()).is_err())
-            .collect()
-    };
-    let (topic, other) = (words(topic), words(other));
+    let (topic, other) = (subject_words(topic), subject_words(other));
     (!topic.is_empty() && topic == other) || topic.intersection(&other).count() >= 2
 }
 

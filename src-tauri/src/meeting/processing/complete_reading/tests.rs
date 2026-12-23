@@ -1926,6 +1926,176 @@ mod tests {
         assert_eq!(states, [LedgerThreadState::Decided]);
     }
 
+    /// Notes and a ledger over [`evidence`], where the ledger holds Casey's
+    /// first promise of the report and the notes tell `actions`, each a line
+    /// of the transcript, its words, its owner and its deadline.
+    fn promised_friday(
+        evidence: &ArtifactEvidence,
+        actions: &[(usize, &str, &str, Option<&str>)],
+    ) -> GeneratedMeetingArtifacts {
+        let cited = |line: usize| {
+            let line = &evidence.transcript[line].citation;
+            ArtifactCitation {
+                segment_id: TranscriptSegmentId::from_uuid(
+                    uuid::Uuid::parse_str(&line.entity_id).expect("segment id"),
+                ),
+                start_offset_ns: line.start_offset_ns.expect("start"),
+                end_offset_ns: line.end_offset_ns.expect("end"),
+            }
+        };
+        let receipt = LedgerReceipt {
+            quote: evidence.transcript[1].text.clone(),
+            speaker: Some("Casey".to_string()),
+            t_ms: 1_000,
+            citations: vec![cited(1)],
+        };
+        let (_, mut content) = dated_decisions();
+        content.action_items = actions
+            .iter()
+            .map(|&(line, text, owner, due)| MeetingActionItem {
+                text: CitedArtifactText {
+                    text: text.to_string(),
+                    citations: vec![cited(line)],
+                },
+                owner_text: Some(owner.to_string()),
+                owner_edited: false,
+                due_text: due.map(str::to_string),
+            })
+            .collect();
+        content.ledger = Some(MeetingLedger {
+            headline: "The report was promised.".to_string(),
+            threads: vec![LedgerThread {
+                topic: "send the report — Friday".to_string(),
+                state: LedgerThreadState::Action,
+                substantive: true,
+                receipt: receipt.clone(),
+                owner: Some("Casey".to_string()),
+            }],
+            open_loops: Vec::new(),
+            commitments: vec![LedgerCommitment {
+                who: "Casey".to_string(),
+                what: "send the report — Friday".to_string(),
+                firmness: crate::meeting::ledger::LedgerFirmness::Firm,
+                receipt,
+            }],
+            stances: Vec::new(),
+            caveats: Vec::new(),
+            receipts: LedgerReceiptState::Verified,
+        });
+        content
+    }
+
+    /// Read in parts, the ledger kept a promise at its first deadline beside
+    /// notes that told the one it moved to.
+    #[test]
+    fn a_promise_takes_the_deadline_the_notes_ended_on_with_both_moments() {
+        let evidence = evidence();
+        let moved = "Casey will send the report Monday instead of Friday.";
+        let mut content = promised_friday(&evidence, &[(158, moved, "Casey", Some("Monday"))]);
+
+        assert!(settle_moved_promises(&evidence, &mut content));
+
+        let ledger = content.ledger.expect("the ledger");
+        let promise = &ledger.commitments[0];
+        assert_eq!(
+            (promise.who.as_str(), promise.what.as_str()),
+            ("Casey", moved)
+        );
+        assert_eq!(
+            promise.receipt.quote,
+            format!("{} … {moved}", evidence.transcript[1].text)
+        );
+        assert_eq!(promise.receipt.citations.len(), 2);
+        assert_eq!(ledger.threads[0].receipt, promise.receipt);
+        assert_eq!(ledger.threads[0].topic, moved);
+    }
+
+    /// Two tasks of one person on one deck share most of their words. Only a
+    /// version that tells all of the promised work is that work.
+    #[test]
+    fn a_promise_is_not_replaced_by_other_work_on_the_same_thing() {
+        let evidence = evidence();
+        let promised = "send the pricing deck to Jordan — Friday";
+        let settled = |action: &str| {
+            let mut content = promised_friday(&evidence, &[(158, action, "Casey", Some("Monday"))]);
+            let ledger = content.ledger.as_mut().expect("the ledger");
+            ledger.commitments[0].what = promised.to_string();
+            settle_moved_promises(&evidence, &mut content);
+            content.ledger.expect("the ledger").commitments[0]
+                .what
+                .clone()
+        };
+
+        assert_eq!(settled("review the pricing deck with legal"), promised);
+        assert_eq!(
+            settled("send Jordan the pricing deck"),
+            "send Jordan the pricing deck — Monday"
+        );
+    }
+
+    #[test]
+    fn a_moved_promise_keeps_a_deadline_its_new_words_leave_out() {
+        let evidence = evidence();
+        let mut content = promised_friday(
+            &evidence,
+            &[(158, "Send the report.", "Casey", Some("Monday"))],
+        );
+
+        assert!(settle_moved_promises(&evidence, &mut content));
+
+        let ledger = content.ledger.expect("the ledger");
+        assert_eq!(ledger.commitments[0].what, "Send the report — Monday");
+        // The notes' words are not the speaker's, so the line itself is quoted.
+        assert!(ledger.commitments[0]
+            .receipt
+            .quote
+            .ends_with(&evidence.transcript[158].text));
+    }
+
+    #[test]
+    fn a_promise_keeps_its_deadline_unless_the_notes_replaced_it() {
+        let evidence = evidence();
+        let first = (1, "Casey will send the report", "Casey", Some("Friday"));
+        for (why, actions) in [
+            (
+                "the notes still tell it, beside another report",
+                vec![
+                    first,
+                    (158, "send the hiring report", "Casey", Some("Monday")),
+                ],
+            ),
+            (
+                "another person's report",
+                vec![(158, "send the report", "Riley", Some("Monday"))],
+            ),
+            (
+                "other work of the same person",
+                vec![(158, "book the venue", "Casey", Some("Monday"))],
+            ),
+            (
+                "work on the same report",
+                vec![(158, "review the report", "Casey", Some("Monday"))],
+            ),
+            (
+                "a version without a deadline",
+                vec![(158, "send the report", "Casey", None)],
+            ),
+            (
+                "two versions it could be",
+                vec![
+                    (157, "send the report to legal", "Casey", Some("Monday")),
+                    (158, "send the report to sales", "Casey", Some("Tuesday")),
+                ],
+            ),
+            ("called off, so the notes tell nothing", Vec::new()),
+        ] {
+            let mut content = promised_friday(&evidence, &actions);
+            let before = content.clone();
+            assert!(!settle_moved_promises(&evidence, &mut content), "{why}");
+            assert_eq!(content, before, "{why}");
+        }
+    }
+
     /// A decision told in one part and revised in a later one is one thread
     /// in the latest state, with the words and speaker that settled it. A
     /// thread of the same part, or one sharing a single topic word, stays a

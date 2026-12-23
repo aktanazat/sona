@@ -3387,6 +3387,11 @@ impl MeetingProcessingService {
                 }
             }
         }
+        if complete_reading::settle_moved_promises(&evidence, &mut content) {
+            if let Some(ledger) = &mut content.ledger {
+                ledger::attribute_receipts(ledger, &spoken_lines(&segments), &speaker_names);
+            }
+        }
         complete_reading::confirm_decisions(
             generator.as_ref(),
             &evidence,
@@ -7138,6 +7143,19 @@ pub(crate) fn generate_ledger(
     )
 }
 
+fn spoken_lines(segments: &[AnalyticsSegment]) -> HashMap<TranscriptSegmentId, ledger::SpokenLine> {
+    segments
+        .iter()
+        .map(|segment| {
+            let line = ledger::SpokenLine {
+                speaker: segment.speaker_id,
+                folded: ledger::fold(&segment.text),
+            };
+            (segment.segment_id, line)
+        })
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn generate_ledger_with_sources(
     generator: &dyn MeetingTextGenerator,
@@ -7165,17 +7183,7 @@ fn generate_ledger_with_sources(
         checkpoint,
     )
     .map_err(reading_error_cause)?;
-    let lines = segments
-        .iter()
-        .map(|segment| {
-            let line = ledger::SpokenLine {
-                speaker: segment.speaker_id,
-                folded: ledger::fold(&segment.text),
-            };
-            (segment.segment_id, line)
-        })
-        .collect();
-    ledger::attribute_receipts(&mut ledger, &lines, speaker_names);
+    ledger::attribute_receipts(&mut ledger, &spoken_lines(segments), speaker_names);
     // The page this ledger would render as, built the way the exporter builds
     // it so the checks read the measured numbers a reader would. Title, kind
     // and date are presentation and take no part in them; the axis runs to

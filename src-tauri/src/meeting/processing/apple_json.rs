@@ -133,10 +133,10 @@ mod scoped {
         RawLedgerThread, RawOutlineTopic, ReplyShape,
     };
     use super::*;
+    use crate::meeting::words::uncertain_title;
     use serde::ser::{SerializeMap, SerializeSeq};
     use serde::{de::DeserializeOwned, Deserialize};
     use std::sync::LazyLock;
-    use crate::meeting::words::uncertain_title;
 
     static NOTES_FACTUAL: LazyLock<RootSchema> = LazyLock::new(root_schema::<NativeFactualReply>);
     static NOTES_NARRATIVE: LazyLock<RootSchema> =
@@ -401,9 +401,16 @@ mod scoped {
     }
 
     impl NativeLedgerRegisters {
+        /// A closed discussion on the very excerpts of a known fact, sharing a
+        /// word of its subject, retells it under another name, and gave the
+        /// person who announced a choice as its owner. One still open, or
+        /// about something else those words also said, tells more.
         fn restates_known_fact(&self, thread: &RawLedgerThread) -> bool {
             let restates = |subject: &str, receipt: &RawLedgerReceipt| {
-                same_text(subject, &thread.topic)
+                (same_text(subject, &thread.topic)
+                    || (thread.state == "closed"
+                        && !crate::meeting::ledger::subject_words(subject)
+                            .is_disjoint(&crate::meeting::ledger::subject_words(&thread.topic))))
                     && receipt.citations == thread.receipt.citations
                     && receipt.quote == thread.receipt.quote
             };
@@ -552,7 +559,10 @@ mod scoped {
     #[serde(deny_unknown_fields)]
     struct NativeStance {
         from: String,
-        #[serde(default, deserialize_with = "crate::meeting::ledger::deserialize_stance_target")]
+        #[serde(
+            default,
+            deserialize_with = "crate::meeting::ledger::deserialize_stance_target"
+        )]
         #[schemars(with = "Option<String>")]
         to: Option<String>,
         what: String,
@@ -3014,6 +3024,38 @@ mod scoped {
             assert_eq!(
                 serde_json::from_str::<Value>(&deduplicated).expect("complete ledger")["threads"],
                 serde_json::from_str::<Value>(&restored).expect("original ledger")["threads"]
+            );
+            let threads_retelling = |topic: &str, state: &str| {
+                let mut renamed = retold.clone();
+                let thread = &mut renamed["additional_discussion"][0];
+                thread["named_topic"] = json!(topic);
+                thread["state"] = json!(state);
+                thread["ownership"] = json!({
+                    "assignment_is_explicit_for_this_topic":true,"candidate_person":"Jordan"
+                });
+                let restored = request
+                    .restore_ledger_parts(
+                        request
+                            .decode_registers(&registers.to_string())
+                            .expect("original facts"),
+                        &renamed.to_string(),
+                    )
+                    .expect("a renamed retelling is read");
+                serde_json::from_str::<RawLedgerOutput>(&restored)
+                    .expect("complete ledger")
+                    .threads
+                    .into_iter()
+                    .filter(|thread| thread.topic == topic)
+                    .count()
+            };
+            assert_eq!(
+                [
+                    threads_retelling("Annual plans", "closed"),
+                    threads_retelling("Annual plans", "open"),
+                    threads_retelling("Refund policy", "closed"),
+                ],
+                [0, 1, 1],
+                "the same words under another name add nothing unless still open or about more"
             );
             let mut followup = evidence.clone();
             followup["transcript"]

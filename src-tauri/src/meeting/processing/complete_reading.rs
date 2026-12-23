@@ -2162,6 +2162,115 @@ fn apply_merge(ledger: &mut MeetingLedger, parts: &[usize], reply: &LedgerMergeR
         .sort_by_key(|commitment| commitment.receipt.t_ms);
 }
 
+/// Gives a promise the version the notes ended on when its deadline moved
+/// later in the meeting. Read in parts, the ledger can hold the first deadline
+/// alone: on a two-hour meeting Apple Intelligence filed "is now due Monday"
+/// as a decision of the last part, and the promise still said Friday beside
+/// notes that said Monday. The notes are settled over the whole meeting, so
+/// a promise they no longer tell, of which they tell one later version by the
+/// same person, is that version. Asking the engine whether a later line moves
+/// a promise was worse than this: it moved promises to dates of other work.
+/// The version has to tell all of the promised work, since one person's tasks
+/// often share a word or two. True when a promise moved, whose receipt then
+/// needs its speaker read again.
+pub(super) fn settle_moved_promises(
+    evidence: &ArtifactEvidence,
+    content: &mut GeneratedMeetingArtifacts,
+) -> bool {
+    let GeneratedMeetingArtifacts {
+        action_items,
+        ledger: Some(ledger),
+        ..
+    } = content
+    else {
+        return false;
+    };
+    let mut any = false;
+    let cites = |citations: &[ArtifactCitation], other: &[ArtifactCitation]| {
+        citations.iter().any(|citation| {
+            other
+                .iter()
+                .any(|known| known.segment_id == citation.segment_id)
+        })
+    };
+    for index in 0..ledger.commitments.len() {
+        let promise = &ledger.commitments[index];
+        if action_items
+            .iter()
+            .any(|action| cites(&action.text.citations, &promise.receipt.citations))
+        {
+            continue;
+        }
+        let work = promise
+            .what
+            .rsplit_once(" — ")
+            .map_or(promise.what.as_str(), |(work, _)| work);
+        let promised = ledger::subject_words(work);
+        let mut later = action_items.iter().filter(|action| {
+            action
+                .owner_text
+                .as_deref()
+                .is_some_and(|owner| owner.trim().eq_ignore_ascii_case(promise.who.trim()))
+                && action
+                    .due_text
+                    .as_deref()
+                    .is_some_and(|due| !due.trim().is_empty())
+                && earliest_ns(&action.text.citations) > latest_ns(&promise.receipt.citations)
+                && ledger::shared_subject(work, &action.text.text)
+                && promised.is_subset(&ledger::subject_words(&action.text.text))
+                && !ledger
+                    .commitments
+                    .iter()
+                    .any(|other| cites(&action.text.citations, &other.receipt.citations))
+        });
+        let (Some(moved), None) = (later.next(), later.next()) else {
+            continue;
+        };
+        let Some(line) = moved.text.citations.first().and_then(|citation| {
+            let id = citation.segment_id.uuid().to_string();
+            evidence
+                .transcript
+                .iter()
+                .find(|item| item.citation.entity_id == id)
+        }) else {
+            continue;
+        };
+        let said = if line.text.contains(moved.text.text.as_str()) {
+            &moved.text.text
+        } else {
+            &line.text
+        };
+        let due = moved.due_text.as_deref().unwrap_or_default().trim();
+        let what = if moved.text.text.to_lowercase().contains(&due.to_lowercase()) {
+            moved.text.text.clone()
+        } else {
+            format!("{} — {due}", moved.text.text.trim_end_matches('.'))
+        };
+        let first = promise.receipt.clone();
+        let mut receipt = first.clone();
+        merge_receipts(
+            &mut receipt,
+            LedgerReceipt {
+                quote: said.clone(),
+                speaker: first.speaker.clone(),
+                t_ms: 0,
+                citations: moved.text.citations.clone(),
+            },
+        );
+        for thread in &mut ledger.threads {
+            if thread.state == LedgerThreadState::Action && thread.receipt == first {
+                thread.topic.clone_from(&what);
+                thread.receipt.clone_from(&receipt);
+            }
+        }
+        let promise = &mut ledger.commitments[index];
+        promise.what = what;
+        promise.receipt = receipt;
+        any = true;
+    }
+    any
+}
+
 /// The parts' ledgers joined into one. When the engine cannot say how they
 /// join, every part is kept as read, under the first part's headline, and the
 /// ledger says its parts were not joined.
