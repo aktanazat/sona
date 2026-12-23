@@ -138,6 +138,43 @@ enum FileState {
     Encrypted,
 }
 
+#[cfg(debug_assertions)]
+thread_local! {
+    static HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// This thread's turn with the history connection, noted in debug builds so
+/// that a wait which could never end fails at once instead.
+struct Turn;
+
+impl Turn {
+    fn begin() -> Self {
+        assert_history_free();
+        #[cfg(debug_assertions)]
+        HELD.set(true);
+        Self
+    }
+}
+
+impl Drop for Turn {
+    fn drop(&mut self) {
+        #[cfg(debug_assertions)]
+        HELD.set(false);
+    }
+}
+
+/// Meetings before history: whoever needs both takes the meeting store first.
+/// A thread that waits for the store, or for history again, while it holds
+/// history can wait for a thread that is waiting for it.
+#[track_caller]
+pub(crate) fn assert_history_free() {
+    #[cfg(debug_assertions)]
+    assert!(
+        !HELD.get(),
+        "this thread already holds the history connection: read the meeting store before it"
+    );
+}
+
 pub(crate) struct HistoryStorage {
     path: PathBuf,
     state: Mutex<State>,
@@ -208,6 +245,7 @@ impl HistoryStorage {
         &self,
         action: impl FnOnce(&mut Connection) -> Result<T>,
     ) -> Result<T> {
+        let _turn = Turn::begin();
         let mut state = self.wait_for_unlock();
         let (slot, key) = match &mut *state {
             State::Plaintext { connection, .. } => (connection, None),

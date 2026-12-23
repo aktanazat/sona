@@ -22,8 +22,8 @@ pub(crate) mod semantic;
 mod storage;
 
 use semantic::{SemanticModel, SemanticModelSlot};
-use storage::HistoryStorage;
 pub use storage::HistoryStorageStatus;
+pub(crate) use storage::{assert_history_free, HistoryStorage};
 
 /// Emitted after the startup unlock decides whether history is encrypted at
 /// rest. The payload is [`HistoryStorageStatus`]; a listener that gets a
@@ -1212,6 +1212,10 @@ impl HistoryManager {
     /// read that broke.
     pub(crate) fn storage_is_ready(&self) -> bool {
         self.storage.is_ready()
+    }
+
+    pub(crate) fn storage(&self) -> &HistoryStorage {
+        &self.storage
     }
 
     /// One locked read or write against the dictation store, for the

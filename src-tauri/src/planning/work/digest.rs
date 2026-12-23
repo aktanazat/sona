@@ -7,7 +7,7 @@ use super::inbox::{self, Notification};
 use super::items;
 use super::types::{WorkActor, WorkItem, WorkStatus};
 use super::{run_history, store, Change, Done, Effects};
-use crate::managers::history::HistoryManager;
+use crate::managers::history::{HistoryManager, HistoryStorage};
 use crate::meeting::store::MeetingStore;
 use crate::planning::types::{
     DateResolution, Project, ProjectHealth, ProjectStatus, ProjectUpdateAuthor, TaskStatus,
@@ -329,25 +329,33 @@ pub(crate) fn post_weekly(
         return Ok(false);
     }
     let (date, due_ms) = due(settings.work_digest_day.weekday(), now_ms)?;
-    weekly(history, meetings, date, due_ms, now_ms)
+    weekly(history.storage(), meetings, date, due_ms, now_ms)
 }
 
+/// The meetings are read between two turns with history, never inside one:
+/// a task read holds the meeting store while it waits for history, so holding
+/// history while waiting for the store would stop both for good.
 fn weekly(
-    history: &HistoryManager,
+    history: &HistoryStorage,
     meetings: Option<&MeetingStore>,
     date: NaiveDate,
     due_ms: i64,
     now_ms: i64,
 ) -> Result<bool> {
+    let wanted = |conn: &Connection| -> Result<bool> {
+        Ok(!inbox::digest_since(conn, due_ms)?
+            && super::inbox_settings::posts(conn, inbox::NotificationKind::Digest)?)
+    };
+    if !history.with_connection(|conn| wanted(conn))? {
+        return Ok(false);
+    }
+    let kept = meetings.and_then(|store| KeptLocal::read(store).ok());
+    let fence = MeetingFence::of_store(meetings);
     history.with_connection(|conn| {
-        if inbox::digest_since(conn, due_ms)?
-            || !super::inbox_settings::posts(conn, inbox::NotificationKind::Digest)?
-        {
+        if !wanted(conn)? {
             return Ok(false);
         }
-        let kept = meetings.and_then(|store| KeptLocal::read(store).ok());
         let hidden = hidden(conn, kept.as_ref())?;
-        let fence = MeetingFence::of_store(meetings);
         let shown = updates::quotes_shown(conn, |meeting| fence.hides_meeting(meeting))?;
         let digest = build(conn, &hidden, &shown, due_ms - WEEK_MS, due_ms)?;
         if digest.projects.is_empty() {
@@ -381,4 +389,33 @@ pub(crate) fn post_as(
             },
         )
     })
+}
+
+#[cfg(test)]
+mod weekly_tests {
+    use super::*;
+    use crate::meeting::store::workflow_core_tests;
+    use crate::planning::schema;
+
+    /// The digest held history while it waited for the meeting store, a task
+    /// list held the store while it waited for history, and Sona answered
+    /// nothing until it was reopened. A debug build stops at the first read
+    /// taken in that order, whether or not the other thread is there.
+    #[test]
+    fn a_weekly_digest_reads_the_meetings_without_holding_history() {
+        let (directory, meetings) = workflow_core_tests::store();
+        let path = directory.path().join("history.db");
+        // PANIC: a fixture that cannot open its database is a broken test.
+        let conn = Connection::open(&path).expect("a history database");
+        schema::apply_all(&conn).expect("the planner schema");
+        drop(conn);
+        let history = HistoryStorage::at_startup(path);
+        let now_ms = 1_700_000_000_000;
+        let (date, due_ms) = due(Weekday::Mon, now_ms).expect("the digest's day");
+
+        let posted = weekly(&history, Some(&meetings), date, due_ms, now_ms);
+
+        // Nothing planned, so nothing to tell of.
+        assert!(!posted.expect("the weekly look"));
+    }
 }

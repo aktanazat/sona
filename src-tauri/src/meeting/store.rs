@@ -124,6 +124,7 @@ use super::template_types::{NotesTemplate, NotesTemplateChoice};
 use super::types::*;
 use super::words::{commits, normalized_words, says_words};
 use crate::analytics::{local_days_start_utc_ms, DashboardTrendRequest, LocalCalendarRange};
+use crate::managers::history::assert_history_free;
 use crate::secrets::MeetingStorageKey;
 use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
@@ -7722,11 +7723,15 @@ impl MeetingStore {
         Ok(receipt)
     }
 
+    #[track_caller]
     pub(crate) fn connection(&self) -> Result<MutexGuard<'_, Connection>, StoreError> {
+        assert_history_free();
         self.connection.lock().map_err(|_| StoreError::Unavailable)
     }
 
+    #[track_caller]
     fn reader(&self) -> Result<MutexGuard<'_, Connection>, StoreError> {
+        assert_history_free();
         self.reader.lock().map_err(|_| StoreError::Unavailable)
     }
 
@@ -14372,15 +14377,18 @@ mod tests {
     fn hold_the_next_corpus_read(store: &MeetingStore) -> (mpsc::Receiver<()>, Arc<Barrier>) {
         let (reading, started) = mpsc::channel();
         let release = Arc::new(Barrier::new(2));
+        // One hold for both: trends reads on one and saves its counts on the other.
+        let held = Arc::new(std::sync::atomic::AtomicBool::new(false));
         for connection in [&store.connection, &store.reader] {
             let reading = reading.clone();
             let release = Arc::clone(&release);
-            let mut held = false;
+            let held = Arc::clone(&held);
             connection.lock().unwrap().progress_handler(
                 1,
                 Some(move || {
-                    if !held && thread::current().name() == Some(CORPUS_READ) {
-                        held = true;
+                    if thread::current().name() == Some(CORPUS_READ)
+                        && !held.swap(true, Ordering::Relaxed)
+                    {
                         let _ = reading.send(());
                         release.wait();
                     }

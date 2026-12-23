@@ -7,7 +7,7 @@
 //! corrections that persist across every refresh.
 
 use super::now_ms;
-use crate::managers::history::HistoryManager;
+use crate::managers::history::{HistoryManager, HistoryStorage};
 use crate::meeting::session::MeetingSessionManager;
 use crate::meeting::store::MeetingStore;
 use anyhow::Result;
@@ -130,36 +130,76 @@ pub(crate) fn delete_note(conn: &Connection, id: &str) -> Result<bool, String> {
     Ok(n > 0)
 }
 
-fn kept_local_meeting_ids(store: &MeetingStore) -> HashSet<String> {
-    crate::query::KeptLocal::read(store)
-        .map(|k| k.sessions().iter().map(|id| id.uuid().to_string()).collect())
-        .unwrap_or_default()
+/// What the brief takes from the meetings. It is read before history: a task
+/// read holds the meeting store while it waits for history, so a brief that
+/// held history while it waited for the store would stop both for good.
+#[derive(Default)]
+pub(crate) struct BriefMeetings {
+    /// The meetings kept on this Mac; none when that could not be read, and
+    /// then the brief tells of no meeting and no task drawn from one.
+    kept_local: Option<HashSet<String>>,
+    people: std::collections::HashMap<String, String>,
+    /// Title and headline of the last week's meetings, kept-local ones left out.
+    recent: Vec<(String, String)>,
 }
 
-fn person_names(store: Option<&MeetingStore>) -> std::collections::HashMap<String, String> {
-    let mut out = std::collections::HashMap::new();
-    let Some(store) = store else {
-        return out;
-    };
-    let Ok(conn) = store.connection() else {
-        return out;
-    };
-    if let Ok(mut stmt) = conn.prepare("SELECT id, display_name FROM persons") {
-        if let Ok(rows) = stmt.query_map([], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-        }) {
-            for (id, name) in rows.flatten() {
-                out.insert(id, name);
+impl BriefMeetings {
+    fn read(store: &MeetingStore, now: i64) -> Self {
+        let Ok(kept) = crate::query::KeptLocal::read(store) else {
+            return Self::default();
+        };
+        let kept: HashSet<String> = kept
+            .sessions()
+            .iter()
+            .map(|id| id.uuid().to_string())
+            .collect();
+        let mut out = Self::default();
+        let Ok(conn) = store.connection() else {
+            return out;
+        };
+        if let Ok(mut stmt) = conn.prepare("SELECT id, display_name FROM persons") {
+            if let Ok(rows) =
+                stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            {
+                out.people.extend(rows.flatten());
             }
         }
+        let since = now - 7 * 24 * 60 * 60 * 1000;
+        if let Ok(mut stmt) = conn.prepare(
+            "SELECT m.id, COALESCE(NULLIF(trim(m.title), ''), 'Untitled meeting'),
+                    COALESCE((SELECT a.content_json FROM meeting_artifact_revisions a
+                              WHERE a.session_id = m.id AND a.state = 'current'
+                              ORDER BY a.generated_at_utc_ms DESC LIMIT 1), '')
+             FROM meeting_sessions m
+             WHERE m.phase = 'review_ready'
+               AND COALESCE(m.started_at_utc_ms, m.created_at_utc_ms) >= ?1
+             ORDER BY COALESCE(m.started_at_utc_ms, m.created_at_utc_ms) DESC
+             LIMIT 12",
+        ) {
+            if let Ok(rows) = stmt.query_map([since], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            }) {
+                out.recent.extend(
+                    rows.flatten()
+                        .filter(|(id, _, _)| !kept.contains(id))
+                        .take(8)
+                        .map(|(_, title, content)| (title, artifact_headline(&content))),
+                );
+            }
+        }
+        out.kept_local = Some(kept);
+        out
     }
-    out
 }
 
 fn artifact_headline(content_json: &str) -> String {
-    let Ok(artifacts) = serde_json::from_str::<crate::meeting::types::GeneratedMeetingArtifacts>(
-        content_json,
-    ) else {
+    let Ok(artifacts) =
+        serde_json::from_str::<crate::meeting::types::GeneratedMeetingArtifacts>(content_json)
+    else {
         return String::new();
     };
     let summary_line = artifacts
@@ -181,13 +221,16 @@ fn artifact_headline(content_json: &str) -> String {
 
 pub(crate) fn build_in(
     hconn: &Connection,
-    store: Option<&MeetingStore>,
+    meetings: &BriefMeetings,
     now: i64,
     write_disk: bool,
 ) -> Result<AgentBrief, String> {
     let today = Local::now().format("%Y-%m-%d").to_string();
-    let kept_local = store.map(kept_local_meeting_ids).unwrap_or_default();
-    let people = person_names(store);
+    let BriefMeetings {
+        kept_local,
+        people,
+        recent: recent_meetings,
+    } = meetings;
 
     let theme: Option<String> = hconn
         .query_row(
@@ -205,6 +248,25 @@ pub(crate) fn build_in(
         .map(|g| g.text)
         .filter(|s| !s.trim().is_empty());
 
+    // Tasks linked to kept-local meetings must never leak into the brief.
+    let mut kept_task_ids: HashSet<String> = HashSet::new();
+    if kept_local.as_ref().is_none_or(|kept| !kept.is_empty()) {
+        if let Ok(mut stmt) = hconn.prepare(
+            "SELECT target_id, source_id FROM planning_evidence_links
+             WHERE target_kind = 'task' AND source_kind = 'meeting'",
+        ) {
+            if let Ok(rows) =
+                stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            {
+                for (tid, mid) in rows.flatten() {
+                    if kept_local.as_ref().is_none_or(|kept| kept.contains(&mid)) {
+                        kept_task_ids.insert(tid);
+                    }
+                }
+            }
+        }
+    }
+
     // Today's Focus tasks (stored as JSON array of task IDs in planning_days.focus_json).
     let mut focus_tasks: Vec<(i64, String, String)> = Vec::new();
     if let Ok(focus_json) = hconn.query_row(
@@ -214,6 +276,9 @@ pub(crate) fn build_in(
     ) {
         if let Ok(ids) = serde_json::from_str::<Vec<String>>(&focus_json) {
             for tid in ids {
+                if kept_task_ids.contains(&tid) {
+                    continue;
+                }
                 if let Ok(row) = hconn.query_row(
                     "SELECT number, title, status FROM planning_tasks
                      WHERE id = ?1 AND archived_at_ms IS NULL",
@@ -252,25 +317,6 @@ pub(crate) fn build_in(
             ))
         }) {
             projects.extend(rows.flatten());
-        }
-    }
-
-    // Tasks linked to kept-local meetings must never leak into the brief.
-    let mut kept_task_ids: HashSet<String> = HashSet::new();
-    if !kept_local.is_empty() {
-        if let Ok(mut stmt) = hconn.prepare(
-            "SELECT target_id, source_id FROM planning_evidence_links
-             WHERE target_kind = 'task' AND source_kind = 'meeting'",
-        ) {
-            if let Ok(rows) = stmt.query_map([], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-            }) {
-                for (tid, mid) in rows.flatten() {
-                    if kept_local.contains(&mid) {
-                        kept_task_ids.insert(tid);
-                    }
-                }
-            }
         }
     }
 
@@ -333,12 +379,11 @@ pub(crate) fn build_in(
     if let Ok(mut stmt) = hconn.prepare(
         "SELECT s.agent,
                 CASE WHEN s.stop_requested_at_ms IS NOT NULL THEN 'stopping' ELSE 'active' END,
-                t.number, t.title
+                t.number, t.title, t.id
          FROM planning_agent_sessions s
          JOIN planning_tasks t ON t.id = s.task_id
          WHERE s.ended_at_ms IS NULL
-         ORDER BY COALESCE(s.heartbeat_at_ms, s.created_at_ms) DESC
-         LIMIT 8",
+         ORDER BY COALESCE(s.heartbeat_at_ms, s.created_at_ms) DESC",
     ) {
         if let Ok(rows) = stmt.query_map([], |r| {
             Ok((
@@ -346,46 +391,15 @@ pub(crate) fn build_in(
                 r.get::<_, String>(1)?,
                 r.get::<_, i64>(2)?,
                 r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
             ))
         }) {
-            active_agents.extend(rows.flatten());
-        }
-    }
-
-    // Recent meetings (last 7 days, excluding kept-local).
-    let mut recent_meetings: Vec<(String, String)> = Vec::new();
-    if let Some(store) = store {
-        if let Ok(mconn) = store.connection() {
-            let since = now - 7 * 24 * 60 * 60 * 1000;
-            if let Ok(mut stmt) = mconn.prepare(
-                "SELECT m.id, COALESCE(NULLIF(trim(m.title), ''), 'Untitled meeting'),
-                        COALESCE((SELECT a.content_json FROM meeting_artifact_revisions a
-                                  WHERE a.session_id = m.id AND a.state = 'current'
-                                  ORDER BY a.generated_at_utc_ms DESC LIMIT 1), '')
-                 FROM meeting_sessions m
-                 WHERE m.phase = 'review_ready'
-                   AND COALESCE(m.started_at_utc_ms, m.created_at_utc_ms) >= ?1
-                 ORDER BY COALESCE(m.started_at_utc_ms, m.created_at_utc_ms) DESC
-                 LIMIT 12",
-            ) {
-                if let Ok(rows) = stmt.query_map([since], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                    ))
-                }) {
-                    for (mid, title, content_json) in rows.flatten() {
-                        if kept_local.contains(&mid) {
-                            continue;
-                        }
-                        recent_meetings.push((title, artifact_headline(&content_json)));
-                        if recent_meetings.len() >= 8 {
-                            break;
-                        }
-                    }
-                }
-            }
+            active_agents.extend(
+                rows.flatten()
+                    .filter(|(_, _, _, _, task)| !kept_task_ids.contains(task))
+                    .take(8)
+                    .map(|(agent, state, number, title, _)| (agent, state, number, title)),
+            );
         }
     }
 
@@ -575,6 +589,22 @@ pub(crate) fn build_in(
     })
 }
 
+fn build(
+    history: &HistoryStorage,
+    store: Option<&MeetingStore>,
+    now: i64,
+    write_disk: bool,
+) -> Result<AgentBrief, String> {
+    let meetings = store.map_or_else(BriefMeetings::default, |store| {
+        BriefMeetings::read(store, now)
+    });
+    history
+        .with_connection(|hconn| {
+            build_in(hconn, &meetings, now, write_disk).map_err(anyhow::Error::msg)
+        })
+        .map_err(|e| e.to_string())
+}
+
 #[tauri::command]
 #[specta::specta]
 pub async fn work_agent_brief(
@@ -586,11 +616,7 @@ pub async fn work_agent_brief(
     let write = write_disk.unwrap_or(true);
     let now = now_ms();
     tauri::async_runtime::spawn_blocking(move || {
-        history
-            .with_connection(|hconn| {
-                build_in(hconn, store.as_deref(), now, write).map_err(anyhow::Error::msg)
-            })
-            .map_err(|e| e.to_string())
+        build(history.storage(), store.as_deref(), now, write)
     })
     .await
     .map_err(|_| "Agent brief build interrupted.".to_string())?
@@ -656,11 +682,92 @@ mod tests {
         let saved =
             save_note(&conn, None, "correction", "Ali is at MagLab, not MIT.", 100).unwrap();
         assert_eq!(saved.kind, "correction");
-        let brief = build_in(&conn, None, 200, false).unwrap();
+        let brief = build_in(&conn, &BriefMeetings::default(), 200, false).unwrap();
         assert_eq!(brief.stats.active_projects, 1);
         assert!(brief.markdown.contains("Sona"));
         assert!(brief.markdown.contains("Ali is at MagLab, not MIT."));
         assert!(brief.spoken_script.contains("Good morning"));
         assert!(delete_note(&conn, &saved.id).unwrap());
+    }
+
+    /// The brief is rebuilt after every meeting. It read the meetings while it
+    /// held history, the order that stopped Sona until it was reopened.
+    #[test]
+    fn a_brief_reads_the_meetings_before_it_takes_history() {
+        let (directory, meetings) = crate::meeting::store::workflow_core_tests::store();
+        let path = directory.path().join("history.db");
+        // PANIC: a fixture that cannot open its database is a broken test.
+        let conn = Connection::open(&path).expect("a history database");
+        crate::planning::schema::apply_all(&conn).expect("the planner schema");
+        drop(conn);
+
+        let brief = build(
+            &HistoryStorage::at_startup(path),
+            Some(&meetings),
+            1_700_000_000_000,
+            false,
+        );
+
+        assert_eq!(brief.expect("a brief").stats.recent_meetings, 0);
+    }
+
+    /// The brief goes to agents. A task drawn from a meeting kept on this Mac
+    /// was left out of the due list, and its title still told under Focus and
+    /// beside the agent working on it.
+    #[test]
+    fn a_brief_tells_no_task_drawn_from_a_meeting_kept_on_this_mac() {
+        let conn = Connection::open_in_memory().unwrap();
+        crate::planning::schema::apply_all(&conn).unwrap();
+        let day = Local::now().format("%Y-%m-%d").to_string();
+        conn.execute_batch(&format!(
+            "PRAGMA foreign_keys = OFF;
+             INSERT INTO planning_days (day, focus_json, planned_at_ms) VALUES ('{day}', '[\"kept\",\"open\",\"typed\"]', 1);"
+        ))
+        .unwrap();
+        for (id, title) in [
+            ("kept", "Severance"),
+            ("open", "Berths"),
+            ("typed", "Crane"),
+        ] {
+            conn.execute(
+                "INSERT INTO planning_tasks
+                    (id, number, title, owner_is_self, status, priority, sort_order, revision,
+                     status_changed_at_ms, created_at_ms, updated_at_ms)
+                 VALUES (?1, (SELECT COUNT(*) + 1 FROM planning_tasks), ?2, 1, 'in_progress', 0, 1, 1, 1, 1, 1)",
+                [id, title],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO planning_agent_sessions (id, task_id, agent, created_at_ms)
+                 VALUES (?1, ?1, 'omp', 1)",
+                [id],
+            )
+            .unwrap();
+        }
+        for (task, meeting) in [("kept", "m-kept"), ("open", "m-open")] {
+            conn.execute(
+                "INSERT INTO planning_evidence_links
+                    (id, target_kind, target_id, source_kind, source_id, revision, created_at_ms)
+                 VALUES (?1, 'task', ?1, 'meeting', ?2, 1, 1)",
+                [task, meeting],
+            )
+            .unwrap();
+        }
+        let told = |kept_local: Option<HashSet<String>>| {
+            let meetings = BriefMeetings {
+                kept_local,
+                ..BriefMeetings::default()
+            };
+            let brief = build_in(&conn, &meetings, 200, false).unwrap();
+            ["Severance", "Berths", "Crane"].map(|title| brief.markdown.contains(title))
+        };
+
+        assert_eq!(told(Some(HashSet::new())), [true, true, true]);
+        assert_eq!(
+            told(Some(HashSet::from(["m-kept".to_string()]))),
+            [false, true, true]
+        );
+        // Which meetings are kept could not be read, so no meeting's task is told.
+        assert_eq!(told(None), [false, false, true]);
     }
 }
