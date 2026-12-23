@@ -692,17 +692,21 @@ fn the_inbox_and_housekeeping_rebuilds_keep_every_notice_of_every_kind() {
         .expect("the triggers")
         .collect::<rusqlite::Result<Vec<_>>>()
         .expect("the triggers");
-    assert_eq!(
-        triggers,
-        [
-            "planning_notifications_initiative_delete",
-            "planning_notifications_note_delete",
-            "planning_notifications_project_delete",
-            "planning_notifications_run_delete",
-            "planning_notifications_view_delete",
-            "planning_task_lifecycle_delete",
-        ]
-    );
+    // Dropping the old table drops its triggers, so each rebuild has to make
+    // them again. Later migrations add their own beside these.
+    for trigger in [
+        "planning_notifications_initiative_delete",
+        "planning_notifications_note_delete",
+        "planning_notifications_project_delete",
+        "planning_notifications_run_delete",
+        "planning_notifications_view_delete",
+        "planning_task_lifecycle_delete",
+    ] {
+        assert!(
+            triggers.iter().any(|name| name == trigger),
+            "{trigger} is missing after the rebuilds: {triggers:?}"
+        );
+    }
     conn.execute_batch(
         "INSERT INTO planning_notifications (id, task_id, kind, actor, event_key, to_value,
             created_at_ms) VALUES
