@@ -556,7 +556,7 @@ pub(crate) fn draft(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::meeting::detection::machine::CalendarEventSummary;
     use crate::meeting::series_types::MeetingSeriesRemoteOptOutSetRequest;
@@ -567,7 +567,11 @@ mod tests {
     use crate::planning::work::types::WorkActor;
     use crate::query::external::tracker::MeetingFence;
 
-    fn keep_series_here(meetings: &MeetingStore, meeting: MeetingSessionId, started_ms: i64) {
+    pub(crate) fn keep_series_here(
+        meetings: &MeetingStore,
+        meeting: MeetingSessionId,
+        started_ms: i64,
+    ) {
         let event = CalendarEventSummary {
             event_key: "board-prep#1".to_owned(),
             series_key: "board-prep".to_owned(),

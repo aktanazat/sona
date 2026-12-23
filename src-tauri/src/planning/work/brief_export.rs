@@ -10,12 +10,13 @@ use super::now_ms;
 use crate::managers::history::{HistoryManager, HistoryStorage};
 use crate::meeting::session::MeetingSessionManager;
 use crate::meeting::store::MeetingStore;
+use crate::query::KeptLocal;
 use anyhow::Result;
 use chrono::Local;
 use rusqlite::{params, Connection};
 use serde::Serialize;
 use specta::Type;
-use std::collections::{BTreeMap, HashSet};
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tauri::{AppHandle, Manager};
@@ -137,7 +138,7 @@ pub(crate) fn delete_note(conn: &Connection, id: &str) -> Result<bool, String> {
 pub(crate) struct BriefMeetings {
     /// The meetings kept on this Mac; none when that could not be read, and
     /// then the brief tells of no meeting and no task drawn from one.
-    kept_local: Option<HashSet<String>>,
+    kept_local: Option<KeptLocal>,
     people: std::collections::HashMap<String, String>,
     /// Title and headline of the last week's meetings, kept-local ones left out.
     recent: Vec<(String, String)>,
@@ -145,14 +146,9 @@ pub(crate) struct BriefMeetings {
 
 impl BriefMeetings {
     fn read(store: &MeetingStore, now: i64) -> Self {
-        let Ok(kept) = crate::query::KeptLocal::read(store) else {
+        let Ok(kept) = KeptLocal::read(store) else {
             return Self::default();
         };
-        let kept: HashSet<String> = kept
-            .sessions()
-            .iter()
-            .map(|id| id.uuid().to_string())
-            .collect();
         let mut out = Self::default();
         let Ok(conn) = store.connection() else {
             return out;
@@ -185,7 +181,7 @@ impl BriefMeetings {
             }) {
                 out.recent.extend(
                     rows.flatten()
-                        .filter(|(id, _, _)| !kept.contains(id))
+                        .filter(|(id, _, _)| !kept.hides_meeting(id))
                         .take(8)
                         .map(|(_, title, content)| (title, artifact_headline(&content))),
                 );
@@ -248,24 +244,9 @@ pub(crate) fn build_in(
         .map(|g| g.text)
         .filter(|s| !s.trim().is_empty());
 
-    // Tasks linked to kept-local meetings must never leak into the brief.
-    let mut kept_task_ids: HashSet<String> = HashSet::new();
-    if kept_local.as_ref().is_none_or(|kept| !kept.is_empty()) {
-        if let Ok(mut stmt) = hconn.prepare(
-            "SELECT target_id, source_id FROM planning_evidence_links
-             WHERE target_kind = 'task' AND source_kind = 'meeting'",
-        ) {
-            if let Ok(rows) =
-                stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-            {
-                for (tid, mid) in rows.flatten() {
-                    if kept_local.as_ref().is_none_or(|kept| kept.contains(&mid)) {
-                        kept_task_ids.insert(tid);
-                    }
-                }
-            }
-        }
-    }
+    // Tasks drawn from kept-local meetings must never leak into the brief.
+    let kept_task_ids =
+        super::digest::hidden(hconn, kept_local.as_ref()).map_err(|error| error.to_string())?;
 
     // Today's Focus tasks (stored as JSON array of task IDs in planning_days.focus_json).
     let mut focus_tasks: Vec<(i64, String, String)> = Vec::new();
@@ -659,6 +640,9 @@ pub async fn work_agent_brief_note_delete(app: AppHandle, id: String) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::meeting::loop_types::{MeetingLoopId, MeetingLoopKind};
+    use crate::meeting::store::workflow_core_tests;
+    use crate::planning::updates::tests::keep_series_here;
 
     #[test]
     fn brief_notes_roundtrip_and_markdown_render() {
@@ -666,7 +650,7 @@ mod tests {
         conn.execute_batch(
             "CREATE TABLE planning_day_themes (day TEXT PRIMARY KEY, theme TEXT NOT NULL, updated_at_ms INTEGER NOT NULL);
              CREATE TABLE planning_days (day TEXT PRIMARY KEY, focus_json TEXT NOT NULL, planned_at_ms INTEGER NOT NULL);
-             CREATE TABLE planning_tasks (id TEXT PRIMARY KEY, number INTEGER NOT NULL, title TEXT NOT NULL, status TEXT NOT NULL, priority INTEGER NOT NULL DEFAULT 0, owner_is_self INTEGER NOT NULL DEFAULT 1, owner_person_id TEXT, due_at_ms INTEGER, project_id TEXT, archived_at_ms INTEGER);
+             CREATE TABLE planning_tasks (id TEXT PRIMARY KEY, number INTEGER NOT NULL, title TEXT NOT NULL, status TEXT NOT NULL, priority INTEGER NOT NULL DEFAULT 0, owner_is_self INTEGER NOT NULL DEFAULT 1, owner_person_id TEXT, due_at_ms INTEGER, project_id TEXT, archived_at_ms INTEGER, source_loop_id TEXT);
              CREATE TABLE planning_projects (id TEXT PRIMARY KEY, title TEXT NOT NULL, status TEXT NOT NULL, updated_at_ms INTEGER NOT NULL, archived_at_ms INTEGER);
              CREATE TABLE planning_agent_sessions (id TEXT PRIMARY KEY, task_id TEXT NOT NULL, agent TEXT NOT NULL, created_at_ms INTEGER NOT NULL, heartbeat_at_ms INTEGER, stop_requested_at_ms INTEGER, ended_at_ms INTEGER);
              CREATE TABLE planning_evidence_links (id TEXT PRIMARY KEY, target_kind TEXT NOT NULL, target_id TEXT NOT NULL, source_kind TEXT NOT NULL, source_id TEXT NOT NULL);
@@ -694,7 +678,7 @@ mod tests {
     /// held history, the order that stopped Sona until it was reopened.
     #[test]
     fn a_brief_reads_the_meetings_before_it_takes_history() {
-        let (directory, meetings) = crate::meeting::store::workflow_core_tests::store();
+        let (directory, meetings) = workflow_core_tests::store();
         let path = directory.path().join("history.db");
         // PANIC: a fixture that cannot open its database is a broken test.
         let conn = Connection::open(&path).expect("a history database");
@@ -713,28 +697,36 @@ mod tests {
 
     /// The brief goes to agents. A task drawn from a meeting kept on this Mac
     /// was left out of the due list, and its title still told under Focus and
-    /// beside the agent working on it.
+    /// beside the agent working on it; one kept in step with a promise made
+    /// there was told everywhere.
     #[test]
     fn a_brief_tells_no_task_drawn_from_a_meeting_kept_on_this_mac() {
+        let (_directory, meetings) = workflow_core_tests::store();
+        let private = workflow_core_tests::meeting(&meetings, "Board prep", 1_700_000_100_000);
+        let shared = workflow_core_tests::meeting(&meetings, "Pricing sync", 1_700_000_000_000);
+        keep_series_here(&meetings, private, 1_700_000_100_000);
+        let promise = MeetingLoopId::derive(private, MeetingLoopKind::Commitment, "send the offer");
         let conn = Connection::open_in_memory().unwrap();
         crate::planning::schema::apply_all(&conn).unwrap();
-        let day = Local::now().format("%Y-%m-%d").to_string();
-        conn.execute_batch(&format!(
-            "PRAGMA foreign_keys = OFF;
-             INSERT INTO planning_days (day, focus_json, planned_at_ms) VALUES ('{day}', '[\"kept\",\"open\",\"typed\"]', 1);"
-        ))
+        conn.execute(
+            "INSERT INTO planning_days (day, focus_json, planned_at_ms)
+             VALUES (?1, '[\"kept\",\"promised\",\"open\",\"typed\"]', 1)",
+            [Local::now().format("%Y-%m-%d").to_string()],
+        )
         .unwrap();
-        for (id, title) in [
-            ("kept", "Severance"),
-            ("open", "Berths"),
-            ("typed", "Crane"),
+        for (id, title, source_loop) in [
+            ("kept", "Severance", None),
+            ("promised", "Offer", Some(promise.as_str())),
+            ("open", "Berths", None),
+            ("typed", "Crane", None),
         ] {
             conn.execute(
                 "INSERT INTO planning_tasks
                     (id, number, title, owner_is_self, status, priority, sort_order, revision,
-                     status_changed_at_ms, created_at_ms, updated_at_ms)
-                 VALUES (?1, (SELECT COUNT(*) + 1 FROM planning_tasks), ?2, 1, 'in_progress', 0, 1, 1, 1, 1, 1)",
-                [id, title],
+                     status_changed_at_ms, created_at_ms, updated_at_ms, source_loop_id)
+                 VALUES (?1, (SELECT COUNT(*) + 1 FROM planning_tasks), ?2, 1, 'in_progress',
+                         0, 1, 1, 1, 1, 1, ?3)",
+                params![id, title, source_loop],
             )
             .unwrap();
             conn.execute(
@@ -744,30 +736,25 @@ mod tests {
             )
             .unwrap();
         }
-        for (task, meeting) in [("kept", "m-kept"), ("open", "m-open")] {
+        for (task, meeting) in [("kept", private), ("open", shared)] {
             conn.execute(
                 "INSERT INTO planning_evidence_links
                     (id, target_kind, target_id, source_kind, source_id, revision, created_at_ms)
                  VALUES (?1, 'task', ?1, 'meeting', ?2, 1, 1)",
-                [task, meeting],
+                [task, &meeting.uuid().to_string()],
             )
             .unwrap();
         }
-        let told = |kept_local: Option<HashSet<String>>| {
-            let meetings = BriefMeetings {
-                kept_local,
-                ..BriefMeetings::default()
-            };
-            let brief = build_in(&conn, &meetings, 200, false).unwrap();
-            ["Severance", "Berths", "Crane"].map(|title| brief.markdown.contains(title))
+        let told = |meetings: &BriefMeetings| {
+            let brief = build_in(&conn, meetings, 200, false).unwrap();
+            ["Severance", "Offer", "Berths", "Crane"].map(|title| brief.markdown.contains(title))
         };
 
-        assert_eq!(told(Some(HashSet::new())), [true, true, true]);
         assert_eq!(
-            told(Some(HashSet::from(["m-kept".to_string()]))),
-            [false, true, true]
+            told(&BriefMeetings::read(&meetings, 200)),
+            [false, false, true, true]
         );
         // Which meetings are kept could not be read, so no meeting's task is told.
-        assert_eq!(told(None), [false, false, true]);
+        assert_eq!(told(&BriefMeetings::default()), [false, false, false, true]);
     }
 }
