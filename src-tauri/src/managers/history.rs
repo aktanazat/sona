@@ -1002,6 +1002,9 @@ pub struct HistoryManager {
     interrupted: Mutex<Interrupted>,
     /// The rows this launch's recovery made from them.
     recovered_this_launch: Mutex<Vec<i64>>,
+    /// The rows the user deleted this launch. A retry still running on one
+    /// must not bring its words back.
+    deleted_by_user: Mutex<HashSet<i64>>,
 }
 
 impl HistoryManager {
@@ -1028,6 +1031,7 @@ impl HistoryManager {
             semantic_work,
             interrupted: Mutex::new(interrupted),
             recovered_this_launch: Mutex::new(Vec::new()),
+            deleted_by_user: Mutex::new(HashSet::new()),
         };
         Self::spawn_semantic_worker(storage, semantic, semantic_inbox);
 
@@ -1983,6 +1987,12 @@ impl HistoryManager {
         })
     }
 
+    fn deleted_by_user(&self) -> std::sync::MutexGuard<'_, HashSet<i64>> {
+        self.deleted_by_user
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     fn save_entry_with_receipt_internal(
         &self,
         file_name: String,
@@ -2020,8 +2030,12 @@ impl HistoryManager {
         // The insert owns the connection only until it commits. `cleanup_old_entries`
         // below takes the same single connection, and the emit after it must not
         // run while a database lock is held.
-        let history_id = self.storage.with_connection(|conn| {
-            Self::save_entry_with_receipt_with_connection(
+        let (history_id, parent_id) = self.storage.with_connection(|conn| {
+            let parent_id = match derived_from_history_id {
+                Some(id) => Self::original_of_derived(conn, &self.deleted_by_user(), id)?,
+                None => None,
+            };
+            let history_id = Self::save_entry_with_receipt_with_connection(
                 conn,
                 &file_name,
                 timestamp,
@@ -2031,7 +2045,8 @@ impl HistoryManager {
                 post_processed_text.as_deref(),
                 derived_from_history_id,
                 receipt.as_ref(),
-            )
+            )?;
+            Ok((history_id, parent_id))
         })?;
         let entry = HistoryEntry {
             id: history_id,
@@ -2042,7 +2057,7 @@ impl HistoryManager {
             transcription_text,
             post_processed_text,
             post_process_requested,
-            parent_id: derived_from_history_id,
+            parent_id,
             match_kind: None,
             imported_from: None,
         };
@@ -2079,6 +2094,26 @@ impl HistoryManager {
         Ok(Some(entry))
     }
 
+    /// The row a new version of `id` hangs from: none when a sweep took it
+    /// while the version was made, whose words are still the user's to keep.
+    /// One the user deleted refuses the version.
+    fn original_of_derived(
+        conn: &Connection,
+        deleted_by_user: &HashSet<i64>,
+        id: i64,
+    ) -> Result<Option<i64>> {
+        anyhow::ensure!(
+            !deleted_by_user.contains(&id),
+            "The original entry is no longer in the Library."
+        );
+        let exists = conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM transcription_history WHERE id = ?1)",
+            [id],
+            |row| row.get::<_, bool>(0),
+        )?;
+        Ok(exists.then_some(id))
+    }
+
     fn save_entry_with_receipt_with_connection(
         conn: &mut Connection,
         file_name: &str,
@@ -2091,16 +2126,13 @@ impl HistoryManager {
         receipt: Option<&NewRunReceipt>,
     ) -> Result<i64> {
         let transaction = conn.transaction()?;
-        let derived_from_run_id = if let Some(history_id) = derived_from_history_id {
-            let exists = transaction.query_row(
-                "SELECT EXISTS (SELECT 1 FROM transcription_history WHERE id = ?1)",
-                [history_id],
-                |row| row.get::<_, bool>(0),
-            )?;
-            anyhow::ensure!(exists, "The original entry is no longer in the Library.");
-            Self::latest_run_id(&transaction, history_id)?
-        } else {
-            None
+        let parent_id = match derived_from_history_id {
+            Some(id) => Self::original_of_derived(&transaction, &HashSet::new(), id)?,
+            None => None,
+        };
+        let derived_from_run_id = match parent_id {
+            Some(id) => Self::latest_run_id(&transaction, id)?,
+            None => None,
         };
         let (duration_ms, word_count, source_kind, has_audio, application_identifier) =
             match receipt {
@@ -2146,7 +2178,7 @@ impl HistoryManager {
                 word_count,
                 source_kind,
                 has_audio,
-                derived_from_history_id,
+                parent_id,
                 application_identifier,
             ],
         )?;
@@ -3557,6 +3589,7 @@ impl HistoryManager {
                 "DELETE FROM transcription_history WHERE id = ?1",
                 params![id],
             )?;
+            self.deleted_by_user().insert(id);
             Ok(())
         })?;
 
@@ -6977,6 +7010,46 @@ mod tests {
         assert!(
             !row_has_audio(&conn, of_parent),
             "a retry must not offer a recording the sweep already deleted"
+        );
+        let parent_of = |id: i64| {
+            conn.query_row(
+                "SELECT parent_id FROM transcription_history WHERE id = ?1",
+                [id],
+                |row| row.get::<_, Option<i64>>(0),
+            )
+            .expect("the saved version")
+        };
+        assert_eq!(
+            [parent_of(of_newer), parent_of(of_parent)],
+            [Some(newer), None],
+            "a version names an original only while there is one"
+        );
+    }
+
+    #[test]
+    fn a_version_of_a_row_the_user_deleted_is_refused_and_of_a_swept_one_is_not() {
+        let conn = setup_conn();
+        let recordings = tempfile::tempdir().expect("recordings directory");
+        let entry = |at: i64, name: &str| {
+            seed_wav_retention_entry(&conn, recordings.path(), at, name, "words", false, None)
+        };
+        let (kept, swept, deleted) = (
+            entry(300, "kept.wav"),
+            entry(200, "swept.wav"),
+            entry(100, "deleted.wav"),
+        );
+        conn.execute(
+            "DELETE FROM transcription_history WHERE id IN (?1, ?2)",
+            [swept, deleted],
+        )
+        .expect("both rows gone");
+        let by_user = HashSet::from([deleted]);
+        let original =
+            |id: i64| HistoryManager::original_of_derived(&conn, &by_user, id).map_err(drop);
+
+        assert_eq!(
+            [original(kept), original(swept), original(deleted)],
+            [Ok(Some(kept)), Ok(None), Err(())]
         );
     }
 

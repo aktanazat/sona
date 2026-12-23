@@ -549,6 +549,8 @@ Invariants:
 | — | startup | — | cleanup, once | lib.rs ~2392-2396 |
 | settings load | schema below 20 and limit is 5 | — | limit becomes 100 | settings.rs 2834-2842 |
 | parent | deleted | — | a trigger nulls the children's `parent_id` (no foreign key) | 199-202 |
+| swept parent | a retry of it ends | — | the version is saved with no parent and no audio (A10) | `original_of_derived` |
+| parent the user deleted | a retry of it ends | — | refused: "The original entry is no longer in the Library." | `original_of_derived` |
 | kept parent | a retry child with words is saved | — | no longer kept, so it falls under the count sweep | 404-409 |
 
 #### M7. Swift capture and pill mirror
