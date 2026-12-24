@@ -231,9 +231,15 @@ final class AboutStore {
 
     /// The shell's own windows follow the choice immediately; `Theme`'s colours
     /// are resolved against the running appearance, so this is what makes the
-    /// row do something the moment it is used.
+    /// row do something the moment it is used. A `LaunchLook` given at
+    /// launch wins over the choice for as long as this process runs.
     private func applyAppearance(_ theme: AppearanceTheme) {
-        switch theme {
+        let shown: AppearanceTheme = switch LaunchLook.current {
+        case .light: .light
+        case .dark: .dark
+        case nil: theme
+        }
+        switch shown {
         case .system: NSApplication.shared.appearance = nil
         case .light: NSApplication.shared.appearance = NSAppearance(named: .aqua)
         case .dark: NSApplication.shared.appearance = NSAppearance(named: .darkAqua)

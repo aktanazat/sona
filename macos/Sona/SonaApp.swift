@@ -30,6 +30,11 @@ struct SonaApp: App {
         // it, and at launch only when it was open at the last quit.
         .defaultLaunchBehavior(.suppressed)
         .restorationBehavior(.disabled)
+        // A link or file opened from outside goes to the app delegate, which
+        // opens the window when the link asks for it. Left to SwiftUI, every
+        // one would open this window too, a link to Settings or to no page
+        // included.
+        .handlesExternalEvents(matching: [])
         .commands {
             CommandGroup(replacing: .newItem) { OpenInWindowMenuItem(model: model) }
             SendSelectionCommand(model: model)
@@ -70,6 +75,7 @@ struct SonaApp: App {
         .windowToolbarStyle(.unified(showsTitle: false))
         .defaultSize(width: 900, height: 760)
         .restorationBehavior(.disabled)
+        .handlesExternalEvents(matching: [])
         .commandsRemoved()
 
         Settings {

@@ -329,6 +329,9 @@ pub(crate) fn dispatch_deep_link(app: &AppHandle, raw: &str) -> bool {
         deeplink::DeepLinkAction::Search(query) => {
             show_query_link(app, query::QueryLinkTarget::Search { query });
         }
+        // The Mac app's own pages: it opened the page before the link got
+        // here, or the page does not exist and nothing opens.
+        deeplink::DeepLinkAction::Page => {}
     }
     true
 }

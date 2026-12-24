@@ -57,6 +57,14 @@ pub enum DeepLinkAction {
     /// An empty or absent `q` opens it empty, which is what pressing ⌘K does;
     /// a blank `q=` is a link built wrong and is refused instead.
     Search(String),
+    /// `sona://go/<page>` and `sona://settings/<page>` — one page of the Mac
+    /// app's window or of its Settings.
+    ///
+    /// The Mac app opens these itself, before a link reaches the engine, and
+    /// only it knows its pages: `Contents/Resources/screens.json` lists them.
+    /// The engine handed one does nothing, raising no window either, so a
+    /// link to a page the app does not have does nothing on both sides.
+    Page,
 }
 
 /// The one scheme this app answers to.
@@ -207,6 +215,11 @@ pub fn parse_deep_link(raw: &str) -> Option<DeepLinkAction> {
             .ok()
             .filter(|id| *id > 0)
             .map(DeepLinkAction::OpenDictation);
+    }
+    if (route.eq_ignore_ascii_case("go") || route.eq_ignore_ascii_case("settings"))
+        && segments.len() == 1
+    {
+        return Some(DeepLinkAction::Page);
     }
     if route.eq_ignore_ascii_case("search") && segments.is_empty() {
         return match url.query_pairs().find(|(key, _)| key == "q") {
@@ -381,6 +394,43 @@ mod tests {
             parse_deep_link(&crate::query::organization_link("Acme")),
             Some(DeepLinkAction::OpenOrganization("acme".to_string()))
         );
+    }
+
+    /// The Mac app ships the list of its page links. Each must be one this
+    /// table leaves to the app, or the engine would raise the window for it.
+    #[test]
+    fn every_shipped_page_link_is_left_to_the_app() {
+        let screens: serde_json::Value =
+            serde_json::from_str(include_str!("../../macos/Sona/screens.json"))
+                .expect("screens.json is JSON");
+        let screens = screens["screens"].as_array().expect("a screens list");
+        assert!(!screens.is_empty());
+        for screen in screens {
+            let link = screen["link"].as_str().expect("each screen has a link");
+            assert_eq!(parse_deep_link(link), Some(DeepLinkAction::Page), "{link}");
+        }
+    }
+
+    /// The page is the app's to know; the shape is this table's. A page link
+    /// with no page, or with more than one, is malformed like any other.
+    #[test]
+    fn a_page_link_names_exactly_one_page() {
+        for raw in [
+            "sona://go/tasks",
+            "sona://go/tasks/",
+            "SONA://Settings/vocabulary",
+            "sona://go/no-such-page",
+        ] {
+            assert_eq!(parse_deep_link(raw), Some(DeepLinkAction::Page), "{raw}");
+        }
+        for raw in [
+            "sona://go",
+            "sona://go/",
+            "sona://settings",
+            "sona://go/tasks/extra",
+        ] {
+            assert_eq!(parse_deep_link(raw), None, "{raw}");
+        }
     }
 
     #[test]

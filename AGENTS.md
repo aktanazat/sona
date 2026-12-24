@@ -43,6 +43,7 @@ bun run check:theme       # macos/: theme, text and control contrast
 bun run check:meeting-notes  # macos/: meeting notes
 bun run check:meeting-live   # macos/: meeting status payloads; builds every app source, a few minutes
 bun run check:work-views     # macos/: saved task views
+bun run check:screens        # macos/: pages, their sona://go and sona://settings links, launch looks, screens.json
 (cd cloudflare/sona-companion && bun run test)  # cloudflare/sona-companion/ and share-site/viewer.js
 ```
 

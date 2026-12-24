@@ -1,0 +1,186 @@
+{
+  "screens": [
+    {
+      "name": "Home",
+      "link": "sona://go/home"
+    },
+    {
+      "name": "Library",
+      "link": "sona://go/library"
+    },
+    {
+      "name": "Meetings",
+      "link": "sona://go/meetings"
+    },
+    {
+      "name": "People",
+      "link": "sona://go/people"
+    },
+    {
+      "name": "Notes",
+      "link": "sona://go/notes"
+    },
+    {
+      "name": "Projects",
+      "link": "sona://go/projects"
+    },
+    {
+      "name": "Calendar",
+      "link": "sona://go/calendar"
+    },
+    {
+      "name": "Tasks",
+      "link": "sona://go/tasks"
+    },
+    {
+      "name": "Triage",
+      "link": "sona://go/triage"
+    },
+    {
+      "name": "Today",
+      "link": "sona://go/today"
+    },
+    {
+      "name": "Inbox",
+      "link": "sona://go/inbox"
+    },
+    {
+      "name": "Archive",
+      "link": "sona://go/archive"
+    },
+    {
+      "name": "Automations",
+      "link": "sona://go/automations"
+    },
+    {
+      "name": "Initiatives",
+      "link": "sona://go/initiatives"
+    },
+    {
+      "name": "Activity",
+      "link": "sona://go/activity"
+    },
+    {
+      "name": "Shared",
+      "link": "sona://go/shared"
+    },
+    {
+      "name": "Updates",
+      "link": "sona://go/updates"
+    },
+    {
+      "name": "Profile",
+      "in": "Settings",
+      "link": "sona://settings/profile"
+    },
+    {
+      "name": "Essentials",
+      "in": "Settings",
+      "link": "sona://settings/essentials"
+    },
+    {
+      "name": "Appearance",
+      "in": "Settings",
+      "link": "sona://settings/appearance"
+    },
+    {
+      "name": "Shortcuts",
+      "in": "Settings",
+      "link": "sona://settings/shortcuts"
+    },
+    {
+      "name": "Dictation",
+      "in": "Settings",
+      "link": "sona://settings/dictation"
+    },
+    {
+      "name": "Models",
+      "in": "Settings",
+      "link": "sona://settings/models"
+    },
+    {
+      "name": "Modes",
+      "in": "Settings",
+      "link": "sona://settings/modes"
+    },
+    {
+      "name": "Vocabulary",
+      "in": "Settings",
+      "link": "sona://settings/vocabulary"
+    },
+    {
+      "name": "Prompts",
+      "in": "Settings",
+      "link": "sona://settings/prompts"
+    },
+    {
+      "name": "Workflows",
+      "in": "Settings",
+      "link": "sona://settings/workflows"
+    },
+    {
+      "name": "Meetings",
+      "in": "Settings",
+      "link": "sona://settings/meetings"
+    },
+    {
+      "name": "Agents",
+      "in": "Settings",
+      "link": "sona://settings/agents"
+    },
+    {
+      "name": "Sync",
+      "in": "Settings",
+      "link": "sona://settings/sync"
+    },
+    {
+      "name": "Privacy",
+      "in": "Settings",
+      "link": "sona://settings/privacy"
+    },
+    {
+      "name": "Import audio",
+      "in": "Settings",
+      "link": "sona://settings/import-audio"
+    },
+    {
+      "name": "Import work",
+      "in": "Settings",
+      "link": "sona://settings/import-work"
+    },
+    {
+      "name": "Documents",
+      "in": "Settings",
+      "link": "sona://settings/documents"
+    },
+    {
+      "name": "About",
+      "in": "Settings",
+      "link": "sona://settings/about"
+    },
+    {
+      "name": "Debug",
+      "in": "Settings",
+      "link": "sona://settings/debug"
+    },
+    {
+      "name": "Connections",
+      "in": "Settings",
+      "link": "sona://settings/connections"
+    },
+    {
+      "name": "Tasks",
+      "in": "Settings",
+      "link": "sona://settings/tasks"
+    },
+    {
+      "name": "Quicklinks",
+      "in": "Settings",
+      "link": "sona://settings/quicklinks"
+    }
+  ],
+  "looks": {
+    "light": ["-SonaAppearance", "light"],
+    "dark": ["-SonaAppearance", "dark"]
+  }
+}

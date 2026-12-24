@@ -572,10 +572,29 @@ final class AppModel {
 
     /// The Settings window, in front, on one page.
     func showSettings(_ tab: SettingsPlace) {
+        openSettingsPage(tab)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    private func openSettingsPage(_ tab: SettingsPlace) {
         settingsPageFilter = ""
         settingsPlace = tab
         presentSettings()
-        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    /// A page link's page, its window opened if closed. Sona stays inactive:
+    /// a person clicking the link has macOS bring Sona forward already, and
+    /// an agent following one leaves the app in front where it is.
+    func show(_ page: PageLink) {
+        switch page {
+        case let .place(place):
+            presentMainWindow()
+            go(place)
+        case let .settings(tab):
+            openSettingsPage(tab)
+        case .unknown:
+            break
+        }
     }
 
     func openQuicklink(_ id: UUID) {
@@ -824,6 +843,10 @@ final class AppModel {
     /// link, with or without a comment, and a `sona://new` link open here,
     /// since a task's page and the new-task sheet live only in this app.
     func open(link: String) {
+        if let page = PageLink(link) {
+            show(page)
+            return
+        }
         if let task = TaskCopy.task(in: link) {
             openTask(task)
             if let comment = TaskCopy.comment(in: link) {
